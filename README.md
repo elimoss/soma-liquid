@@ -72,7 +72,7 @@ UnrealEditor <project> "/Engine/Maps/Entry?game=/Script/SomaLiquidLab.SomaLiquid
 
 ## Usage
 
-In the editor, add the component *Soma Liquid Spout* to an actor, select a liquid under *Preset*, and start *Play In Editor*.
+In the editor, add the component *Soma Liquid Spout* to an actor, select a liquid under *Preset*, and start *Play In Editor*. The stream leaves the component along the X axis.
 
 In C++, inside a member function of an actor:
 
@@ -83,7 +83,8 @@ In C++, inside a member function of an actor:
 
 // A stream of honey with 40 cm3/s at 50 cm/s, from 200 cm above the actor.
 const FVector Base = GetActorLocation();
-USomaSpoutComponent::StandOf(this, Base + FVector(0.0, 0.0, 200.0), Base, 40.f, 50.f, USomaLiquids::Preset(ESomaLiquidPreset::Honey));
+USomaSpoutComponent::StandOf(this, Base + FVector(0.0, 0.0, 200.0), Base, 40.f, 50.f,
+	USomaLiquids::Preset(ESomaLiquidPreset::Honey));
 
 // 300 cm3 of water, released with zero velocity 150 cm above a point next to the actor.
 USomaFluidComponent* Fluid = USomaFluidComponent::Of(GetWorld());
@@ -236,7 +237,7 @@ The commandlet `SomaFluidTextbook` compares the solver with analytical solutions
 
 `python3 Tools/try.py chip` compares the compute shaders with the CPU solver. The average difference in particle position was at most 0.00007 cm over 152 substeps on the M2 Max.
 
-`python3 Tools/try.py film` renders the example clips. The options `--scene upright --liquid pearl` render a single scene with a different liquid.
+`python3 Tools/try.py film` renders the example clips. The options `--scene upright --liquid pearl` render a single scene with a different liquid. The command requires a GPU with shader model 6, and either `img2webp` or the Python package Pillow.
 
 ## Documentation
 
