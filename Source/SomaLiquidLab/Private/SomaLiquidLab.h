@@ -22,7 +22,7 @@ class USomaSpoutComponent;
  * A scene is a function that puts things into the room and says what happens when. Each uses the plugin as a game does, by its public headers alone, so they are examples as well. For one more: write its function and
  * name it in StartPlay, and in SCENES of Tools/try.py.
  *
- *   -LiquidLab=<scene>       honey (if none is named), kinds, splash, ice, melt, upright
+ *   -LiquidLab=<scene>       honey (if none is named), kinds, splash, ice, melt, upright, title
  *   -LiquidLabFilm=<folder>  a picture of every second frame goes there (0000.png, 0001.png, ...), and the program ends with the scene. The room's time goes by even frames then, sixty a second, however
  *                            long each takes to draw, and a picture is half as wide and high as what is drawn (-ResX, -ResY), four points to one. Without it the scene goes on for as long as the window is open.
  *   -Set=<name>=<value>,...  console variables that are set before anything is put into the room
@@ -47,6 +47,7 @@ private:
 	void Ice();
 	void Melt();
 	void Upright();
+	void Title();
 
 	// ---- What they are put together with (cm and seconds; the camera looks along x, y is to its right)
 
@@ -78,6 +79,9 @@ private:
 	/** How long the scene goes on before the first picture, and how long it is seen. Now: 0 at the first picture. */
 	double Before = 1.0;
 	double Lasts = 6.0;
+
+	/** A film that is to run round goes on for so long after its end, and that goes over into its first pictures (0: it does not run round). */
+	double Joins = 0.0;
 	double Now = 0.0;
 
 	UPROPERTY(Transient)
@@ -93,6 +97,8 @@ private:
 	FString Folder;
 	int64 Frame = 0;
 	int32 Pictures = 0;
+	/** The first pictures of a film that runs round. */
+	TArray<TArray<FColor>> First;
 	/** Frames of the film in which Unreal was still making something ready to be drawn: what was seen then may not look as it does. */
 	int32 Unready = 0;
 	FDelegateHandle Shot;

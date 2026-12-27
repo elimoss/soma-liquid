@@ -6,6 +6,7 @@
 #include "Components/DirectionalLightComponent.h"
 #include "Components/SkyLightComponent.h"
 #include "Components/StaticMeshComponent.h"
+#include "EngineUtils.h"
 #include "Engine/DirectionalLight.h"
 #include "Engine/Engine.h"
 #include "Engine/GameViewportClient.h"
@@ -24,6 +25,7 @@
 #include "Misc/Paths.h"
 #include "SomaCold.h"
 #include "SomaFluidComponent.h"
+#include "SomaFluidPull.h"
 #include "SomaLiquidComponent.h"
 #include "SomaLiquids.h"
 #include "SomaMeltComponent.h"
@@ -49,6 +51,61 @@ namespace SomaLiquidLab
 	const FLinearColor Tile(0.30f, 0.58f, 0.60f);
 	const FLinearColor Coral(0.85f, 0.16f, 0.06f);
 	const FLinearColor Sand(0.80f, 0.62f, 0.34f);
+
+	/** A stroke of a letter, by its centre line: a part of an ellipse about a point (Y to the right, Z up from the base line) from one angle to another (degrees), or a straight line from that point by Across and Up if both angles are 0. */
+	struct FStroke
+	{
+		double Y, Z, Across, Up, From = 0.0, To = 0.0;
+	};
+
+	struct FLetter
+	{
+		double Width;
+		/** Height of the liquid surface over the base line while the letter floats. The q floats higher than the others: without its tail in sight it reads as an a. */
+		double Water;
+		TArray<FStroke> Strokes;
+	};
+
+	/** The radius of a stroke and the gap between two letters (cm). A lower-case letter is 32 cm high. */
+	constexpr double Stroke = 4.3, Gap = 5.4;
+
+	/** "soma-liquid". The hyphen is part of the letter before it, since a hyphen by itself would float on the surface. */
+	const TArray<FLetter>& Name()
+	{
+		static const FStroke Bowl{ 16.0, 16.0, 12.0, 12.0, 0.0, 360.0 };
+		static const TArray<FLetter> Is = {
+			{ 25.0, 3.5, { { 12.5, 22.5, 8.5, 6.5, 30.0, 270.0 }, { 12.5, 9.5, 8.5, 6.5, 90.0, -150.0 } } },
+			{ 32.0, 3.5, { Bowl } },
+			{ 42.0, 3.5, { { 4.0, 4.0, 0.0, 24.0 }, { 12.5, 19.5, 8.5, 8.5, 180.0, 0.0 }, { 21.0, 4.0, 0.0, 15.5 }, { 29.5, 19.5, 8.5, 8.5, 180.0, 0.0 }, { 38.0, 4.0, 0.0, 15.5 } } },
+			{ 57.0, 3.5, { Bowl, { 28.0, 4.0, 0.0, 24.0 }, { 42.0, 16.0, 11.0, 0.0 } } },
+			{ 8.0, 3.5, { { 4.0, 4.0, 0.0, 41.0 } } },
+			{ 8.0, 3.5, { { 4.0, 4.0, 0.0, 24.0 }, { 4.0, 41.0, 0.0, 0.01 } } },
+			{ 32.0, -4.0, { Bowl, { 28.0, -8.0, 0.0, 36.0 } } },
+			{ 30.0, 3.5, { { 4.0, 15.0, 0.0, 13.0 }, { 15.0, 15.0, 11.0, 11.0, 180.0, 360.0 }, { 26.0, 4.0, 0.0, 24.0 } } },
+			{ 8.0, 3.5, { { 4.0, 4.0, 0.0, 24.0 }, { 4.0, 41.0, 0.0, 0.01 } } },
+			{ 32.0, 3.5, { Bowl, { 28.0, 4.0, 0.0, 41.0 } } } };
+		return Is;
+	}
+
+	/** The centre lines of a letter as straight pieces. */
+	TArray<TPair<FVector2D, FVector2D>> Lines(const FLetter& Letter)
+	{
+		TArray<TPair<FVector2D, FVector2D>> Out;
+		for (const FStroke& Each : Letter.Strokes)
+		{
+			const int32 Bits = FMath::Max(FMath::CeilToInt32(FMath::Abs(Each.To - Each.From) / 22.5), 1);
+			const auto Along = [&Each](double Part)
+			{
+				const double Angle = FMath::DegreesToRadians(FMath::Lerp(Each.From, Each.To, Part));
+				return Each.From != Each.To ? FVector2D(Each.Y + Each.Across * FMath::Cos(Angle), Each.Z + Each.Up * FMath::Sin(Angle)) : FVector2D(Each.Y + Part * Each.Across, Each.Z + Part * Each.Up);
+			};
+			for (int32 k = 0; k < Bits; ++k)
+			{
+				Out.Emplace(Along(double(k) / Bits), Along(double(k + 1) / Bits));
+			}
+		}
+		return Out;
+	}
 }
 
 ASomaLiquidLab::ASomaLiquidLab()
@@ -190,6 +247,262 @@ void ASomaLiquidLab::Upright()
 	Lasts = 6.0;
 }
 
+void ASomaLiquidLab::Title()
+{
+	// "soma-liquid" in letters of honey, all of it one particle simulation. A pull along the strokes of each letter (FSomaFluidPull) holds the letter's liquid in shape. The letters fall into a basin of the same liquid, go under, come up and
+	// float. Then the pulls fade, and the letters run down into the basin. The scene repeats, and a film of it runs round.
+	using namespace SomaLiquidLab;
+	USomaFluidComponent* Loose = USomaFluidComponent::Of(this);
+	if (!Loose)
+	{
+		return;
+	}
+	// One letter begins to fall every After seconds, and all of them again every Loop seconds. Each floats until Stands, and its pull is gone Melts later.
+	constexpr double Loop = 7.2, After = 0.06, Stands = 3.2, Melts = 2.0;
+	// The basin (cm), the height of the deck round it and of its edge, and the height that the letters fall from.
+	constexpr double HalfWide = 206.0, Front = 62.0, Back = 20.0, Bottom = 4.0, Level = 28.0, Deck = 31.0, Edge = 32.2, Wall = 5.0, Top = 155.0;
+	// Viscosities (cm2/s): the basin while the letters fall, and once they have melted; a letter, and a letter that melts.
+	constexpr double Thin = 3.0, Calm = 60.0, Firm = 40.0, Melting = 100.0;
+
+	// (170,000 particles and 120 steps a second for a film, 62,000 and the usual rate to look at it live)
+	const double Grain = Folder.IsEmpty() ? 2.4 : 1.7;
+	if (IConsoleVariable* Steps = IConsoleManager::Get().FindConsoleVariable(TEXT("soma.FluidStepRate")); Steps && Steps->GetFloat() <= 0.f && !Folder.IsEmpty())
+	{
+		Steps->Set(120.f);
+	}
+	Fine(float(Grain), 200000);
+	Loose->bRestsSeen = Loose->bRestsUnseen = false;
+	Loose->bPushes = false;
+	Loose->bDrawnAsOne = true;
+	Loose->AddBasin(FVector::ZeroVector, FVector(1000.0));
+
+	// The basin is let into a dark deck that rises behind it. What splashes onto the deck falls through it, and is taken out below.
+	const FLinearColor Night(0.02f, 0.032f, 0.048f);
+	const auto Box = [this](const FVector& Least, const FVector& Most, const FLinearColor& Colour) { return Put(Block, 0.5 * (Least + Most), Most - Least, Colour); };
+	Box(FVector(-Front, -HalfWide, 0.0), FVector(Back, HalfWide, Bottom), Plaster);
+	Box(FVector(-Front - Wall, -HalfWide - Wall, 0.0), FVector(-Front, HalfWide + Wall, Edge), Night);
+	Box(FVector(Back, -HalfWide - Wall, 0.0), FVector(Back + Wall, HalfWide + Wall, Edge), Night);
+	Box(FVector(-Front, -HalfWide - Wall, 0.0), FVector(Back, -HalfWide, Edge), Night);
+	Box(FVector(-Front, HalfWide, 0.0), FVector(Back, HalfWide + Wall, Edge), Night);
+	Box(FVector(-600.0, -900.0, 20.0), FVector(-Front - Wall, 900.0, Deck), Night)->SetCollisionEnabled(ECollisionEnabled::NoCollision);
+	UStaticMeshComponent* Behind = Box(FVector(-200.0, -900.0, -10.0), FVector(200.0, 900.0, 0.0), Night);
+	Behind->SetCollisionEnabled(ECollisionEnabled::NoCollision);
+	const FRotator Rises(12.0, 0.0, 0.0);
+	Behind->SetWorldLocationAndRotation(FVector(Back + Wall, 0.0, Deck) + Rises.RotateVector(FVector(200.0, 0.0, -5.0)), Rises);
+	// (the calm basin mirrors a dark part of the sky)
+	for (TActorIterator<ASkyLight> It(GetWorld()); It; ++It)
+	{
+		CastChecked<USkyLightComponent>(It->GetLightComponent())->SetSourceCubemapAngle(120.f);
+	}
+
+	// The honey of the presets, thinner by far, and with a softer gloss that shows along a stroke.
+	FSomaLiquid Liquid = Of(ESomaLiquidPreset::Honey);
+	Liquid.Behaviour = USomaLiquids::Preset(ESomaLiquidPreset::Pearl).Behaviour;
+	Liquid.Behaviour.Viscosity = float(Thin);
+	Liquid.Behaviour.Coheres = 1.f;
+	Liquid.Look.Roughness = 0.12f;
+	const int32 Pool = Loose->AddLiquidOf(Liquid);
+
+	// Places in a box for one particle per cube of the particle size, in staggered rows.
+	const auto Fills = [Grain](const FBox& In, TFunctionRef<bool(const FVector&)> Is)
+	{
+		TArray<FVector> Out;
+		const double Along = Grain * 1.0746, Up = Grain * Grain / Along;
+		const int32 Deep = FMath::Max(FMath::RoundToInt32((In.Max.X - In.Min.X) / Grain), 1);
+		int32 Row = 0;
+		for (double Z = In.Min.Z + 0.5 * Up; Z < In.Max.Z; Z += Up, ++Row)
+		{
+			for (double Y = In.Min.Y + (Row % 2 ? 0.75 : 0.25) * Along; Y < In.Max.Y; Y += Along)
+			{
+				for (int32 n = 0; n < Deep; ++n)
+				{
+					if (const FVector Place(FMath::Lerp(In.Min.X, In.Max.X, (n + 0.5) / Deep), Y, Z); Is(Place))
+					{
+						Out.Add(Place);
+					}
+				}
+			}
+		}
+		return Out;
+	};
+	const int32 Filled = Loose->PourAt(Pool, Fills(FBox(FVector(-Front, -HalfWide, Bottom), FVector(Back, HalfWide, Level)), [](const FVector&) { return true; }));
+
+	struct FFalling
+	{
+		/** Its pull with the rods where they are when the base line is at a height of 0, and the places of its particles then. */
+		FSomaFluidPull Rods;
+		TArray<FVector> Places;
+		/** The mean height of its liquid over the base line, the height of the surface there when it floats, and the share of the letter below that. */
+		double Centre = 0.0, Water = 0.0, Sunk = 0.0;
+		/** The number of its liquid and of its pull (INDEX_NONE: not there, or melted), and how long it has been there. */
+		int32 Number = INDEX_NONE, Pull = INDEX_NONE, Grains = 0;
+		double Since = 0.0;
+		/** The height of its base line, the speed of that, and the speed of its liquid before the last steps. */
+		double High = 0.0, Goes = 0.0, Went = 0.0;
+	};
+	struct FAll
+	{
+		TArray<FFalling> Letters;
+		int32 Fallen = 0, There = 0, Low = 0;
+	};
+	TSharedRef<FAll> All = MakeShared<FAll>();
+	double Left = 0.5 * Gap;
+	for (const FLetter& Each : Name())
+	{
+		Left -= 0.5 * (Each.Width + Gap);
+	}
+	for (const FLetter& Letter : Name())
+	{
+		FFalling& Its = All->Letters.AddDefaulted_GetRef();
+		Its.Rods.SetOnNone();
+		double Lowest = 0.0;
+		for (const TPair<FVector2D, FVector2D>& Line : Lines(Letter))
+		{
+			FSomaFluidPull::FRod& Rod = Its.Rods.Rods.AddDefaulted_GetRef();
+			Rod.A = FVector3f(0.f, float(Left + Line.Key.X), float(Line.Key.Y));
+			Rod.B = FVector3f(0.f, float(Left + Line.Value.X), float(Line.Value.Y));
+			Rod.WideA = Rod.WideB = float(Stroke);
+			Lowest = FMath::Min3(Lowest, Line.Key.Y - Stroke, Line.Value.Y - Stroke);
+		}
+		Its.Places = Fills(FBox(FVector(-Stroke, Left - 1.0, Lowest), FVector(Stroke, Left + Letter.Width + 1.0, 50.0)), [&Its, Grain](const FVector& Place)
+		{
+			return Its.Rods.Rods.ContainsByPredicate([&Place, Grain](const FSomaFluidPull::FRod& Rod) { return FMath::PointDistToSegment(Place, FVector(Rod.A), FVector(Rod.B)) < Stroke - 0.2 * Grain; });
+		});
+		Its.Water = Letter.Water;
+		for (const FVector& Place : Its.Places)
+		{
+			Its.Centre += Place.Z / Its.Places.Num();
+			Its.Sunk += Place.Z < Its.Water ? 1.0 / Its.Places.Num() : 0.0;
+		}
+		Left += Letter.Width + Gap;
+	}
+
+	Loose->OnBeforeSteps.AddWeakLambda(this, [Loose, All](float Dt)
+	{
+		for (FFalling& Each : All->Letters)
+		{
+			if (Each.Pull == INDEX_NONE || Dt <= 0.f)
+			{
+				continue;
+			}
+			const double Melted = FMath::Clamp((Each.Since - Stands) / Melts, 0.0, 1.0);
+			// (1 in the liquid, 0 in the air above it)
+			const double Under = FMath::Clamp((Level - Each.Water + 8.0 - Each.High) / 6.0, 0.0, 1.0);
+			// The pull goes where the letter's liquid goes: from where the last steps have left the middle of that, at its speed and with the acceleration of the last frame. So it is the simulation that stops the letter in the basin, lifts it and
+			// lets it bob. A drag of 5 per second brings it to rest. While it melts the pull stays where it is.
+			FVector Middle = FVector::ZeroVector, Going = FVector::ZeroVector;
+			if (Melted > 0.0)
+			{
+				Each.Goes *= FMath::Exp(-10.0 * Dt);
+			}
+			else if (Loose->GetPulled(Each.Pull, &Middle, &Going) > 0.f)
+			{
+				Each.Goes = (Going.Z + 0.5 * (Going.Z - Each.Went)) * (1.0 - 5.0 * Under * Dt);
+				Each.Went = Going.Z;
+				Each.High = Middle.Z - Each.Centre;
+			}
+			else
+			{
+				Each.Goes = 0.5 * Loose->Gravity.Z * Dt;
+			}
+			Each.High += Each.Goes * Dt;
+			// It floats since the pull carries as much of its weight as there is of it above the surface. It melts from the top: first the pull carries less and less of the weight, and then it holds the liquid less and less.
+			const double Holds = FMath::Exp(-4.5 * FMath::Clamp((Melted - 0.45) / 0.9, 0.0, 1.0)) * (1.0 - FMath::SmoothStep(0.78, 1.0, Melted));
+			FSomaFluidPull Now = Each.Rods;
+			Now.Worth = float(1500.0 * Stroke * Stroke * Holds);
+			Now.Drag = float(12.0 * Holds);
+			Now.Carries = float((1.0 - Each.Sunk) * Under * FMath::Max(1.0 - Melted / 0.75, 0.0));
+			for (FSomaFluidPull::FRod& Rod : Now.Rods)
+			{
+				Rod.A.Z += float(Each.High);
+				Rod.B.Z += float(Each.High);
+				Rod.GoesA = Rod.GoesB = FVector3f(0.f, 0.f, float(Each.Goes));
+			}
+			Loose->SetPull(Each.Pull, Now);
+		}
+	});
+	Always = [=, this](double Dt)
+	{
+		TArray<FFalling>& Letters = All->Letters;
+		for (int32 Time = All->Fallen / Letters.Num(), n = All->Fallen % Letters.Num(); Now >= (Time - 1) * Loop + n * After; Time = All->Fallen / Letters.Num(), n = All->Fallen % Letters.Num())
+		{
+			FFalling& Each = Letters[n];
+			FSomaLiquid Own = Liquid;
+			Own.Behaviour.Viscosity = float(Firm);
+			Each.Number = Loose->AddApart(Pool, Own);
+			TArray<FVector> Places = Each.Places;
+			for (FVector& Place : Places)
+			{
+				Place.Z += Top;
+			}
+			Each.Grains = Loose->PourAt(Each.Number, Places);
+			Each.Rods.SetOnNone();
+			Each.Rods.SetOn(Each.Number);
+			Each.Pull = Loose->AddPull(Each.Rods);
+			Each.High = Top;
+			Each.Since = Each.Goes = Each.Went = 0.0;
+			++All->Fallen;
+		}
+
+		// The liquid in the basin gets thicker while the last letter melts, so that it is calm when the first one falls again.
+		const double Last = Letters.Last().Since;
+		FSomaLiquid Own = Liquid;
+		Own.Behaviour.Viscosity = float(FMath::Lerp(Thin, Calm, Letters[0].Since < Stands ? 0.0 : FMath::SmoothStep(Stands + 1.0, Stands + 2.6, Last)));
+		Loose->SetLiquid(Pool, Own);
+		const double Thick = Own.Behaviour.Viscosity;
+		int32 Held = 0;
+		for (FFalling& Each : Letters)
+		{
+			Each.Since += Dt;
+			if (Each.Pull != INDEX_NONE && Each.Since > Stands + Melts)
+			{
+				Loose->RemovePull(Each.Pull);
+				Loose->RemoveApart(Each.Number);
+				Each.Pull = Each.Number = INDEX_NONE;
+			}
+			else if (Each.Pull != INDEX_NONE && Each.Since > Stands)
+			{
+				Own.Behaviour.Viscosity = float(FMath::Lerp(Melting, Thick, FMath::SmoothStep(0.8, 1.0, (Each.Since - Stands) / Melts)));
+				Loose->SetLiquid(Each.Number, Own);
+			}
+			Held += Each.Pull != INDEX_NONE ? Each.Grains : 0;
+		}
+
+		// The letters bring more liquid each time. The floor of the basin lets out what there is too much, evenly, within about half a second. What lies on the edge goes too once the letters melt, and at once what has fallen through the deck.
+		const double Chance = All->Low > 0 ? FMath::Max(All->There - Held - Filled, 0) * Dt / (0.5 * All->Low) : 0.0;
+		const bool bClears = Last > Stands;
+		int32 There = 0, Low = 0;
+		Loose->TakeWhere([&](int32, const FVector& Place, const FVector&, bool)
+		{
+			const bool bOut = Place.X < -Front - Wall || Place.X > Back + Wall || FMath::Abs(Place.Y) > HalfWide + Wall;
+			const bool bLow = !bOut && Place.Z < Bottom + 0.4 * (Level - Bottom);
+			const bool bOnEdge = !bOut && (Place.X < -Front || Place.X > Back) && Place.Z > Level + 2.0 && Place.Z < Edge + 2.0;
+			const bool bGoes = bOut ? Place.Z < 20.0 : (bLow && FMath::FRand() < Chance) || (bOnEdge && bClears && FMath::FRand() < 2.5 * Dt);
+			There += bGoes ? 0 : 1;
+			Low += bLow ? 1 : 0;
+			return bGoes;
+		});
+		All->There = There;
+		All->Low = Low;
+	};
+	int32 InLetters = 0;
+	for (const FFalling& Each : All->Letters)
+	{
+		InLetters += Each.Places.Num();
+	}
+	for (const double Time : { 0.0, Loop })
+	{
+		At(Time, [All, Filled, InLetters] { UE_LOG(LogSomaLiquidLab, Display, TEXT("title: %d particles in the basin, %d at first, %d in the letters"), All->There, Filled, InLetters); });
+	}
+
+	const FVector Middle(0.0, 0.0, 72.2);
+	Seen(Middle + 900.0 * FVector(-0.961, 0.0, 0.276), Middle, 382.0);
+	// (the letters fall once unseen, so that a film begins as it ends)
+	Before = Loop + 0.5;
+	Lasts = Loop;
+	Joins = 0.2;
+}
+
 // ---- What they are put together with
 
 void ASomaLiquidLab::Fine(float Size, int32 Most)
@@ -285,6 +598,9 @@ void ASomaLiquidLab::Seen(const FVector& From, const FVector& Middle, double Wid
 	UCameraComponent* Its = Eye->GetCameraComponent();
 	Its->SetConstraintAspectRatio(false);
 	Its->SetFieldOfView(float(FMath::RadiansToDegrees(2.0 * FMath::Atan(0.5 * Wide / Off))));
+	// (whatever the shape of the picture)
+	Its->bOverrideAspectRatioAxisConstraint = true;
+	Its->SetAspectRatioAxisConstraint(AspectRatio_MaintainXFOV);
 	// (the same light on every picture, however bright what is in it is)
 	Its->PostProcessSettings.bOverride_AutoExposureMethod = true;
 	Its->PostProcessSettings.AutoExposureMethod = AEM_Manual;
@@ -380,7 +696,7 @@ void ASomaLiquidLab::StartPlay()
 	Room();
 	const TPair<const TCHAR*, void (ASomaLiquidLab::*)()> Scenes[] = {
 		{ TEXT("honey"), &ASomaLiquidLab::Honey }, { TEXT("kinds"), &ASomaLiquidLab::Kinds }, { TEXT("splash"), &ASomaLiquidLab::Splash },
-		{ TEXT("ice"), &ASomaLiquidLab::Ice }, { TEXT("melt"), &ASomaLiquidLab::Melt }, { TEXT("upright"), &ASomaLiquidLab::Upright } };
+		{ TEXT("ice"), &ASomaLiquidLab::Ice }, { TEXT("melt"), &ASomaLiquidLab::Melt }, { TEXT("upright"), &ASomaLiquidLab::Upright }, { TEXT("title"), &ASomaLiquidLab::Title } };
 	for (const auto& Is : Scenes)
 	{
 		if (Scene.Equals(Is.Key, ESearchCase::IgnoreCase))
@@ -428,14 +744,14 @@ void ASomaLiquidLab::Tick(float DeltaSeconds)
 	if (bFilm && GEngine->GameViewport)
 	{
 		// Only what is kept is drawn, and before the first picture a few, for light and shadow to be there.
-		const bool bKept = Now > -0.5 * Dt && Now < Lasts && Frame % 2 == 0;
+		const bool bKept = Now > -0.5 * Dt && Now < Lasts + (Joins > 0.0 ? Joins - 0.5 * Dt : 0.0) && Frame % 2 == 0;
 		GEngine->GameViewport->bDisableWorldRendering = !bKept && !(Now < 0.0 && Frame % 10 == 0);
 		if (bKept)
 		{
 			FScreenshotRequest::RequestScreenshot(TEXT("SomaLiquidLab"), false, false);
 		}
 		Unready += Now >= 0.0 && FAssetCompilingManager::Get().GetNumRemainingAssets() > 0 ? 1 : 0;
-		if (Now > Lasts + 0.2)
+		if (Now > Lasts + Joins + 0.2)
 		{
 			FPlatformMisc::RequestExit(false);
 		}
@@ -467,7 +783,20 @@ void ASomaLiquidLab::Pictured(int32 Width, int32 Height, const TArray<FColor>& B
 			Is.A = 255;
 		}
 	}
-	const FString File = Folder / FString::Printf(TEXT("%04d.png"), Pictures);
+	// What comes after the end of a film that runs round goes over into its first pictures.
+	const int32 Round = FMath::RoundToInt32(0.5 * Lasts * SomaLiquidLab::Rate), Joined = FMath::RoundToInt32(0.5 * Joins * SomaLiquidLab::Rate), Again = Joined > 0 ? Pictures - Round : INDEX_NONE;
+	if (Pictures < Joined)
+	{
+		First.Add(Small);
+	}
+	else if (First.IsValidIndex(Again))
+	{
+		for (int32 n = 0; n < Small.Num(); ++n)
+		{
+			Small[n] = FMath::Lerp(FLinearColor(Small[n]), FLinearColor(First[Again][n]), float(Again + 1) / float(Joined + 1)).ToFColorSRGB();
+		}
+	}
+	const FString File = Folder / FString::Printf(TEXT("%04d.png"), Again >= 0 ? Again : Pictures);
 	if (FImageUtils::SaveImageByExtension(*File, FImageView(Small.GetData(), Wide, High)))
 	{
 		++Pictures;

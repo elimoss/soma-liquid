@@ -47,8 +47,8 @@ The sections below use the following terms:
 
 `python3 Tools/try.py` builds it in an empty project of its own and runs its tests there (`--at-once 5`: all five side by side, 14 minutes for 25 with four cores and 15 GB); `python3 Tools/try.py game` compiles it as a finished game has it.
 
-**To look at it first**, there is a bare room with six scenes in it (honey that is poured, five liquids side by side, a splash, ice, something that melts, a pool on its side), which are the moving pictures of [README.md](README.md). In any project that has the plugin:
-`UnrealEditor <project> "/Engine/Maps/Entry?game=/Script/SomaLiquidLab.SomaLiquidLab" -game -LiquidLab=honey` (or `kinds`, `splash`, `ice`, `melt`, `upright`). Each is a function of a few lines in `Source/SomaLiquidLab/Private/SomaLiquidLab.cpp`
+**To look at it first**, there is a bare room with seven scenes in it (honey that is poured, five liquids side by side, a splash, ice, something that melts, a pool on its side, and the plugin's name in letters of honey that fall into a pool and melt), which are the moving pictures of [README.md](README.md). In any project that has the plugin:
+`UnrealEditor <project> "/Engine/Maps/Entry?game=/Script/SomaLiquidLab.SomaLiquidLab" -game -LiquidLab=honey` (or `kinds`, `splash`, `ice`, `melt`, `upright`, `title`). Each is a function of a few lines in `Source/SomaLiquidLab/Private/SomaLiquidLab.cpp`
 that uses the plugin as a game does, so they are examples too. `-LiquidLabOf=pearl` shows one with another liquid (`kinds` keeps its five). `python3 Tools/try.py build film` films them. The module is loaded only where a game runs uncooked, and nothing else needs it: to be rid of it, take it out of `SomaLiquid.uplugin` and delete its folder.
 
 The first liquid, in any actor of a running game (one with a root component: an actor that is only code has none until you make one, and is at 0, 0, 0 wherever it was put):
@@ -814,7 +814,7 @@ every liquid at once, what lies on it as well: `USomaLiquids::CleanBody(Actor)`.
 its weight, as magnets draw a magnetic liquid (`FSomaFluidPull`, `SomaFluidPull.h`): it gathers round the pull's rods and goes
 where they go. One ball for a rod makes it an orb, the bones of an animal the animal, somebody's legs a coat that closes over them, and a
 slack pull a flat lens that stays together. It is one more force, the same for every particle; all else the liquid does because it
-is the liquid it is. A creature made of liquid is this and something that says each frame where the rods are.
+is the liquid it is. A creature made of liquid is this and something that says each frame where the rods are. (`title`, a scene of `SomaLiquidLab`, is an example: letters of liquid whose rods go where their own liquid goes, and whose pulls fade bit by bit.)
 
 ```cpp
 // A creature's own liquid is a component of its own: all liquid in one has one size of particle.

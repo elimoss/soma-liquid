@@ -1,3 +1,5 @@
+<p align="center"><img src="../../raw/films/title.webp" width="100%" alt="The word soma-liquid in letters of honey falls into a pool, splashes, floats and melts"></p>
+
 # Soma Liquid
 
 Soma Liquid is an experimental C++ plugin for Unreal Engine 5.8 and 5.9 that simulates liquids in real time, from water to honey and melted cheese. The plugin targets liquid volumes of a few litres that interact with gameplay, for example honey poured over a running character, a thrown ball of water that pushes a box, or oil spilled on a floor.
@@ -20,7 +22,9 @@ The plugin is unsuitable for oceans, rivers and flooded rooms, because memory an
 
 ## Example scenes
 
-The six clips are recordings of the scenes in the module `SomaLiquidLab`, simulated with a fixed time step of 1/60 s and played at real speed. A CPU rendered the clips with a software Vulkan driver, so the clips are no indication of the frame rate.
+The clips on this page are recordings of the scenes in the module `SomaLiquidLab`, simulated with a fixed time step of 1/60 s and played at real speed. A CPU rendered the clips with a software Vulkan driver, so the clips are no indication of the frame rate.
+
+`title`, at the top of the page: a single simulation with 170,000 particles computes the pool and the letters. A force field along the strokes of each letter (`FSomaFluidPull`) attracts the liquid of that letter and, in the pool, compensates 90 to 97 % of the weight, so that the letter floats. The force field follows the centre of mass of the liquid. Gravity and the pressure of the pool therefore determine the vertical motion of a letter, apart from a linear drag of 5 s⁻¹ in the pool. Horizontal motion and rotation are disabled. The force field of a letter decreases to zero between 3.2 and 5.2 s after the start of the fall, and the liquid flows into the pool. A drain at the bottom of the pool then removes the added volume. In the second half of the melting, the viscosity of the pool increases from 3 to 60 cm²/s, which damps the waves before the scene repeats. A cross-fade of 0.2 s connects the end of the clip to the beginning. Particle spacing: 17 mm. Solver rate: 120 steps per second.
 
 <p align="center"><img src="../../raw/films/kinds.webp" width="100%" alt="Water, mercury, oil, honey and melted cheese poured onto five spheres"></p>
 
