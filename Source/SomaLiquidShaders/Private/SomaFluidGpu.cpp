@@ -205,6 +205,7 @@ BEGIN_SHADER_PARAMETER_STRUCT(FSomaFluidSkinParameters, )
 	SHADER_PARAMETER_UAV(RWStructuredBuffer<float4>, LayerOn)
 	SHADER_PARAMETER_UAV(RWStructuredBuffer<float4>, LayerFaces)
 	SHADER_PARAMETER_UAV(RWStructuredBuffer<float4>, LayerDeep)
+	SHADER_PARAMETER_SRV(StructuredBuffer<float4>, Goes)
 	SHADER_PARAMETER_UAV(RWStructuredBuffer<uint>, TableKey)
 	SHADER_PARAMETER_UAV(RWStructuredBuffer<uint>, TableCount)
 	SHADER_PARAMETER_UAV(RWStructuredBuffer<uint>, TableDone)
@@ -872,6 +873,7 @@ BEGIN_SHADER_PARAMETER_STRUCT(FSomaFluidSkinPassParameters, )
 	SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<float4>, KindLooks)
 	SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<float4>, CutFrom)
 	SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<float4>, CutAt)
+	SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<float4>, Goes)
 	SHADER_PARAMETER_RDG_BUFFER_UAV_ARRAY(RWStructuredBuffer<uint>, Shaped, [6])
 	SHADER_PARAMETER_RDG_BUFFER_UAV_ARRAY(RWStructuredBuffer<uint>, Arrays, [ESomaFluidSkinned::Num])
 	SHADER_PARAMETER_RDG_BUFFER_UAV_ARRAY(RWBuffer<uint>, Outs, [6])
@@ -905,7 +907,7 @@ void FSomaFluidGpuSkin::Make_RenderThread()
 	Place = AllocatePooledBuffer(Words(3 * MostCorners), TEXT("SomaFluidSkin.Place"));
 	Ways = AllocatePooledBuffer(Words(2 * MostCorners), TEXT("SomaFluidSkin.Ways"));
 	Behind = AllocatePooledBuffer(Words(EachBehind * MostCorners), TEXT("SomaFluidSkin.Behind"));
-	Tint = AllocatePooledBuffer(Words(MostCorners), TEXT("SomaFluidSkin.Tint"));
+	Tint = AllocatePooledBuffer(Words(2 * MostCorners), TEXT("SomaFluidSkin.Tint"));
 	Index = AllocatePooledBuffer(Turns, TEXT("SomaFluidSkin.Index"));
 	Args = AllocatePooledBuffer(FRDGBufferDesc::CreateIndirectDesc(4, 5), TEXT("SomaFluidSkin.Args"));
 }
@@ -1022,6 +1024,7 @@ static void SomaFluidSkins(FSomaFluidTape& Cmd, const FSomaFluidSkinPassParamete
 	By.KindLooks = Pass.KindLooks->GetRHI();
 	By.CutFrom = Pass.CutFrom->GetRHI();
 	By.CutAt = Pass.CutAt->GetRHI();
+	By.Goes = Pass.Goes->GetRHI();
 	By.OutPlace = Pass.Outs[0]->GetRHI();
 	By.OutWays = Pass.Outs[1]->GetRHI();
 	By.OutBehind = Pass.Outs[2]->GetRHI();
@@ -1669,6 +1672,7 @@ public:
 		const FRDGBufferRef NoCut = bCut ? nullptr : CreateStructuredBuffer(GraphBuilder, TEXT("SomaFluidSkin.CutFromNone"), TConstArrayView<FVector4f>(None, 1));
 		Skinning->CutFrom = GraphBuilder.CreateSRV(bCut ? Cuts : NoCut);
 		Skinning->CutAt = GraphBuilder.CreateSRV(bCut ? Has[ESomaFluidArray::AtNow] : NoCut);
+		Skinning->Goes = GraphBuilder.CreateSRV(Has[ESomaFluidArray::Going]);
 		FSomaFluidSkinParameters& SkinBy = Out.By;
 		FMemory::Memzero(SkinBy);
 		SkinBy.Count = uint32(Count);

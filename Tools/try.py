@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Builds and tries this plugin by itself: in an empty project that has nothing in it but the plugin and one file that includes every header a game can use.
 
-    python3 Tools/try.py [build] [game] [looks] [run] [chip] [--in PROJECT] [--set NAME=VALUE] [--kind Shipping] [--at FOLDER] [--log FILE] [--unreal FOLDER] [--editor PROGRAM] [--without PLUGIN,PLUGIN] [--at-once N] [--switch SWITCH] [-- MORE FOR THE BUILD]
+    python3 Tools/try.py [build] [game] [looks] [run] [chip] [film] [--scene NAME] [--liquid NAME] [--in PROJECT] [--set NAME=VALUE] [--kind Shipping] [--at FOLDER] [--log FILE] [--unreal FOLDER] [--editor PROGRAM] [--without PLUGIN,PLUGIN] [--at-once N] [--switch SWITCH] [-- MORE FOR THE BUILD]
 
 build   the editor with the plugin (unless something else is asked for: this, and then run)
 game    compiled as a finished game has it, without the editor and not linked (Development, or the --kind that is asked for)
@@ -11,11 +11,15 @@ run     the plugin's own tests in it, without a renderer: what is wrong, and how
         blob in a skin) and SomaMeltTest (something solid that melts, and what bears on liquid that has set)
 chip    SomaLiquidTry once more with the liquid on the graphics chip, where every few frames one step is taken on the processor too: how far the two come out apart. It needs a
         chip that Unreal draws on with shader model 6. The first time in a project Unreal compiles its own shaders for it, which can take many minutes
+film    the moving pictures of README.md: each scene of the plugin's own lab (the module SomaLiquidLab, whose SomaLiquidLab.cpp says what is in them), or those that --scene names, into Saved/Films of this
+        folder or where --films says. It needs what chip does, and img2webp (of Google's webp tools: brew install webp, apt install webp) or Python's Pillow; without either the single pictures stay
 
 The project is made in Saved/Try of this folder, or where --at says, with a copy of the plugin in it; what has been compiled there stays for the next time, about 3 GB. Unreal: --unreal, or
 UE_ROOT, or where Epic's launcher puts it. --without: plugins of Epic's own that this Unreal has nothing to compile a game with.
---in: a project that has the plugin and has been built, whose editor runs them (run and chip) in place of the empty one. --set: a console variable for the tests (it can be said several times).
+--in: a project that has the plugin and has been built, whose editor runs them (run, chip and film) in place of the empty one. --set: a console variable for the tests (it can be said several times).
 --switch: one more for the editor as it runs (it can be said several times), such as --switch=-ddc=NoZenLocalFallback on a machine where Epic's own data server can't start.
+--liquid: the scenes with this liquid in place of their own (water, pearl, oil, syrup, honey, glue, iridescent, slime, cheese, alabaster, quicksilver); kinds has five and keeps them.
+--size: how large a film's pictures are drawn, if not as README.md has them; it is half as wide and high, four points to one. --quality: how well its pictures are kept, of 100.
 --editor: what starts the editor in place of that Unreal's own UnrealEditor-Cmd, such as a script that sets something for it first.
 --at-once: how many of the tests run side by side (1: one after another). Each is an editor of its own, some 2 GB; with all of them at once they take as long as the longest.
 """
@@ -27,6 +31,8 @@ HERE = Path(__file__).resolve().parent.parent
 FOR = {'darwin': 'Mac', 'win32': 'Win64'}.get(sys.platform, 'Linux')
 USUAL = {'Mac': '/Users/Shared/Epic Games/UE_5.8', 'Win64': r'C:\Program Files\Epic Games\UE_5.8', 'Linux': '/opt/unreal/UE_5.8'}[FOR]
 PARTS = ('Config', 'Content', 'Shaders', 'Source')
+# The scenes, and how large each is drawn: README.md shows one of them at the page's whole width, and the others at half of it.
+SCENES = {'honey': '1280x704', 'kinds': '1600x896', 'splash': '1280x704', 'ice': '1280x704', 'melt': '1280x704', 'upright': '1280x704'}
 
 
 def put(path, text):
@@ -142,9 +148,22 @@ def compared(said):
 	return all(s[1] <= APART for s in steps) and not why
 
 
+def moving(shots, to, quality):
+	"""One moving picture of them all, thirty to the second, that begins again by itself (an animated WebP)."""
+	if shutil.which('img2webp'):
+		return subprocess.run(['img2webp', '-loop', '0', '-min_size', '-lossy', '-q', str(quality), '-m', '6', '-d', '33', *map(str, shots), '-o', str(to)], stdout=subprocess.DEVNULL).returncode == 0
+	try:
+		from PIL import Image
+	except ImportError:
+		return False
+	first, *rest = [Image.open(one) for one in shots]
+	first.save(to, save_all=True, append_images=rest, duration=33, loop=0, quality=quality, method=6, minimize_size=True)
+	return True
+
+
 def main():
 	ask = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-	ask.add_argument('what', nargs='*', help='build, game, looks, run, chip')
+	ask.add_argument('what', nargs='*', help='build, game, looks, run, chip, film')
 	ask.add_argument('--at', type=Path, default=HERE / 'Saved' / 'Try')
 	ask.add_argument('--in', type=Path, dest='has', metavar='PROJECT')
 	ask.add_argument('--set', action='append', default=[], dest='sets', metavar='NAME=VALUE')
@@ -154,6 +173,11 @@ def main():
 	ask.add_argument('--without', default='')
 	ask.add_argument('--at-once', type=int, default=1, metavar='N')
 	ask.add_argument('--switch', action='append', default=[])
+	ask.add_argument('--scene', action='append', choices=SCENES)
+	ask.add_argument('--liquid', metavar='NAME')
+	ask.add_argument('--films', type=Path, default=HERE / 'Saved' / 'Films', metavar='FOLDER')
+	ask.add_argument('--size')
+	ask.add_argument('--quality', type=int, default=82)
 	ask.add_argument('--unreal', type=Path, default=Path(os.environ.get('UE_ROOT') or USUAL))
 	mine, more = sys.argv[1:], []
 	if '--' in mine:
@@ -161,8 +185,8 @@ def main():
 	told = ask.parse_args(mine)
 	has = told.has.resolve() if told.has else None
 	what = told.what or (['run'] if has else ['build', 'run'])
-	if has and set(what) - {'run', 'chip'}:
-		ask.error('--in is for run and chip: that project is built its own way')
+	if has and set(what) - {'run', 'chip', 'film'}:
+		ask.error('--in is for run, chip and film: that project is built its own way')
 	at = has.parent if has else told.at.resolve()
 	if not has:
 		project(at, [name for name in told.without.split(',') if name])
@@ -208,6 +232,25 @@ def main():
 			fine = (not chip or compared(said)) and fine
 			print(f'{"chip" if chip else "run"} ({test}): {"right" if fine else "wrong"}, {sum("right: " in l for l in said)} checks right' + own(ended, said))
 			wrong += not fine
+	for scene in (told.scene or SCENES) if 'film' in what and built else ():
+		name = scene + (f'_{told.liquid}' if told.liquid else '')
+		shots, to, (wide, high) = log.parent / f'film_{name}', told.films.resolve() / f'{name}.webp', (told.size or SCENES[scene]).split('x')
+		# (Unreal makes a shader when it is first asked for, and draws something plain in its place until then: with any that came during the film it is filmed again, and has them)
+		for again in range(3):
+			shutil.rmtree(shots, ignore_errors=True)
+			shots.mkdir(parents=True)
+			ended, said = tell(ran([editor, uproject, '/Engine/Maps/Entry?game=/Script/SomaLiquidLab.SomaLiquidLab', '-game', '-windowed', '-ForceRes', f'-ResX={wide}', f'-ResY={high}', '-RenderOffscreen',
+				f'-LiquidLab={scene}', f'-LiquidLabFilm={shots}', *([f'-LiquidLabOf={told.liquid}'] if told.liquid else []), *([f'-Set={",".join(told.sets)}'] if told.sets else []), *quiet], f'{log}_film_{name}.log'), f'{log}_film_{name}.log', r'Fatal|Assertion|Ensure condition|LogSomaLiquid\w*: (Warning|Error)')
+			if not any(re.search(r'in [1-9]\d* frames Unreal was still making', l) for l in said):
+				break
+		pictures = sorted(shots.glob('*.png'))
+		fine = bool(pictures) and not any(re.search(BAD, l) for l in said)
+		to.parent.mkdir(parents=True, exist_ok=True)
+		made = fine and moving(pictures, to, told.quality)
+		print(f'film ({name}): {"right" if fine else "wrong"}, {len(pictures)} pictures' + (f', {to} ({to.stat().st_size // 1000} kB)' if made else f' in {shots}: nothing here makes a moving picture of them' if fine else '') + own(ended, said))
+		if made:
+			shutil.rmtree(shots)
+		wrong += not made
 	return 1 if wrong else 0
 
 

@@ -1,0 +1,34 @@
+/**
+ * How fast a liquid goes at each corner of its skin, in the two parts of the corner's colour that nothing else reads: its blue, and what it hides.
+ *
+ * Unreal smooths its picture over several frames (its temporal upscaler, and its temporal antialiasing). For each point of the picture it looks up what was to be seen there in the frame before, and goes
+ * by how what is seen there moves. A liquid's skin is made anew in each frame, and nobody can know that of it but the liquid. As long as it said nothing it was taken to stand still: whatever a drop flew
+ * over was mostly what had been there before, and of a splash that was full of drops in each single picture next to nothing was left.
+ *
+ * Three numbers of ten bits, by the root of each, so that what goes slowly is told as well as what goes fast: at 3 m/s it is right to 2 cm/s, at 10 cm/s to 3 mm/s. The blue is the first sixteen bits of
+ * those thirty; the other fourteen are in what it hides, seven to a byte, with a bit of its own in the lower byte that is set and one in the upper that isn't. A colour with eight bits to a part has the same
+ * two bytes when it is read as sixteen: so a white mesh, one with colours of its own, or the skin that is made on the processor, says nothing here, whatever its colours are.
+ *
+ * Written by the skin (SomaFluidSkin.usf), and read by the liquids' materials (SomaLiquidLooksCommandlet.cpp).
+ */
+#pragma once
+
+// As fast as it can say (cm/s): what goes faster is said to go so fast.
+#define SOMA_LIQUID_FASTEST 2048.f
+
+/** How fast it goes (cm/s), as the blue of a colour and what that hides, sixteen bits each. */
+uint2 SomaLiquidGoesTold(float3 Goes)
+{
+	const uint3 Told = uint3(round(sign(Goes) * sqrt(min(abs(Goes) / SOMA_LIQUID_FASTEST, 1.f)) * 511.f) + 512.f);
+	const uint All = Told.x | (Told.y << 10) | (Told.z << 20), Upper = All >> 16;
+	return uint2(All & 0xFFFFu, (Upper & 0x7Fu) | 0x80u | ((Upper >> 7) << 8));
+}
+
+/** And back (cm/s): nothing where the colour says nothing. */
+float3 SomaLiquidGoes(float Blue, float Hides)
+{
+	const uint Lower = uint(saturate(Blue) * 65535.f + 0.5f), Has = uint(saturate(Hides) * 65535.f + 0.5f);
+	const uint All = Lower | ((Has & 0x7Fu) << 16) | (((Has >> 8) & 0x7Fu) << 23);
+	const float3 Told = (float3(uint3(All, All >> 10, All >> 20) & 1023u) - 512.f) / 511.f;
+	return (Has & 0x8080u) == 0x80u ? Told * abs(Told) * SOMA_LIQUID_FASTEST : 0.f;
+}

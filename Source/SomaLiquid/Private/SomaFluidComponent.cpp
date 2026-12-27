@@ -933,6 +933,46 @@ void USomaFluidComponent::Rejoins()
 	Is.Rejoins.Reset();
 }
 
+void FSomaFluidState::TellsBefore(UMaterialInterface* To) const
+{
+	if (UMaterialInstanceDynamic* Mine = Cast<UMaterialInstanceDynamic>(To))
+	{
+		Mine->SetVectorParameterValue(TEXT("PoolAt"), BeforeAt);
+		Mine->SetVectorParameterValue(TEXT("PoolAlong"), BeforeAlong);
+		Mine->SetVectorParameterValue(TEXT("PoolAcross"), BeforeAcross);
+	}
+}
+
+void USomaFluidComponent::SetSeenBefore(FVector Middle, FVector2D HalfSize, float Yaw)
+{
+	FSomaFluidState& Is = State.IsValid() ? *State : Has();
+	FLinearColor At(0.f, 0.f, 0.f, 0.f), Along = At, Across = At;
+	if (HalfSize.X > 0.0 && HalfSize.Y > 0.0)
+	{
+		double Sin = 0.0, Cos = 1.0;
+		FMath::SinCos(&Sin, &Cos, FMath::DegreesToRadians(double(Yaw)));
+		At = FLinearColor(float(Middle.X), float(Middle.Y), float(Middle.Z), 0.f);
+		Along = FLinearColor(float(Cos / HalfSize.X), float(Sin / HalfSize.X), 0.f, 0.f);
+		Across = FLinearColor(float(-Sin / HalfSize.Y), float(Cos / HalfSize.Y), 0.f, 0.f);
+	}
+	if (Is.BeforeAt == At && Is.BeforeAlong == Along && Is.BeforeAcross == Across)
+	{
+		return;
+	}
+	Is.BeforeAt = At;
+	Is.BeforeAlong = Along;
+	Is.BeforeAcross = Across;
+	for (int32 k = 0; k < Materials.Num(); ++k)
+	{
+		// (a material that a game has given for a liquid is the game's)
+		if (!Liquids[k].Material)
+		{
+			Is.TellsBefore(Materials[k]);
+		}
+	}
+	Is.TellsBefore(AsOne);
+}
+
 UMaterialInterface* USomaFluidComponent::DressAsOne()
 {
 	// The looks that are told apart: of the first liquids that do not lie between two others. A liquid that does has some
@@ -1024,6 +1064,7 @@ UMaterialInterface* USomaFluidComponent::DressAsOne()
 			AsOne->SetTextureParameterValue(TEXT("Looks"), Looks);
 			AsOne->SetScalarParameterValue(TEXT("Veined"), IsVeined(INDEX_NONE) ? 1.f : 0.f);
 			AsOne->SetScalarParameterValue(TEXT("Chilled"), 1.f);
+			Is.TellsBefore(AsOne);
 		}
 	}
 	return AsOne;
@@ -1109,6 +1150,7 @@ void USomaFluidComponent::Dress(int32 Liquid)
 			Mine->SetScalarParameterValue(TEXT("Veined"), IsVeined(Liquid) ? 1.f : 0.f);
 			// (and the colours of its skin's points say how cold it is there: SomaFluidSkinMesh, SkinLooksCS)
 			Mine->SetScalarParameterValue(TEXT("Chilled"), 1.f);
+			Is.TellsBefore(Mine);
 		}
 	}
 	if (!Told.bLeavesFilm)
@@ -3153,6 +3195,7 @@ void USomaFluidComponent::GatherBodies()
 		bool bRead = false;
 		if (Each.Reader.Keeps(Each.Local, Piece->ProcIndexBuffer, Covers, Speaks, Is.SolidsIn, bRead))
 		{
+			++Each.Others;
 			Each.NumPast = 0;
 		}
 		const FSomaFluidDrawnShape& Shape = Each.Reader.Shape();
@@ -3169,11 +3212,16 @@ void USomaFluidComponent::GatherBodies()
 			Fresh.Covers = Covers;
 			Fresh.bStands = true;
 			Fresh.Tag = INDEX_NONE;
+			Fresh.Again = int32(HashCombineFast(Mesh->GetUniqueID(), uint32(Each.Piece)) & 0x3fffffff);
 			SharedOf = Mesh;
 			SharedCloud = Is.Solids.NumClouds - 1;
 		}
 		FSomaFluidSolids::FCloud& Cloud = Is.Solids.Clouds[SharedCloud];
 		const int32 HadPoints = Cloud.At.Num();
+		if (Each.Piece >= FSomaFluidDrawn::MostPieces || FMath::Max(Corners, Shape.Samples.Num()) > FSomaFluidDrawn::MostPlaces)
+		{
+			Cloud.Again = INDEX_NONE;
+		}
 		const FSomaFluidRoom& Room = Is.Drawn[Each.RoomOf].Room;
 		// How a place on it moves. What is drawn is not the thing itself: a corner may be drawn at another place
 		// from one frame to the next where nothing has moved (the edge of a sheet is drawn along the outline of what
@@ -3299,6 +3347,7 @@ void USomaFluidComponent::GatherBodies()
 				Lot.At.Add(P);
 				Lot.Faces.Add(FVector3f(M.TransformVector(In(Each.LocalFaces))).GetSafeNormal(1.e-8f, FVector3f::UpVector));
 				Lot.Going.Add(Going);
+				Lot.From.Add(Each.PlaceOf(!bCorner, bCorner ? Of.A : n - Speaking));
 				if (bChecks)
 				{
 					Lot.Missed.Add(bIn ? 0 : 1);
@@ -3312,6 +3361,7 @@ void USomaFluidComponent::GatherBodies()
 			Cloud.At.Append(Lot.At);
 			Cloud.Faces.Append(Lot.Faces);
 			Cloud.Going.Append(Lot.Going);
+			Cloud.From.Append(Lot.From);
 			Cloud.Missed.Append(Lot.Missed);
 			Is.DrawnUnder += Lot.Under;
 			Came = FMath::Max(Came, Lot.Came);
@@ -3846,7 +3896,11 @@ void USomaFluidComponent::GatherSkins(float Dt)
 	{
 		FSomaFluidSkinned& Each = static_cast<FSomaFluidSkinned&>(*Look.Skin);
 		// (reckoned with half as far again, for what has not been seen of it yet; but where its bones say nothing of where it is, that is that)
-		Each.Strays = FMath::Max(Each.Strays, FMath::Min(1.5f * Look.Strayed + 2.f, 40.f));
+		if (!Each.Now().bHangs)
+		{
+			Each.Strays = FMath::Max(Each.Strays, FMath::Min(1.5f * Look.Strayed + 2.f, 40.f));
+		}
+		Each.Hangs(Look.Strayed);
 		Is.SkinsMissed = FMath::Max(Is.SkinsMissed, Look.Missed);
 		// (which part of the body each vertex is of is found out when all of them are at hand, whether any of it is near yet or not)
 		if (Look.Cloud->At.Num() > 0 || Each.PartOf.Num() != Each.NumVerts)

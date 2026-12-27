@@ -1,0 +1,209 @@
+/**
+ * What a polished metal mirrors in a dark hall where the engine has no mirrors.
+ *
+ * A mirror is nothing but what is round it. Without Lumen's reflections all that the engine gives a metal is the level's sky light, which is the same from everywhere, and glints of the lamps: whatever is of chrome was grey plastic there. So it has a hall of
+ * its own to mirror: a floor of stone slabs under it, walls with pillars some metres off, a vault that is lost in the dark, and a little haze. What is seen of that is what the lamps light that truly burn near it, from where they truly are, so the bright places run over a body that
+ * turns as those of the real hall would, and a light that moves or goes out does so in the mirror too. No other thing of the level is in it, and nobody who stands before it.
+ *
+ * Each point of the mirror follows its ray through that hall once and asks every lamp near it what of its light is seen that way (all of it by formulas, nothing is traced). Lengths in cm, light in the engine's units (cd/m2).
+ *
+ * Read by the liquids' materials (SomaLiquidLooksCommandlet.cpp); whether there is one, and what it is like: USomaLiquidHall.
+ */
+#pragma once
+
+#ifndef SOMA_LIQUID_HALL_ALONE
+#include "/Plugin/SomaLiquid/Private/SomaLiquidLamps.ush"
+#endif
+
+/** Such a hall. */
+struct FSomaHall
+{
+	float Far;     // how far off its walls stand, all round
+	float Slab;    // how large the slabs of its floor are
+	float Stone;   // how much of the light its stone throws back (0 to 1)
+	float Haze;    // how much of the light that comes through a cm of its air is thrown aside
+};
+
+/** Where a mirror's ray goes in it. */
+struct FSomaHallRay
+{
+	float3 At;       // where it is thrown back
+	float3 Goes;     // which way it goes from there
+	float Opens;     // how wide it opens on its way: half of that, as a part of the way
+	float Down;      // how far it is along it to the floor
+	float Ends;      // how far it gets: to the floor or to a wall
+	float Floor;     // how much of what it meets there is the floor (0 to 1)
+	float3 Meets;    // the place on the floor that it comes to
+	float Stone;     // how much of the light the floor throws back there (0 to 1)
+	float3 Against;  // the place on a wall that it comes to otherwise
+	float Bay;       // and how much of the light the wall throws back there (0 to 1)
+	float Lit;       // how much of the light gets to that place past the body whose mirror this is (0 to 1)
+};
+
+/** How pale the floor is at a place, against the hall's stone: slabs, each a little other than the next, with dark joints. Wide: how much of the floor one point of the picture takes in there. */
+float SomaHallSlabs(float2 At, float Wide, float Slab)
+{
+	const float2 Is = At / Slab, No = floor(Is), In = abs(Is - No - 0.5);
+	const float Soft = 0.012 + Wide / Slab;
+	const float Own = frac(sin(dot(No, float2(12.9898, 78.233))) * 43758.5453);
+	const float Joint = smoothstep(0.485 - Soft, 0.485 + Soft, max(In.x, In.y));
+	return lerp(lerp(0.2 + 2.6 * Own * Own * Own, 0.15, Joint), 0.85, saturate(1.6 * Soft - 0.15));
+}
+
+/** The ray that a point of the mirror sees along. Middle, Half: the box round the whole body whose mirror it is, and the lowest of that stands on the floor. World: from where the picture has things to where the world has them, for the slabs. */
+FSomaHallRay SomaHallLooks(FSomaHall Hall, float3 At, float3 Goes, float Opens, float3 Middle, float3 Half, float3 World)
+{
+	FSomaHallRay Ray;
+	Ray.At = At;
+	Ray.Goes = Goes;
+	Ray.Opens = Opens;
+	// (what is spread over half a level, as puddles are that are one liquid, says little about the floor right here: it isn't further down than somebody can reach)
+	const float Low = max(Middle.z - Half.z, At.z - 250.0), High = max(At.z - Low, 0.5), Level = max(length(Goes.xy), 0.05), Wall = Hall.Far / Level;
+	// (the wall begins where the floor ends, and the ray sees no sharper edge there than it is wide itself)
+	const float Edge = High / Hall.Far;
+	Ray.Floor = smoothstep(Edge - Opens - 0.01, Edge + Opens + 0.01, -Goes.z / Level);
+	Ray.Down = High / max(-Goes.z, 0.02);
+	Ray.Ends = lerp(Wall, min(Ray.Down, Wall), Ray.Floor);
+	Ray.Meets = At + Goes * min(Ray.Down, 1.2 * Wall);
+	Ray.Meets.z = Low;
+	Ray.Stone = Hall.Stone * SomaHallSlabs(Ray.Meets.xy + World.xy, Opens * Ray.Down / max(-Goes.z, 0.15), Hall.Slab);
+	// (the walls have pillars, nine all round and none as far from the next as that is from the one after, and what is between them lies deeper and in the dark)
+	Ray.Against = At + Goes * Wall;
+	const float Round = atan2(Goes.y, Goes.x), Next = Round * (9.0 / 6.2831853) + 0.35 * sin(2.0 * Round + 1.0) + 0.2 * sin(3.0 * Round);
+	const float Wide = Opens * (9.0 / 6.2831853) / Level;
+	Ray.Bay = Hall.Stone * lerp(0.2, 1.6, 1.0 - smoothstep(0.17 - Wide, 0.17 + Wide, abs(frac(Next) - 0.5)));
+	// (the body stands in its own light: the floor is darkest under its middle)
+	const float2 Off = (Ray.Meets.xy - Middle.xy) / max(0.75 * Half.xy, 20.0);
+	Ray.Lit = 1.0 - 0.8 * exp(-dot(Off, Off)) * (1.0 - smoothstep(150.0, 300.0, max(Half.x, Half.y)));
+	return Ray;
+}
+
+/** How strong a lamp still is so far from it, as the engine has it. (Power 0: by the square of the way, and nothing at its reach. Otherwise by that power of what is left of its reach, as light does that comes from far off.) */
+float SomaHallFalls(float Far2, float InvReach, float Power)
+{
+	const float Part = Far2 * InvReach * InvReach, Left = saturate(1.0 - Part * Part);
+	return Power == 0.0 ? Left * Left / max(Far2, 1.0) : pow(saturate(1.0 - Part), Power);
+}
+
+/** What of a lamp that burns in the hall is seen along the ray, for each unit of its light: where it shines on the stone behind it and on the floor, and the haze round it. (The flame itself the engine has put on the metal already, as it does with every lamp.) */
+float SomaHallTorch(FSomaHall Hall, FSomaHallRay Ray, float3 Lamp, float InvReach, float Power)
+{
+	const float3 To = Lamp - Ray.At, Onto = Lamp - Ray.Meets;
+	// Where the ray passes it nearest, and how far off that is.
+	const float Along = clamp(dot(To, Ray.Goes), 0.0, Ray.Ends), Spread = Ray.Opens * Along;
+	const float3 Past = To - Ray.Goes * Along;
+	const float Off2 = dot(Past, Past) + Spread * Spread;
+	// (a wall half a metre behind it, for one lamp in three or so, since the others stand free; and what it gives the hall's walls all round)
+	const float Behind = 50.0, B2 = Off2 + Behind * Behind;
+	const float3 Over = Lamp - Ray.Against;
+	const float Over2 = max(dot(Over, Over), 2500.0);
+	const float Wall = (1.0 - Ray.Floor) / PI * (0.3 * Hall.Stone * Behind / (B2 * sqrt(B2)) + Ray.Bay * SomaHallFalls(Over2, InvReach, Power) * saturate(-dot(Over.xy, Ray.Goes.xy) * rsqrt(Over2) / max(length(Ray.Goes.xy), 0.05)));
+	// (what an even haze throws from it into the ray, all the way along that)
+	const float Off = sqrt(Off2 + 64.0);
+	const float Haze = Hall.Haze / (4.0 * PI) * (atan((Ray.Ends - Along) / Off) + atan(Along / Off)) / Off;
+	const float Foot = Ray.Opens * Ray.Down, On2 = dot(Onto, Onto) + Foot * Foot;
+	const float Floor = Ray.Floor * Ray.Stone * Ray.Lit / PI * SomaHallFalls(On2, InvReach, Power) * saturate(Onto.z * rsqrt(On2));
+	return Wall + Haze + Floor;
+}
+
+/** What is seen along the ray of a light that shines one way, for each unit of it: where it lies on the floor, its beam in the haze, and, of one that comes from far off, the window it falls in by. Way: which way it shines. Cone: as the engine has it (GetLightSpotAngles). */
+float SomaHallBeam(FSomaHall Hall, FSomaHallRay Ray, float3 Lamp, float InvReach, float Power, float3 Way, float2 Cone)
+{
+	// On the floor: within its cone, with an edge as soft as the ray is wide there.
+	const float3 Onto = Ray.Meets - Lamp;
+	const float On2 = max(dot(Onto, Onto), 1.0), Near = rsqrt(On2), Soft = 0.5 * Ray.Opens * Ray.Down * Near;
+	const float Within = smoothstep(Cone.x - Soft, Cone.x + 1.0 / max(Cone.y, 1.0) + Soft, dot(Onto, Way) * Near);
+	const float Floor = Ray.Floor * Ray.Stone * Ray.Lit / PI * SomaHallFalls(On2, InvReach, Power) * Within * saturate(-Onto.z * Near);
+	// The beam: where the ray passes its middle nearest, and how much of the ray's way lies in it there. (Fainter than it is in the air of most halls, for it is broad: a mirror full of it would be pale and tell nothing.)
+	const float3 From = Ray.At - Lamp;
+	const float Cos = dot(Ray.Goes, Way), Sin2 = max(1.0 - Cos * Cos, 0.04);
+	const float Along = clamp((Cos * dot(Way, From) - dot(Ray.Goes, From)) / Sin2, 0.0, Ray.Ends);
+	const float3 There = From + Ray.Goes * Along;
+	const float Out = max(dot(There, Way), 1.0), Opens = sqrt(max(1.0 - Cone.x * Cone.x, 0.0)) / max(Cone.x, 0.1);
+	const float3 Aside = There - Way * Out;
+	const float Beam = 0.35 * Hall.Haze / (2.0 * PI) * sqrt(max(Out * Out * Opens * Opens - dot(Aside, Aside), 0.0)) * rsqrt(Sin2) * SomaHallFalls(Out * Out, InvReach, Power);
+	// The window: upright, tall, with a bar down its middle, where the beam has become as wide as one.
+	float Window = 0.0;
+	const float Level = length(Way.xy), Against = -dot(Ray.Goes.xy, Way.xy);
+	BRANCH
+	if (Power != 0.0 && Level > 0.3 && Against > 0.05 * Level)
+	{
+		const float2 In = Way.xy / Level;
+		const float3 Stands = Lamp + Way * min(110.0 / max(Opens, 0.01), 900.0) - Ray.At;
+		const float To = -dot(Stands.xy, In) * Level / Against, Blurs = 2.0 + Ray.Opens * max(To, 0.0);
+		const float3 Pane = Ray.Goes * To - Stands;
+		const float Side = abs(dot(Pane.xy, float2(-In.y, In.x)));
+		Window = 0.22 * (1.0 - smoothstep(48.0 - Blurs, 48.0 + Blurs, Side)) * (1.0 - smoothstep(120.0 - Blurs, 120.0 + Blurs, abs(Pane.z)));
+		Window *= lerp(1.0, smoothstep(4.0 - Blurs, 4.0 + Blurs, Side), saturate(8.0 / Blurs - 0.6)) * step(0.0, To) * step(To, 1.6 * Ray.Ends);
+	}
+	return Floor + Beam + Window;
+}
+
+/** The hall in the dark, for each unit of the light that is everywhere in it (the level's sky light): stone below, a little mist at the height of the eyes, and hardly anything up in the vault. */
+float SomaHallDark(FSomaHallRay Ray)
+{
+	const float Up = Ray.Goes.z;
+	const float Mist = 0.05 * exp(-Up * Up / 0.03), Vault = lerp(0.06, 0.02, smoothstep(0.0, 0.8, Up));
+	return lerp(Vault, Ray.Stone * Ray.Lit, Ray.Floor) + Mist * lerp(1.0, 0.6, Ray.Floor);
+}
+
+#ifndef SOMA_LIQUID_HALL_ALONE
+
+/**
+ * What a point of a metal of a colour mirrors of that hall (cd/m2). Rough: how rough the metal is, which blurs it. Middle: the middle of the box round the whole body, in the world as the picture has it (translated); Half: half of how large that is;
+ * World: the point in the world. HallIs: whether there is a hall (0 to 1), how bright it is, how far off its walls are, how large its slabs; HallOf: how pale its stone is, and how much of the light a metre of its air throws aside.
+ */
+float3 SomaLiquidHall(FMaterialPixelParameters Parameters, float3 Colour, float Rough, float3 Middle, float3 Half, float3 World, float4 HallIs, float4 HallOf)
+{
+	const float3 At = GetTranslatedWorldPosition(Parameters), Goes = normalize(Parameters.ReflectionVector);
+	// (as far as one point of the picture takes in: where the body is bent round within a few points, hard edges would sparkle)
+	const float Opens = 0.012 + 0.8 * saturate(Rough) + 0.7 * min(length(DDX(Goes)) + length(DDY(Goes)), 1.0);
+	float3 Is = 0.0;
+	BRANCH
+	if (HallIs.x > 0.001)
+	{
+		FSomaHall Hall;
+		Hall.Far = max(HallIs.z, 100.0);
+		Hall.Slab = max(HallIs.w, 10.0);
+		Hall.Stone = HallOf.x;
+		Hall.Haze = 0.01 * HallOf.y;
+		const FSomaHallRay Ray = SomaHallLooks(Hall, At, Goes, Opens, Middle, Half, World - At);
+		Is = ResolvedView.SkyLightColor.rgb * SomaHallDark(Ray);
+#if SOMA_LIQUID_LAMPS
+		const uint2 Pixel = uint2((Parameters.SvPosition.xy - ResolvedView.ViewRectMin.xy) * View.LightProbeSizeRatioAndInvSizeRatio.zw);
+		const FCulledLightsGridHeader Lamps = GetCulledLightsGridHeader(ComputeLightGridCellIndex(Pixel, Parameters.SvPosition.w, 0));
+		const uint Num = min(Lamps.NumLights, GetMaxLightsPerCell());
+		LOOP
+		for (uint n = 0; n < Num; ++n)
+		{
+			const FLocalLightData Lamp = GetLocalLightDataFromGrid(Lamps.DataStartIndex + n, 0);
+			const float3 Burns = UnpackLightTranslatedWorldPosition(Lamp), To = Burns - At;
+			const float Reach = UnpackLightInvRadius(Lamp), Power = UnpackLightFalloffExponent(Lamp), Part = dot(To, To) * Reach * Reach;
+			// (A lamp is in the mirror as far as it reaches, and fades out towards there: those beyond that aren't in the engine's list for this place, or come into it and go as the camera turns.
+			// And one that is told to put less of a glint on things, as a fill of light is that burns nowhere, is seen as much less.)
+			float Seen = saturate(1.0 - Part * Part);
+			Seen *= Seen * UnpackLightSpecularScale(Lamp);
+			const bool bOneWay = UnpackLightType(UnpackLightSceneInfoExtraDataPacked(Lamp)) == LIGHT_TYPE_SPOT;
+			Is += UnpackLightColor(Lamp) * (Seen * (bOneWay ? SomaHallBeam(Hall, Ray, Burns, Reach, Power, -UnpackLightDirection(Lamp), GetLightSpotAngles(Lamp)) : SomaHallTorch(Hall, Ray, Burns, Reach, Power)));
+		}
+#endif
+		// (at a slant any metal throws back all colours alike)
+		const float Slant = pow(1.0 - saturate(dot(Parameters.WorldNormal, Parameters.CameraVector)), 5.0);
+		Is *= lerp(Colour, 1.0, Slant) * (HallIs.x * HallIs.y);
+	}
+	return Is;
+}
+
+/**
+ * What a metal of a colour (xyz), so rough (w), is to be for the engine's own light where it has the hall to mirror: a tenth as pale, as far as it is polished. What is rough on it, frost for one, is lit as all else is.
+ *
+ * The engine throws the level's sky light off everything that is lit, and there is no telling it to leave that out for one thing: with its ambient occlusion at nothing, whatever a thing glows with is gone too, and that is what the hall is drawn as. A tenth of an even
+ * light is as little as the hall itself has in its darkest places. The lamps' glints on the metal are hundreds of times brighter than white, so a tenth of them is white still, and as large as before on a metal that is rougher by the fourth root of ten.
+ */
+float4 SomaLiquidHallLeaves(float3 Colour, float Rough, float4 HallIs)
+{
+	const float Has = saturate(HallIs.x) * (1.0 - smoothstep(0.15, 0.4, Rough));
+	return float4(Colour * lerp(1.0, 0.1, Has), Rough * lerp(1.0, 1.778, Has));
+}
+
+#endif

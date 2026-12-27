@@ -12,7 +12,8 @@
 	"Modules": [
 		{ "Name": "SomaLiquidShaders", "Type": "Runtime", "LoadingPhase": "PostConfigInit" },
 		{ "Name": "SomaLiquid", "Type": "Runtime", "LoadingPhase": "PreDefault" },
-		{ "Name": "SomaLiquidEditor", "Type": "Editor", "LoadingPhase": "Default" }
+		{ "Name": "SomaLiquidEditor", "Type": "Editor", "LoadingPhase": "Default" },
+		{ "Name": "SomaLiquidLab", "Type": "UncookedOnly", "LoadingPhase": "Default" }
 	],
 	"Plugins": [
 		{ "Name": "ProceduralMeshComponent", "Enabled": true }

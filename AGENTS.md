@@ -21,6 +21,7 @@ needs nothing but the engine (its plugin `ProceduralMeshComponent`, which every 
 | `USomaFluidBudgetComponent` | How much liquid may lie about in a level, all of it together. |
 | `USomaLiquidMaterials` | The materials that a liquid's look is drawn in, for a game that draws something of its own in it. |
 | `USomaLiquidMirrors` | Liquid in mirrors and in light by rays. |
+| `USomaLiquidHall` | A dark hall for liquids that are metals to mirror, where the engine has no mirrors. |
 
 It goes by the skinned mesh of any character as it is. A game or a plugin whose characters are more than that can have it wet and push those as they are
 ("Bodies of your own", below).
@@ -33,6 +34,10 @@ It goes by the skinned mesh of any character as it is. A game or a plugin whose 
    `Config/Game.ini` has them put into a packaged game.
 
 `python3 Tools/try.py` builds it in an empty project of its own and runs its tests there (`--at-once 5`: all five side by side, 14 minutes for 25 with four cores and 15 GB); `python3 Tools/try.py game` compiles it as a finished game has it.
+
+**To look at it first**, there is a bare room with six scenes in it (honey that is poured, five liquids side by side, a splash, ice, something that melts, a pool on its side), which are the moving pictures of [README.md](README.md). In any project that has the plugin:
+`UnrealEditor <project> "/Engine/Maps/Entry?game=/Script/SomaLiquidLab.SomaLiquidLab" -game -LiquidLab=honey` (or `kinds`, `splash`, `ice`, `melt`, `upright`). Each is a function of a few lines in `Source/SomaLiquidLab/Private/SomaLiquidLab.cpp`
+that uses the plugin as a game does, so they are examples too. `-LiquidLabOf=pearl` shows one with another liquid (`kinds` keeps its five). `python3 Tools/try.py build film` films them. The module is loaded only where a game runs uncooked, and nothing else needs it: to be rid of it, take it out of `SomaLiquid.uplugin` and delete its folder.
 
 The first liquid, in any actor of a running game (one with a root component: an actor that is only code has none until you make one, and is at 0, 0, 0 wherever it was put):
 
@@ -167,7 +172,7 @@ that isn't drawn throws nothing.
 | `Into` (one of its own) | Another `USomaFluidComponent` for the drops, such as the level's (`USomaFluidComponent::Of`): they are as wide as that has them then. |
 | `SeenFrom` (3000 cm) | Further than this from every player's view nothing is thrown, and no surface is stirred by it. 0: wherever it is. |
 
-`MakeDrops()` gives the loose liquid that its drops go into, and makes it if nothing has been thrown yet: for a part of yours that throws drops of its own, or to have it made before the first leap. `GetNumThrown()`, `GetThrown()` (cm3), `GetDrops()` and `GetCostMs()` say what it has done. `soma.FluidTrace 1` has a line for each splash, and one a second for what its own work takes.
+`MakeDrops()` gives the loose liquid that its drops go into, and makes it if nothing has been thrown yet: for a part of yours that throws drops of its own, or to have it made before the first leap. What it throws is drawn with the pool's own water behind it, which the engine leaves out by itself; drops of yours that come up out of a pool need that said: `SetSeenBefore(Middle, HalfSize, Yaw)` on the loose liquid that they go into, with the pool's place and size. `GetNumThrown()`, `GetThrown()` (cm3), `GetDrops()` and `GetCostMs()` say what it has done. `soma.FluidTrace 1` has a line for each splash, and one a second for what its own work takes.
 
 **What it costs**, on a cloud machine without a graphics chip (not measured on a Mac yet): its own work is 0.01 ms a frame, 0.1 ms in the two frames a second in which it looks round for pools and guests, and
 1 to 3 ms in the dearest frame of a leap. A creature with a skin of 423,000 triangles takes 2 ms once, when it is first found. The rest is its drops', which cost what loose liquid does (they are solved in two
@@ -258,8 +263,8 @@ The world's loose liquid (`USomaFluidComponent`) and every spout (`USomaSpoutCom
 | `HoldFrozen(At, Round)` | For this frame, frozen liquid holds on to a place where nothing solid stands: a wire mesh, a thread, a spout of your own. |
 
 `USomaColds::OnIce` says it here too, with nothing for `On`. **Frost is seen on it** as on a pool's ice: feathers on what is only cold, which goes dull under them, and on what is set clear ice with white on top of it, along its outline and
-where the cold ends (`Frosts` of its look; `Shaders/Private/SomaLiquidFrost.ush`). A material of your own is told how cold the skin is at each point by the vertex colour: white where nothing is cold, less red the colder it is, less green the further it is
-set. In mirrors that are traced by rays there is none on it.
+where the cold ends (`Frosts` of its look; `Shaders/Private/SomaLiquidFrost.ush`). A material of your own is told how cold the skin is at each point by the red and the green of its vertex colour: both full where nothing is cold, less red the colder it is, less green the further it is
+set. (Its blue and alpha say something else: "How fast it goes", below.) In mirrors that are traced by rays there is none on it.
 What has been run, all of it without a picture on 5.8.4 for Linux, in a game: water in a puddle, a stream, a tap and jets; oil, glue, honey and cheese in some of them; and the steps of the graphics chip held against the processor's with cold and set liquid, on a software Vulkan. Not on Metal.
 
 ## A pool on its side, to walk through: `USomaUprightPoolComponent` (experimental)
@@ -569,7 +574,7 @@ there already keeps the look that it was made with. `SomaLiquids.h` says what ea
 | For | Numbers |
 |---|---|
 | Everything | `Iridescence` (0 to 2: how much of a sheen of colours, as a film of oil on water has, on the liquid, on what it leaves on skin, on a pool of it and on its beads alike; the pearl 1, oil 0.5, the slime 0.3, the others 0), `SheenOwn` (0 to 1: how much of that sheen goes over into shades between the liquid's `Colour` and its `RimColour`, in the same bands. The sheen has pale colours of its own, and beside a warm lamp a deep blue liquid with much of it was pink, yellow and green, and so is one whose `RimColour` has much red; the slime 0.8, the others 0. Materials that were made before 2026-12-26 pass over it), `Glows` (how much it glows, against what its kind does), `Metal` (experimental: 1, it mirrors as quicksilver does, in its own colour. With more than 0.5 it is drawn as a solid metal, loose, in a pool and as a creature's skin, in materials of their own: nothing is seen through it, and it mirrors right up to the floor that it lies on and to whoever stands in it. The film that it leaves on somebody is that metal too, as far as it hides them. How bright a metal is is how much of what is round it its colour throws back: in a room lit by a few lamps a deep blue one (0.10/0.32/0.95) is dark lacquer, and silver (0.72/0.73/0.75) a mirror. A mirror in a dark place is dark however bright its colour is, for there is little to be seen in it. A bead, and what is drawn as one with other liquids (`bDrawnAsOne`), is a metal by seven tenths. Give it `Shows` and `PoolCovers` 1 with it), `Gleam` (experimental, for a metal in a dark place, loose, in a pool and as a creature's skin: a bright sky with a level edge and a few tall windows that only it sees, under what is truly round it, so that it is seen to be polished where there is hardly any light. 1 is as bright as white stone there: it goes by the level's sky light, and is nothing where there is none. What of it lies level, as a puddle or a pool does, stays an honest mirror: an even sky in it looks like pale paint. Every look comes with 0). |
-| The liquid where it runs, pours and lies | `Colour`, `RimColour`, `RimBy` (its own colour straight on and slantwise); `Takes`, `Scatters` (what a cm of it takes and scatters of red, green and blue: clear or cloudy, and of what colour in depth); `ScattersOn` (how much of that goes on nearly the way it came: 0 as it comes, the alabaster 0.84. The more, the less it glows in the air with a lamp behind it, and least where it is thin, a splash or a drop); `Shows`, `ShowsInAir`, `ShowsThin` (how much of its own colour shows over what is seen through it: 0, only what the light it takes leaves; 1, paint. What is clear and round in the air, a drop or a strand, shows the lamps behind it as well, as a lens does: the less of its own colour it has there, the more); `Roughness`, `Shine`, `ShineInAir`; `SheenStraight`, `SheenSlant`, `SheenPower`, `SheenInAir` (how the sheen lies on it); `DeepensInAir`. |
+| The liquid where it runs, pours and lies | `Colour`, `RimColour`, `RimBy` (its own colour straight on and slantwise); `Takes`, `Scatters` (what a cm of it takes and scatters of red, green and blue: clear or cloudy, and of what colour in depth); `ScattersOn` (how much of that goes on nearly the way it came: 0 as it comes, the alabaster 0.84. The more, the less it glows in the air with a lamp behind it, and least where it is thin, a splash or a drop); `Shows`, `ShowsInAir`, `ShowsThin` (how much of its own colour shows over what is seen through it: 0, only what the light it takes leaves; 1, paint. `ShowsThin` is for what is thin and round, a drop or a thread; what is thin and flat goes by `ShowsInAir`. For a liquid that is to be clear leave the first two next to nothing, as water has them, 0.015: the engine lights that colour without shadows, and in a dark room a twentieth of a pale one is white paper. What is clear and round in the air, a drop or a strand, shows the lamps behind it as well, as a lens does: the less of its own colour it has there, the more); `Roughness`, `Shine`, `ShineInAir`; `SheenStraight`, `SheenSlant`, `SheenPower`, `SheenInAir` (how the sheen lies on it); `DeepensInAir`. |
 | What it leaves on skin | `CoatColour` (black: only wet, darker and glossy), `CoatShows` (how much a pool's coat hides of the skin), `CoatShowsLeft` (the same where loose liquid has run), `CoatTints` (how many cm of the liquid the skin is seen through: honey's 0.3 tints it golden and hides next to nothing; 0, the coat only paints), `CoatRoughness`, `CoatRoughnessOnCloth` (no smoother than this on what is worn: a film there follows the weave; 0.35 as it comes, thick liquids less), `CoatShine`, `CoatSheen`, `CoatGlow`; `CoatSpreads` (how far a drop of it goes: 1, as far as the drop wets; glue 10, for it is pressed out flat where it lies), `CoatSplat` (how thick, in cm, what an orb of it leaves where it bursts lies; glue 0.4; 0, only what its drops come to). |
 | The surface of a pool | `PoolColour`, `PoolRimColour`, `PoolRimByRides`, `PoolRimBySlant`, `PoolBrokenColour`, `PoolBrokenBy`; `PoolSheenStraight`, `PoolSheenSlant`, `PoolSheenPower`, `PoolSheenLevel`, `PoolPatchy`; `PoolGlowColour`, `PoolGlowStraight`, `PoolGlow`; `PoolRoughness`, `PoolShine`; `PoolCovers`, `PoolCoversShallow`, `PoolCoversBroken`, `PoolCoversBrokenShallow` (how much of the surface's own colour shows over what is seen down through it); `PoolSeenInto`, `PoolSeenIntoShallow` (how far one sees down into it, cm), `PoolTakes`, `PoolScatters`; `PoolShimmer`; and, experimental: `PoolNet` (0 to 4: how strongly small ripples run all over it, always and from every side; 0 as it comes, 0.4 a surface at rest that is alive; from 0.5 on they hide the rings that somebody strikes in it), `PoolNetWide` (how wide the widest of them are, cm; 22 as it comes), `PoolGlowDeep` (cm: so far behind the surface lies the light that it glows with, `PoolGlow`, as in a pool with its lamps on, seen through every wave; 0 as it comes, in the surface itself. For a pool that stands on its side: one in a floor glows evenly whatever this says). Materials that were made before 2026-12-26, 19:00 UTC, pass over these three. |
 | A bead | `BeadColour`, `BeadRoughness`, `BeadSheen`, `BeadGlow`. |
@@ -723,7 +728,7 @@ lie closed and is not drawn: what is seen there is the film it leaves. The skin 
 itself off from the next. On, all of them are drawn as one body, and where two meet the look of the one goes over into that of
 the other with no edge between them: for eight liquids with looks of their own at the most, and any number that lie
 part way between two of those (`AddBetween(One, Other, Part)`, `USomaLiquids::Between`; between one that springs back and one that doesn't
-lies one that springs back the less, with the strands of the first). A spout can change what
+lies one that springs back the less, with the strands of the first; between a metal and one that is none it is a metal that gets darker, black glass half way, and then the other as it clears up; `USomaLiquids::MixLooks` gives the look that lies between two by its numbers alone). A spout can change what
 it pours as it pours, with `Into` (another liquid) and `PartInto` (0 to 1, how far it has gone over to that): what
 is out already stays what it was. They are drawn in the plugin's own material (`M_SomaLiquidMixed`) then.
 
@@ -733,6 +738,11 @@ the liquid there (1: something solid; 0: the liquid's own far side, as in a stre
 `M_SomaLiquidLoose` is such a material: the engine's Single Layer Water, with what it absorbs and scatters
 scaled down to the liquid's own thickness. Left alone, that shading model takes water to reach as far as the
 scene behind it, and draws a thread of honey in the air nearly black.
+
+**How fast it goes (experimental, since 2026-12-26).** Where Unreal smooths the picture over several frames (TSR, and TAA) it has to know where each point of it was in the last one. What it isn't told of it takes to stand still, and most small drops that fly are then left out: before a stone floor hardly any are left of a splash that is full of them in each
+picture by itself. So each point of the skin says how fast the liquid goes there, in the blue and the alpha of its vertex colour, and `M_SomaLiquidLoose`, `M_SomaLiquidMixed` and `M_SomaLiquidMetal` pass that on. There is nothing to set. The skin that the graphics chip makes says it, the one that the processor makes (`soma.FluidGpu 0`) does not.
+A material of your own reads it with `SomaLiquidGoes(Blue, Alpha)` (`/Plugin/SomaLiquid/Private/SomaLiquidGoes.ush`, in a *Custom* node: cm/s, in the world, and nothing on any other mesh), and passes it on by its *World Position Offset*: a `PreviousFrameSwitch` with 0 for the current frame, and for the previous one what that gives times minus the frame's time.
+**With TSR `r.TSR.Resurrection 0` is better.** 1, which the engine's second level of smoothing sets, takes pieces of the picture from frames that are a while ago, and where clear liquid moved before something bright a fine dark grid was in it, on a software Vulkan at least. With 0 there is none.
 
 **A layer of a liquid on a mesh of your own (experimental): `ESomaLiquidSurface::Layer`.** Something that is not loose and is not simulated here, but is to look like the liquid that is: a coat on a cloth, a glaze on a pot. It is
 drawn on the mesh itself, as something laid over it, in the liquid's own look, as deep at each place as a texture over the mesh's first texture coordinates says (its red, in cm). How it gets there is yours.
@@ -1023,6 +1033,8 @@ liquid, which gives the same and costs more; 2: that too, and the trace says wha
 `soma.FluidSpeaks` (0.35) is how many of a skin's, a garment's and a drawn cloth's points say where it is, for a mesh is often much finer than a liquid
 can tell: of those that face about the same way no two lie closer together than this share of what one speaks for, which is twice the liquid's `ParticleSize`.
 The coarser the liquid, the fewer (0: all of them, which costs the graphics chip more; marks on the skin and what touches it go by all of them either way);
+`soma.FluidBetween` (1) leaves out the places between a skin's or a garment's vertices that speak for nothing (0: they are looked at in every tick, as until 2026-12-26);
+`soma.FluidHangs` (1) looks for cloth that hangs far from its bones where it hung last (0: as far round its bones on every side as any of it has been, which has nearly all of it looked at for a few drops);
 `soma.FluidUnder` (1) leaves out what is known to lie under something else that is drawn there (a plugin with bodies of its own says so, `GetUnder` and `SkinUnder`; 0: all of it is solid, as before 2026-12-25; the trace says
 how many points it is, `fluidu t=`);
 `soma.FluidTogether` (1) has what is solid to several components' liquid found side by side, for all of them as the first one ticks (0: for each by itself, one after the other; the same comes out);
@@ -1178,6 +1190,35 @@ out to a film. In the air clear liquid is a pale grey. Not shown: the films that
 the processor makes (`soma.FluidGpu 0`). A solid material of your own on a liquid or a pool is shown as it is. A pool's own
 surface is kept from the rays (`SetVisibleInRayTracing`) while it has a twin, and given back after. While a loose liquid has a twin
 it gets a new skin in every tick, whether or not a camera has it in view: a stream behind somebody runs smoothly in the mirror before them.
+
+## Metals where the engine has no mirrors: `USomaLiquidHall` (experimental)
+
+A polished metal (`Metal`, `USomaLiquids::InMetal`) is nothing but what is round it. With Lumen's reflections, by rays or without, that is your level. Without them (`r.ReflectionMethod` 0 or 2, a low level of quality, a machine that can't do
+them) all that the engine gives it is the level's sky light, the same from everywhere, and the lamps' glints. Out of doors that will do. In a dark hall it is grey plastic. For a level like that there is a hall of the plugin's own to mirror: a floor of
+slabs under whatever is of metal, walls with pillars some metres off, a vault in the dark, and a little haze, all of it in the light of the lamps that truly burn near it, from where they truly are. So the bright places run over a body that turns as the real hall's would, and
+a lamp that moves or goes out does so in the mirror too.
+
+```cpp
+#include "SomaLiquidHall.h"
+
+if (USomaLiquidHall* Hall = USomaLiquidHall::Of(this))    // none in a run that draws nothing
+{
+    Hall->bShows = true;         // this level is a dark hall. Off as it comes, for under an open sky it would be wrong
+    Hall->Bright = 1.f;          // how bright it is in them, against what the lamps would make of it
+    Hall->Far = 700.f;           // how far off its walls stand (cm)
+    Hall->Slab = 95.f;           // how large the slabs of its floor are (cm)
+    Hall->Stone = 0.09f;         // how much of the light its stone throws back
+    Hall->Haze = 0.004f;         // how much of the light a metre of its air throws aside
+}
+```
+
+All else goes by itself: it comes where the engine's mirrors are missing and goes where they are there, also while the game runs (`IsSeen()`; `GetWhyNot(this)` says why it isn't there). `soma.LiquidHall 0` takes it out, and `1` shows it whether a level has asked
+for it or not and beside the engine's mirrors too, to look at it: that is how to see it in a level that doesn't ask for it. The liquid itself has it, a pool and the skin of a creature (`M_SomaLiquidMetal`, `MetalPool`, `WornMetal`), in place of the sky light and of the look's own `Gleam`; frost on a metal is lit as before. It isn't the
+real level: nothing of that is in it but its lamps, and nobody who stands before it. Each lamp in the engine's list for that piece of the picture costs one more look, at the points that show such a metal and nowhere else.
+
+**For a material of your own** that is a mirror, too: a custom node that includes `/Plugin/SomaLiquid/Private/SomaLiquidHall.ush` and calls `SomaLiquidHall`, into what the material glows with, and one that calls `SomaLiquidHallLeaves`, into its colour
+and its roughness, with the two numbers of the collection `MPC_SomaLiquidHall` (`USomaLiquidHall::Collection()`). The shader says what each of them is. (Why its colour: Unreal throws the sky light off everything that is lit and can't be told to leave out
+one thing. With a material's ambient occlusion at 0 what it glows with is gone as well, where there is no bounced light: the engine lays both over that together.)
 
 ## Bodies of your own
 

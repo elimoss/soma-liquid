@@ -1,5 +1,6 @@
 #include "SomaFluidSolver.h"
 
+#include "Algo/BinarySearch.h"
 #include "Async/ParallelFor.h"
 
 #include <algorithm>
@@ -91,6 +92,16 @@ void FSomaFluidSolids::Reset()
 	ShapeCells.At.Reset();
 }
 
+int32 FSomaFluidSolids::FCloud::PointOf(int32 Place) const
+{
+	if (Again == INDEX_NONE)
+	{
+		return Where.IsValidIndex(Place) ? Where[Place] : INDEX_NONE;
+	}
+	const int32 Point = Algo::LowerBound(From, Place);
+	return From.IsValidIndex(Point) && From[Point] == Place ? Point : INDEX_NONE;
+}
+
 FSomaFluidSolids::FCloud& FSomaFluidSolids::AddCloud()
 {
 	// (adding one may move the others: nobody keeps hold of a cloud over this)
@@ -111,6 +122,7 @@ FSomaFluidSolids::FCloud& FSomaFluidSolids::AddCloud()
 	Cloud.Covers = 1.2f;
 	Cloud.bStands = false;
 	Cloud.Tag = INDEX_NONE;
+	Cloud.Again = INDEX_NONE;
 	Cloud.Body = INDEX_NONE;
 	Cloud.Took = 0.f;
 	Cloud.bJumped = false;
@@ -3848,7 +3860,7 @@ void FSomaFluidSolver::Step(float Dt, const FSomaFluidSolids& Solids)
 		int32& Now = NowIs.Add_GetRef(INDEX_NONE);
 		for (int32 Cloud = 0; Cloud < Solids.NumClouds && Now == INDEX_NONE && Rode.X != INDEX_NONE; ++Cloud)
 		{
-			Now = Solids.Clouds[Cloud].Tag == Rode.X && Solids.Clouds[Cloud].Where.Num() == Rode.Y ? Cloud : INDEX_NONE;
+			Now = Solids.Clouds[Cloud].KnownBy() == Rode.X && Solids.Clouds[Cloud].Where.Num() == Rode.Y ? Cloud : INDEX_NONE;
 		}
 	}
 	ParallelFor(TEXT("SomaFluidCarried"), Count, 1024, [this, &Solids, &JumpedNow, &MayGo, &NowIs, Dt, Far, Rest, Stand, bRides, bByPoint](int32 i)
@@ -3919,9 +3931,9 @@ void FSomaFluidSolver::Step(float Dt, const FSomaFluidSolids& Solids)
 			// (the point it lay on, by the place of the mesh it was: found again among this frame's points)
 			if (RodeFrom.IsValidIndex(Lay) && RodeFrom[Lay].IsValidIndex(RideElement[i]))
 			{
-				const int32 Place = RodeFrom[Lay][RideElement[i]];
-				const int32 Point = On.Where.IsValidIndex(Place) ? On.Where[Place] : INDEX_NONE;
-				if (On.Going.IsValidIndex(Point))
+				const int32 Point = On.PointOf(RodeFrom[Lay][RideElement[i]]);
+				// (what is drawn can be drawn otherwise from one frame to the next where nothing moves, a sheet's edge: the place is still the one under it if it is where that would be by now)
+				if (On.Going.IsValidIndex(Point) && (On.Again == INDEX_NONE || FVector3f::DistSquared(On.At[Point], At[i] + RideOff[i] + On.Going[Point] * Took) < FMath::Square(On.Covers)))
 				{
 					Under.Going = On.Going[Point];
 					bUnder = true;
@@ -4008,7 +4020,7 @@ void FSomaFluidSolver::Step(float Dt, const FSomaFluidSolids& Solids)
 	RodeFrom.SetNum(FMath::Max(RodeFrom.Num(), Solids.NumClouds), EAllowShrinking::No);
 	for (int32 Cloud = 0; Cloud < Solids.NumClouds; ++Cloud)
 	{
-		RodeClouds[Cloud] = FIntPoint(Solids.Clouds[Cloud].Tag, Solids.Clouds[Cloud].Where.Num());
+		RodeClouds[Cloud] = FIntPoint(Solids.Clouds[Cloud].KnownBy(), Solids.Clouds[Cloud].Where.Num());
 		RodeFrom[Cloud] = Solids.Clouds[Cloud].From;
 	}
 	WentFor += double(Each) * double(Steps);

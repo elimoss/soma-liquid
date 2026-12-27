@@ -14,8 +14,8 @@
  */
 #pragma once
 
-// (The engine lists the lamps near each small piece of the picture, and only the pass that draws the water has that list. In all others nothing is added.)
-#if PIXELSHADER && MATERIAL_SHADINGMODEL_SINGLELAYERWATER && SHADING_PATH_DEFERRED && defined(IS_BASE_PASS) && IS_MOBILE_BASE_PASS == 0
+// (The engine lists the lamps near each small piece of the picture, and only the passes that draw the water and what is solid have that list. In all others nothing is added.)
+#if PIXELSHADER && SHADING_PATH_DEFERRED && defined(IS_BASE_PASS) && IS_MOBILE_BASE_PASS == 0 && (MATERIAL_SHADINGMODEL_SINGLELAYERWATER || (MATERIAL_SHADINGMODEL_DEFAULT_LIT && !MATERIALBLENDING_ANY_TRANSLUCENT))
 	#define SOMA_LIQUID_LAMPS 1
 	// (the engine gives the list this name further on, for the same functions)
 	#ifndef ForwardLightStruct

@@ -7,6 +7,11 @@
 #include "SomaFluidPointGrid.h"
 #include "SomaFluidRoom.h"
 
+static TAutoConsoleVariable<int32> CVarSomaFluidBetween(TEXT("soma.FluidBetween"), 1,
+	TEXT("Which places between a skin's vertices, or a garment's, the loose liquid knows of where those lie far apart. 1: only those that speak for the surface (soma.FluidSpeaks). 0: all of them, as until 2026-12-26 (for comparing: nothing goes by where the others are but the marks that liquid leaves, and each is looked at in every tick). Read as a liquid first comes to it."));
+static TAutoConsoleVariable<int32> CVarSomaFluidHangs(TEXT("soma.FluidHangs"), 1,
+	TEXT("How the loose liquid knows which parts of a cloth that swings far from its bones it may come to. 1: by where each of them hung when it was last looked at. 0: all of it is reckoned with as far off its bones on every side as any of it has been, as until 2026-12-26 (for comparing)."));
+
 /**
  * Which numbers have been had, each found by what it is or stands for. A mesh asks for tens of thousands of them one after another, and a TMap or a TSet takes
  * a tenth of a microsecond for each and gets its room bit by bit: this is one list, as long as it will be from the start, and looks where a number would be.
@@ -586,7 +591,89 @@ FSomaFluidPose& FSomaFluidSkin::Notes(uint32 Tick, const FVector& Origin)
 	}
 	Stands(Origin, Is);
 	SomaFluidRooms(Runs, Is);
+	Is.Strays = Strays;
+	Is.bHangs = false;
+	const bool bLoose = Strays > Loose && Is.Rooms.Num() == Runs.Num() && CVarSomaFluidHangs.GetValueOnAnyThread() != 0;
+	ByBones.Reset();
+	if (bLoose)
+	{
+		ByBones = Is.Rooms;
+	}
+	if (const uint32 Ago = Tick - HungIn; bLoose && HungBy.Num() == Runs.Num() && Ago >= 1 && Ago <= HangsFor)
+	{
+		Is.bHangs = true;
+		Is.Strays = FMath::Min(StraysHung, Strays);
+		Is.Round = FBox3f(ForceInit);
+		for (int32 Run = 0; Run < Runs.Num(); ++Run)
+		{
+			if (FBox3f& Box = Is.Rooms[Run]; Box.IsValid && HungBy[Run].IsValid)
+			{
+				// (it goes on swinging as it did, and somewhat otherwise)
+				const float More = FMath::Min((2.f + 1.5f * HungOn[Run]) * float(Ago), Strays);
+				Box = FBox3f(Box.Min + HungBy[Run].Min - FVector3f(More), Box.Max + HungBy[Run].Max + FVector3f(More));
+			}
+			Is.Round += Is.Rooms[Run];
+		}
+	}
 	return Is;
+}
+
+void FSomaFluidSkin::Hangs(float Strayed)
+{
+	FSomaFluidPose& Is = Now();
+	if (Is.bHangs)
+	{
+		StraysHung = FMath::Max3(0.98f * StraysHung, FMath::Min(1.5f * Strayed + 2.f, Strays), 2.f);
+	}
+	const FSomaFluidPlaces Its(*this, &Is, Made());
+	if (ByBones.Num() != Runs.Num() || CornersFrom.Num() != Runs.Num() + 1 || !Its.IsKnown())
+	{
+		return;
+	}
+	const bool bFollows = HungBy.Num() == Runs.Num() && Is.Tick - HungIn <= HangsFor;
+	if (bFollows && Is.bHangs && 8 * Near.Num() >= 7 * Runs.Num() && Is.Tick - HungIn < 4)
+	{
+		// (liquid is nearly all over it: there is little to be left out, and so it is seldom looked at anew)
+		return;
+	}
+	const float OverAgo = bFollows ? 1.f / float(FMath::Max(Is.Tick - HungIn, 1u)) : 0.f;
+	HungBy.SetNum(Runs.Num());
+	HungOn.SetNum(Runs.Num());
+	const bool bLaid = Is.Laid.Num() == NumVerts;
+	ParallelFor(TEXT("SomaFluidHangs"), Runs.Num(), 32, [&](int32 Run)
+	{
+		FBox3f Box(ForceInit);
+		// (one in three of the vertices that it goes by: what is further out by a little is in Strays)
+		for (int32 n = CornersFrom[Run]; n < CornersFrom[Run + 1]; n += 3)
+		{
+			const int32 v = Corners[n];
+			Box += bLaid && Is.Laid[v] == FSomaFluidPose::IsLaid ? Is.At[v] : Its.Vertex(v);
+		}
+		const FBox3f& Bones = ByBones[Run];
+		if (!Box.IsValid || !Bones.IsValid)
+		{
+			HungBy[Run] = FBox3f(ForceInit);
+			HungOn[Run] = 0.f;
+			return;
+		}
+		// (from the one to the other: no box itself, for its least may be over its most)
+		FBox3f By;
+		By.Min = Box.Min - Bones.Min;
+		By.Max = Box.Max - Bones.Max;
+		By.IsValid = 1;
+		HungOn[Run] = bFollows && HungBy[Run].IsValid ? OverAgo * FMath::Max((By.Min - HungBy[Run].Min).GetAbsMax(), (By.Max - HungBy[Run].Max).GetAbsMax()) : 0.5f * Loose;
+		HungBy[Run] = By;
+		// (and that is where it was in this pose, for the ticks to come)
+		Is.Rooms[Run] = Box;
+	});
+	Is.Round = FBox3f(ForceInit);
+	for (const FBox3f& Each : Is.Rooms)
+	{
+		Is.Round += Each;
+	}
+	Is.bHangs = true;
+	Is.Strays = FMath::Min(StraysHung, Strays);
+	HungIn = Is.Tick;
 }
 
 void FSomaFluidSkin::Stands(const FVector& Origin, FSomaFluidPose& Is) const
@@ -603,22 +690,22 @@ void FSomaFluidSkin::Stands(const FVector& Origin, FSomaFluidPose& Is) const
 
 FBox3f FSomaFluidSkin::Within(const FSomaFluidPose* Before, const FSomaFluidPose* Then) const
 {
-	FBox3f Box = Now().Round;
-	if (Now().Rooms.Num() == 0 || !Box.IsValid)
+	if (Now().Rooms.Num() == 0 || !Now().Round.IsValid)
 	{
 		return FBox3f(ForceInit);
 	}
-	if (Before)
+	// (and somewhat more than it is reckoned to stray)
+	FBox3f Box = Now().Round.ExpandBy(Now().Strays + 3.f);
+	if (Before && Before->Round.IsValid)
 	{
-		Box += Before->Round;
+		Box += Before->Round.ExpandBy(Before->Strays + 3.f);
 	}
 	if (Then && Then->Round.IsValid)
 	{
 		const FMatrix44f* const By = SomaFluidThenBy(Before);
-		Box += By ? Then->Round.TransformBy(*By) : Then->Round;
+		Box += (By ? Then->Round.TransformBy(*By) : Then->Round).ExpandBy(Then->Strays + 3.f);
 	}
-	// (and somewhat more than it is reckoned to stray)
-	return Box.ExpandBy(Strays + 3.f);
+	return Box;
 }
 
 void FSomaFluidSkin::PosesBones(TArray<FMatrix44f>& Out)
@@ -672,7 +759,7 @@ static FBox3f SomaFluidRunBox(const FSomaFluidSkin& Skin, const FSomaFluidPose* 
 	{
 		return FBox3f(ForceInit);
 	}
-	const FBox3f Box = Pose->Rooms[Run].ExpandBy(Skin.Strays);
+	const FBox3f Box = Pose->Rooms[Run].ExpandBy(Pose->Strays);
 	return By ? Box.TransformBy(*By) : Box;
 }
 
@@ -819,6 +906,23 @@ void FSomaFluidLearnt::Reads(const FSomaFluidSkinRest& Rest, TConstArrayView<FMa
 	SomaFluidMakeSamples(Held.Num() > 0 ? TConstArrayView<FVector3f>(Held) : Rest.At, Triangles, Apart, Samples);
 	// (as it was made no part of it lies against another)
 	SomaFluidSpeakers(Rest.At, Triangles, Samples, Close, Speaks);
+	// (Of the places between, those that speak for nothing are left out: each would be looked at in every tick, and a piece of cloth with large triangles on both of its sides has several times as
+	// many of them as vertices. The vertices all stay, for what is wet is told by those.)
+	if (Speaks.Num() > 0 && CVarSomaFluidBetween.GetValueOnAnyThread() != 0)
+	{
+		const int32 NumRest = Rest.At.Num();
+		int32 Kept = 0;
+		for (int32 s = 0; s < Samples.Num(); ++s)
+		{
+			if (Speaks[NumRest + s])
+			{
+				Samples[Kept] = Samples[s];
+				Speaks[NumRest + Kept++] = 1;
+			}
+		}
+		Samples.SetNum(Kept);
+		Speaks.SetNum(NumRest + Kept);
+	}
 	TArray<FIntVector> Between;
 	Between.Reserve(Samples.Num());
 	for (const FSomaFluidSample& Each : Samples)
@@ -955,12 +1059,16 @@ void FSomaFluidSkin::Learns(float Apart, float Close)
 	CornersFrom = MoveTemp(Is.CornersFrom);
 	LearntFrom = Source();
 	Strays = 0.f;
+	HungBy.Reset();
+	StraysHung = 2.f;
 	for (FSomaFluidPose& Each : Poses)
 	{
 		// (what was noted before is of other runs, or of none)
 		Each.Tick = &Each == &Now() ? Each.Tick : 0;
 	}
 	SomaFluidRooms(Runs, Now());
+	Now().Strays = 0.f;
+	Now().bHangs = false;
 }
 
 bool FSomaFluidSkin::Vertices(const FSomaFluidPose& In, TArray<FVector3f>& Out, const TArray<int32>* Which) const
@@ -1619,7 +1727,7 @@ void FSomaFluidGoes::Notes(TConstArrayView<FSomaFluidSkin*> Skins, uint32 Before
 			{
 				const FVector3f Lay = Was->Rooms[Run].GetCenter();
 				const FVector3f Going = (Now.Rooms[Run].GetCenter() - (Now.bCarried ? FVector3f(Now.Jump.TransformPosition(Lay)) : Lay)) / Now.Took;
-				Adds({ (Now.Rooms[Run] + Was->Rooms[Run]).ExpandBy(Skin->Strays + Still), Going.GetClampedToMaxSize(Sim.TopSpeed), 0.f });
+				Adds({ (Now.Rooms[Run].ExpandBy(Now.Strays) + Was->Rooms[Run].ExpandBy(Was->Strays)).ExpandBy(Still), Going.GetClampedToMaxSize(Sim.TopSpeed), 0.f });
 			}
 		}
 	}

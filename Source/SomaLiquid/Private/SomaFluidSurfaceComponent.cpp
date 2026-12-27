@@ -113,6 +113,8 @@ public:
 		, Material(Component->GetMaterial(0))
 		, MaterialRelevance(Component->GetMaterialRelevance(GetScene().GetShaderPlatform()))
 	{
+		// (it stands where it is while the liquid in it goes about, and that says itself how it moves)
+		bAlwaysHasVelocity = true;
 		if (!Material)
 		{
 			Material = UMaterial::GetDefaultMaterial(MD_Surface);
@@ -138,7 +140,6 @@ public:
 		Bind(Place, Skin->Place);
 		Bind(Ways, Skin->Ways);
 		Bind(Behind, Skin->Behind);
-		Bind(Tint, Skin->Tint);
 		Index.InitResource(RHICmdList);
 		Index.IndexBufferRHI = Skin->Index->GetRHI();
 		FLocalVertexFactory::FDataType Data;
@@ -156,9 +157,9 @@ public:
 		Data.TextureCoordinatesSRV = View(Skin->Behind, PF_G32R32F);
 		Data.NumTexCoords = Pairs;
 		Data.LightMapCoordinateIndex = 0;
-		// (white, but for what is cold: as the skin made on the processor is)
-		Data.ColorComponent = FVertexStreamComponent(&Tint, 0, 4, VET_Color, EVertexStreamUsage::ManualFetch);
-		Data.ColorComponentsSRV = View(Skin->Tint, PF_R8G8B8A8);
+		// (white, but for what is cold: as the skin made on the processor is. And in two parts of it that nobody sees, which that one leaves full, how fast it goes: SomaLiquidGoes.ush. It is there for a vertex shader that
+		// fetches it by itself and nowhere else, as every chip has it that can make a skin: as a stream the engine takes no colour but one of a byte to a part)
+		Data.ColorComponentsSRV = View(Skin->Tint, PF_R16G16B16A16_UNORM);
 		Data.ColorIndexMask = ~0u;
 		Factory.SetData(RHICmdList, Data);
 		Factory.InitResource(RHICmdList);
@@ -168,7 +169,6 @@ public:
 	{
 		Factory.ReleaseResource();
 		Index.ReleaseResource();
-		Tint.ReleaseResource();
 		Behind.ReleaseResource();
 		Ways.ReleaseResource();
 		Place.ReleaseResource();
@@ -239,7 +239,6 @@ private:
 	FVertexBuffer Place;
 	FVertexBuffer Ways;
 	FVertexBuffer Behind;
-	FVertexBuffer Tint;
 	FIndexBuffer Index;
 	FLocalVertexFactory Factory;
 	UMaterialInterface* Material = nullptr;

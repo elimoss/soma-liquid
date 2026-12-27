@@ -404,6 +404,8 @@ void USomaSplashComponent::Strike(FSomaSplashPool& Each, float DeltaTime)
 		Each.Volume += Volume;
 		Each.At += (Told.At + FVector(0.0, 0.0, Middle.Z)) * Volume;
 		Each.Struck = FMath::Max(Each.Struck, Told.Pace);
+		// (what is seen through them is mostly the pool that they come out of)
+		To->SetSeenBefore(Middle, FVector2D(Pool->HalfSize.X, Pool->HalfSize.Y), float(Pool->GetComponentRotation().Yaw));
 	}
 	const double Now = GetWorld()->GetTimeSeconds();
 	if (Each.Volume > 0.0 && (Now - Each.ToldAt > 0.1 || Now < Each.ToldAt))

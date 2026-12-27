@@ -5,11 +5,16 @@
 #include "Engine/Texture2D.h"
 #include "Materials/Material.h"
 #include "Materials/MaterialExpressionCameraVectorWS.h"
+#include "Materials/MaterialExpressionCollectionParameter.h"
 #include "Materials/MaterialExpressionComponentMask.h"
 #include "Materials/MaterialExpressionConstant.h"
+#include "Materials/MaterialExpressionConstant3Vector.h"
 #include "Materials/MaterialExpressionCustom.h"
 #include "Materials/MaterialExpressionMultiply.h"
+#include "Materials/MaterialExpressionObjectBounds.h"
+#include "Materials/MaterialExpressionObjectPositionWS.h"
 #include "Materials/MaterialExpressionPixelDepth.h"
+#include "Materials/MaterialExpressionPreviousFrameSwitch.h"
 #include "Materials/MaterialExpressionPreSkinnedNormal.h"
 #include "Materials/MaterialExpressionPreSkinnedPosition.h"
 #include "Materials/MaterialExpressionScalarParameter.h"
@@ -29,7 +34,9 @@
 #include "Materials/MaterialExpressionVertexInterpolator.h"
 #include "Materials/MaterialExpressionVertexNormalWS.h"
 #include "Materials/MaterialExpressionWorldPosition.h"
+#include "Materials/MaterialParameterCollection.h"
 #include "Misc/PackageName.h"
+#include "SomaLiquidHall.h"
 #include "SomaLiquidMaterials.h"
 #include "SomaLiquids.h"
 #include "SomaLiquidLog.h"
@@ -39,6 +46,47 @@
 
 namespace
 {
+	/**
+	 * The numbers of the hall that metals mirror where the engine has no mirrors (USomaLiquidHall), one place for all of them. Made if it isn't there yet, and otherwise left as it is: the materials know each of its numbers by an id, so that a new one
+	 * would have to be told to every material that reads it.
+	 */
+	UMaterialParameterCollection* SomaLiquidLooksHall()
+	{
+		static const TCHAR* const Name = TEXT("/SomaLiquid/Liquid/MPC_SomaLiquidHall");
+		if (FPackageName::DoesPackageExist(Name))
+		{
+			return LoadObject<UMaterialParameterCollection>(nullptr, TEXT("/SomaLiquid/Liquid/MPC_SomaLiquidHall.MPC_SomaLiquidHall"));
+		}
+		UPackage* Package = CreatePackage(Name);
+		UMaterialParameterCollection* Made = NewObject<UMaterialParameterCollection>(Package, TEXT("MPC_SomaLiquidHall"), RF_Public | RF_Standalone);
+		Made->PreEditChange(nullptr);
+		const USomaLiquidHall* AsItComes = GetDefault<USomaLiquidHall>();
+		const TPair<const TCHAR*, FLinearColor> Numbers[] =
+		{
+			{ TEXT("HallIs"), FLinearColor(0.f, AsItComes->Bright, AsItComes->Far, AsItComes->Slab) },
+			{ TEXT("HallOf"), FLinearColor(AsItComes->Stone, AsItComes->Haze, 0.f, 0.f) },
+		};
+		for (const TPair<const TCHAR*, FLinearColor>& Each : Numbers)
+		{
+			FCollectionVectorParameter& Number = Made->VectorParameters.AddDefaulted_GetRef();
+			Number.ParameterName = Each.Key;
+			Number.DefaultValue = Each.Value;
+		}
+		Made->PostEditChange();
+		FAssetRegistryModule::AssetCreated(Made);
+		Package->MarkPackageDirty();
+		FSavePackageArgs SaveArgs;
+		SaveArgs.TopLevelFlags = RF_Public | RF_Standalone;
+		const FString Filename = FPackageName::LongPackageNameToFilename(Name, FPackageName::GetAssetPackageExtension());
+		if (!UPackage::SavePackage(Package, Made, *Filename, SaveArgs))
+		{
+			UE_LOG(LogSomaLiquid, Error, TEXT("SomaLiquidLooks: could not save '%s'"), *Filename);
+			return nullptr;
+		}
+		UE_LOG(LogSomaLiquid, Display, TEXT("SomaLiquidLooks: saved %s"), *Filename);
+		return Made;
+	}
+
 	/** One material being put together: what its nodes read, each made once and found again by its name. */
 	struct FSomaLiquidLooksGraph
 	{
@@ -126,7 +174,8 @@ namespace
 		 * What a node reads under a name, and which of its outputs. "Faces": the way the surface faces; "Looks": the
 		 * way to the eye; "World": the place in the world; "T": the time; "Said": the first texture coordinates;
 		 * "Among": the last ones that the skin of a liquid with veins has, where among them it lies (a pool's own node is put under that name);
-		 * "ToldR", "ToldG", "ToldB", "ToldA": a part of the vertex colour. Any other name is a parameter: a number
+		 * "ToldR", "ToldG", "ToldB", "ToldA": a part of the vertex colour; "Middle" and "Half": the middle of the box round all of what is drawn, in the world as the picture has it, and half of how large that is; "HallIs" and "HallOf": the numbers of
+		 * the hall that metals mirror (SomaLiquidLooksHall). Any other name is a parameter: a number
 		 * or a colour of FSomaLiquidLook, starting as the look comes; or, if the look has none of that name, a
 		 * number that the one who draws sets ("Wet": 0; "RidesShow": 1).
 		 */
@@ -176,6 +225,24 @@ namespace
 			else if (Name == TEXT("Told"))
 			{
 				Fresh = Add<UMaterialExpressionVertexColor>();
+			}
+			else if (Name == TEXT("Middle"))
+			{
+				UMaterialExpressionObjectPositionWS* Given = Add<UMaterialExpressionObjectPositionWS>();
+				Given->OriginType = EPositionOrigin::CameraRelative;
+				Fresh = Given;
+			}
+			else if (Name == TEXT("Half"))
+			{
+				Fresh = Add<UMaterialExpressionObjectBounds>();
+			}
+			else if (Name == TEXT("HallIs") || Name == TEXT("HallOf"))
+			{
+				UMaterialExpressionCollectionParameter* Given = Add<UMaterialExpressionCollectionParameter>();
+				Given->Collection = SomaLiquidLooksHall();
+				Given->ParameterName = Name;
+				Given->ParameterId = Given->Collection ? Given->Collection->GetParameterId(Name) : FGuid();
+				Fresh = Given;
 			}
 			else
 			{
@@ -517,6 +584,19 @@ namespace
 	}
 
 	/**
+	 * Where each corner of a loose liquid's skin was in the frame before: as far back as it goes in one, which its colour says (SomaLiquidGoes.ush, and why it has to). In the frame that is drawn it is moved by nothing.
+	 */
+	void SomaLiquidLooksGoes(FSomaLiquidLooksGraph& Graph)
+	{
+		UMaterialExpressionCustom* Was = Graph.Code(CMOT_Float3, { TEXT("Blue=ToldB"), TEXT("Hides=ToldA") }, TEXT("return SomaLiquidGoes(Blue, Hides) * -View.DeltaTime;"));
+		Was->IncludeFilePaths.Add(TEXT("/Plugin/SomaLiquid/Private/SomaLiquidGoes.ush"));
+		UMaterialExpressionPreviousFrameSwitch* Which = Graph.Add<UMaterialExpressionPreviousFrameSwitch>();
+		Which->CurrentFrame.Connect(0, Graph.Add<UMaterialExpressionConstant3Vector>());
+		Which->PreviousFrame.Connect(0, Was);
+		Graph.Material->GetEditorOnlyData()->WorldPositionOffset.Connect(0, Which);
+	}
+
+	/**
 	 * What somebody inside does to the skin that a creature made of liquid wears on its mesh (SomaLiquidWorn.ush, USomaLiquidMaterials::PushWorn and CutWorn): its corners are moved, in the mesh's own space, and all that goes by the way it
 	 * faces goes by how it does then. Comes before anything that reads "Faces".
 	 */
@@ -612,15 +692,38 @@ namespace
 		Material->GetEditorOnlyData()->Normal.Connect(0, Even);
 	}
 
-	/** What a solid metal glows with: what it does as any liquid (Glows), and the sky of its own that it throws back in the dark (SomaLiquidGleam.ush), in the colour that it has at that point. Rough: which number says how rough it is. Lies: what of it lies level has none of that sky, for it would look like paint. */
+	/**
+	 * What a solid metal glows with: what it does as any liquid (Glows), and what it throws back in the colour that it has at that point where the engine gives it nothing to: the sky of its own (SomaLiquidGleam.ush), or in a dark hall where the engine has no
+	 * mirrors the one that takes their place (SomaLiquidHall.ush). Rough: which number says how rough it is. Lies: what of it lies level has none of that sky, for it would look like paint.
+	 */
 	UMaterialExpressionCustom* SomaLiquidLooksGleams(FSomaLiquidLooksGraph& Graph, UMaterialExpression* Colour, UMaterialExpression* Glows, const TCHAR* Rough, bool bLies)
 	{
 		Graph.Nodes.Add(TEXT("GleamsIn"), Colour);
 		Graph.Nodes.Add(TEXT("GleamsOver"), Glows);
-		UMaterialExpressionCustom* Both = Graph.Code(CMOT_Float3, { TEXT("GleamsIn"), TEXT("GleamsOver"), TEXT("Gleam"), TEXT("Metal"), Rough },
-			bLies ? TEXT("return GleamsOver + SomaLiquidGleam(Parameters, GleamsIn, Gleam * Metal, Rough, 1.0);") : TEXT("return GleamsOver + SomaLiquidGleam(Parameters, GleamsIn, Gleam * Metal, Rough, 0.0);"));
+		UMaterialExpressionCustom* Both = Graph.Code(CMOT_Float3, { TEXT("GleamsIn"), TEXT("GleamsOver"), TEXT("Gleam"), TEXT("Metal"), Rough, TEXT("Middle"), TEXT("Half"), TEXT("World"), TEXT("HallIs"), TEXT("HallOf") },
+			FString::Printf(TEXT("return GleamsOver + SomaLiquidGleam(Parameters, GleamsIn, Gleam * Metal * (1.0 - saturate(HallIs.x)), Rough, %s)\n"
+				"	+ SomaLiquidHall(Parameters, GleamsIn, Rough, Middle, Half, World, HallIs, HallOf) * Metal;"), bLies ? TEXT("1.0") : TEXT("0.0")));
 		Both->IncludeFilePaths.Add(TEXT("/Plugin/SomaLiquid/Private/SomaLiquidGleam.ush"));
+		Both->IncludeFilePaths.Add(TEXT("/Plugin/SomaLiquid/Private/SomaLiquidHall.ush"));
 		return Both;
+	}
+
+	/** A metal that has such a hall to mirror throws back hardly any of the light that is everywhere besides, as far as it is polished. Called once all else of it is joined: it goes by the colour and the roughness that it has come out with, frost and all. */
+	void SomaLiquidLooksHallLeaves(FSomaLiquidLooksGraph& Graph)
+	{
+		UMaterialEditorOnlyData* To = Graph.Material->GetEditorOnlyData();
+		check(To->BaseColor.Expression && To->BaseColor.OutputIndex == 0 && To->Roughness.Expression && To->Roughness.OutputIndex == 0);
+		Graph.Nodes.Add(TEXT("ColourAsDrawn"), To->BaseColor.Expression);
+		Graph.Nodes.Add(TEXT("RoughAsDrawn"), To->Roughness.Expression);
+		const std::initializer_list<const TCHAR*> From = { TEXT("Colour=ColourAsDrawn"), TEXT("Rough=RoughAsDrawn"), TEXT("HallIs") };
+		UMaterialExpressionCustom* Pale = Graph.Code(CMOT_Float3, From, TEXT("return SomaLiquidHallLeaves(Colour, Rough, HallIs).xyz;"));
+		UMaterialExpressionCustom* Rough = Graph.Code(CMOT_Float1, From, TEXT("return SomaLiquidHallLeaves(Colour, Rough, HallIs).w;"));
+		for (UMaterialExpressionCustom* Each : { Pale, Rough })
+		{
+			Each->IncludeFilePaths.Add(TEXT("/Plugin/SomaLiquid/Private/SomaLiquidHall.ush"));
+		}
+		To->BaseColor.Connect(0, Pale);
+		To->Roughness.Connect(0, Rough);
 	}
 
 	/**
@@ -656,6 +759,7 @@ namespace
 		}
 		else
 		{
+			SomaLiquidLooksGoes(Graph);
 			// (the particles drawn as they are, with soma.FluidBeads, are balls drawn in instances)
 			Graph.UsedWith(TEXT("bUsedWithInstancedStaticMeshes"));
 		}
@@ -707,6 +811,8 @@ namespace
 		// sees through however thin it is.)
 		const FString Thin = On + (bLayer || bMetal ? TEXT("float Thin = 0.0;\n") : TEXT("float Truly = Said.x - 0.1 * smoothstep(0.0, 0.21, Said.x) * (1.0 - smoothstep(0.21, 0.35, Said.x));\n"
 			"float Thin = On * (1.0 - Metal) * (1.0 - smoothstep(0.0, 0.25, Truly));\n"));
+		// (How round it is: by how fast its skin turns from one point of the picture to the next. A drop does so by more than one over a cm.)
+		const TCHAR* const Rounds = TEXT("const float Turns = (length(DDX(Faces)) + length(DDY(Faces))) / max(length(DDX(At)) + length(DDY(At)), 0.001), Round = saturate(0.8 * Turns - 0.15);\n");
 		SomaLiquidLooksVeins(Graph, false);
 		// Its own colour, with more of the rim's the more slantwise it is seen, and the sheen of colours on that. A
 		// thin body of it in the air shows nearly all of its own colour, lit: a deeper shade of it there, or a thread
@@ -745,13 +851,14 @@ namespace
 			}
 			else
 			{
-				// (and what flies is drops: those show the lamps behind them themselves, as far as one sees through the liquid at all. How round it is: by how fast its skin turns from one point of the picture to the next. A drop does so by more than one over a cm)
+				// (and what flies is drops: those show the lamps behind them themselves, as far as one sees through the liquid at all. How sharp a lamp is seen in one: as sharp as a point of the picture lets it be, some four degrees at best. Seen no sharper than ten, close to a candle it filled the whole of any drop that was more than a few points wide, and that was a flat yellow chip.
+				// In a drop that is itself no more than a few points wide it is spread out further, by the square: as sharp as a point allows there it is one white point that a picture smoothed over several frames takes for noise, and that a screen can't show as bright as it is)
 				Lamps = SeesBehind(Graph.Code(CMOT_Float3, { TEXT("Said"), TEXT("Faces"), TEXT("Looks"), TEXT("At=World"), TEXT("Takes"), TEXT("Scatters"), TEXT("ScattersOn"), TEXT("Colour"), TEXT("Vein"), TEXT("VeinColour"), TEXT("ShowsInAir"), TEXT("ShowsThin") },
-					On + TEXT("const float3 N = normalize(Faces), V = normalize(Looks);\n"
-						"const float Turns = (length(DDX(Faces)) + length(DDY(Faces))) / max(length(DDX(At)) + length(DDY(At)), 0.001), Round = saturate(0.8 * Turns - 0.15);\n"
+					On + Rounds + TEXT("const float3 N = normalize(Faces), V = normalize(Looks);\n"
 						"const float3 Through = SomaThroughDrop(N, V, Round), Aside = DDX(Through), Down = DDY(Through);\n"
+						"const float Apart = dot(Aside, Aside) + dot(Down, Down);\n"
 						"float3 Glints;\n"
-						"const float3 Comes = SomaLiquidLamps(Parameters, N, Said.x, Takes, Scatters, ScattersOn, Vein, V, Through, min(0.03 + 0.25 * (dot(Aside, Aside) + dot(Down, Down)), 1.0), ") + (BehindIt && ToIt ? TEXT("max(BehindIt - ToIt, 0.0)") : TEXT("1.e6")) + TEXT(", Glints);\n"
+						"const float3 Comes = SomaLiquidLamps(Parameters, N, Said.x, Takes, Scatters, ScattersOn, Vein, V, Through, min(0.004 + (0.1 + 0.4 * Apart) * Apart, 1.0), ") + (BehindIt && ToIt ? TEXT("max(BehindIt - ToIt, 0.0)") : TEXT("1.e6")) + TEXT(", Glints);\n"
 						"const float Clear = (1.0 - lerp(ShowsThin, ShowsInAir, saturate((Said.x - 0.3) / 1.2))) * (1.0 - Vein) * Round;\n"
 						"return Sheen + (Comes * lerp(Colour, VeinColour, Vein) + Glints * exp(-(Takes + Scatters) * Said.x) * Clear) * (1.0 - On);")));
 				Lamps->IncludeFilePaths.Add(TEXT("/Plugin/SomaLiquid/Private/SomaLiquidRipples.ush"));
@@ -774,13 +881,11 @@ namespace
 				Graph.Nodes.Add(Name, Given);
 			}
 			Graph.Nodes.Add(TEXT("Before"), Lamps);
-			// (how round it is: by how fast its skin turns from one point of the picture to the next. A drop does so by more than one over a cm)
 			Lamps = SeesBehind(Graph.Code(CMOT_Float3, { TEXT("Before"), TEXT("Faces"), TEXT("Looks"), TEXT("At=World"), TEXT("LitAt"), TEXT("LitOut"), TEXT("LitUp"), TEXT("OpensWide"), TEXT("OpensHigh"), TEXT("PoolGlowColour"), TEXT("PoolGlow"), TEXT("PoolGlowDeep"), TEXT("Glows") },
-				FString(TEXT("const float Turns = (length(DDX(Faces)) + length(DDY(Faces))) / max(length(DDX(At)) + length(DDY(At)), 0.001);\n"
-					"BRANCH\n"
+				FString(Rounds) + TEXT("BRANCH\n"
 					"if (OpensWide > 0.0)\n"
 					"{\n"
-					"	Before += PoolGlowColour * (PoolGlow * Glows * SomaDropShows(At - LitAt, LitOut, LitUp, Faces, Looks, float2(0.5 * OpensWide, OpensHigh), PoolGlowDeep, saturate(0.8 * Turns - 0.15), ")) + (BehindIt && ToIt ? TEXT("max(BehindIt - ToIt, 0.0)") : TEXT("1.e6")) + TEXT("));\n"
+					"	Before += PoolGlowColour * (PoolGlow * Glows * SomaDropShows(At - LitAt, LitOut, LitUp, Faces, Looks, float2(0.5 * OpensWide, OpensHigh), PoolGlowDeep, Round, ") + (BehindIt && ToIt ? TEXT("max(BehindIt - ToIt, 0.0)") : TEXT("1.e6")) + TEXT("));\n"
 					"}\n"
 					"return Before;")));
 			Lamps->IncludeFilePaths.Add(TEXT("/Plugin/SomaLiquid/Private/SomaLiquidRipples.ush"));
@@ -793,8 +898,13 @@ namespace
 		// (How much of what is seen is its own skin's colour: what lies on something, what is in the air, and what is
 		// thin in the air, which shows more of its own: what is seen in something that thin and round is light bent
 		// in from all round and led along it. A vein hides half of what the rest would let through.)
-		UMaterialExpressionCustom* Covers = SeesBehind(Graph.Code(CMOT_Float1, { TEXT("Said"), TEXT("Shows"), TEXT("ShowsInAir"), TEXT("ShowsThin"), TEXT("CoatShowsLeft"), TEXT("Vein"), TEXT("Metal") },
-			Thin + TEXT("float Air = lerp(ShowsThin, ShowsInAir, saturate((Said.x - 0.3) / 1.2));\n"
+		// (What is thin and flat is a pane and no thread: a sheet of water that has been struck up, or a puddle over stones that lie a few cm lower than what holds it up. With a drop's share of its own those were white paper.)
+		// (Where that light is seen is at the rim of what is clear, and its middle is clear: on a drop it is as much in all as if it lay all over it evenly, 0.45 + 3.3 / 6. Evenly all over a sheet of water that has been
+		// struck up it was a flat grey flake. The cloudier a liquid is, the less it goes by that: glue shows its own all over, and so do a mesh that wears one and a layer.)
+		UMaterialExpressionCustom* Covers = SeesBehind(Graph.Code(CMOT_Float1, { TEXT("Said"), TEXT("Faces"), TEXT("Looks"), TEXT("At=World"), TEXT("Shows"), TEXT("ShowsInAir"), TEXT("ShowsThin"), TEXT("CoatShowsLeft"), TEXT("Vein"), TEXT("Metal") },
+			Thin + TEXT("float Air = lerp(ShowsThin, ShowsInAir, saturate((Said.x - 0.3) / 1.2));\n") + (bLayer || bWorn ? FString() : FString(Rounds) + TEXT("Air = lerp(ShowsInAir, Air, saturate(2.5 * Round));\n"
+				"const float F = 1.0 - saturate(abs(dot(normalize(Faces), normalize(Looks))));\n"
+				"Air = saturate(Air * lerp(1.0, 0.45 + 3.3 * F * F, pow(saturate(1.0 - Air), 4.0)));\n")) + TEXT(
 				"float Its = lerp(Air, Shows, On);\n") + (bLayer
 				// (the numbers are those of a body of it some 8 mm deep: through less of it more is seen of what it lies on, and through more of it less)
 				? TEXT("Its = 1.0 - pow(max(1.0 - Its, 0.0001), Said.x / 0.8);\n") : TEXT("")) + TEXT(
@@ -817,6 +927,7 @@ namespace
 		}
 		if (bMetal)
 		{
+			SomaLiquidLooksHallLeaves(Graph);
 			return SomaLiquidLooksSave(Graph);
 		}
 		UMaterialExpressionSingleLayerWaterMaterialOutput* Water = Graph.Add<UMaterialExpressionSingleLayerWaterMaterialOutput>();
@@ -840,22 +951,58 @@ namespace
 					"float In = sqrt(1.0 - (1.0 - C * C) / (1.45 * 1.45));\n"
 					"float Through = (Said.x + CoatTints * Thin) * lerp(In, 1.0 / In, saturate(Said.y));\n"
 					"return min(Through / max(BehindIt - ToIt, 0.01), lerp(1.0, 50.0, saturate(CoatTints * Thin * 1000.0)));")));
-			UMaterialExpressionMultiply* AbsorbsHere = Graph.Add<UMaterialExpressionMultiply>();
-			AbsorbsHere->A.Connect(0, Absorbs);
-			AbsorbsHere->B.Connect(0, Part);
-			UMaterialExpressionMultiply* ScattersHere = Graph.Add<UMaterialExpressionMultiply>();
-			ScattersHere->A.Connect(0, Scatters);
-			ScattersHere->B.Connect(0, Part);
-			Water->AbsorptionCoefficients.Connect(0, AbsorbsHere);
-			Water->ScatteringCoefficients.Connect(0, ScattersHere);
+			Graph.Nodes.Add(TEXT("Part"), Part);
+			if (bLayer || bWorn)
+			{
+				UMaterialExpressionMultiply* AbsorbsHere = Graph.Add<UMaterialExpressionMultiply>();
+				AbsorbsHere->A.Connect(0, Absorbs);
+				AbsorbsHere->B.Connect(0, Part);
+				UMaterialExpressionMultiply* ScattersHere = Graph.Add<UMaterialExpressionMultiply>();
+				ScattersHere->A.Connect(0, Scatters);
+				ScattersHere->B.Connect(0, Part);
+				Water->AbsorptionCoefficients.Connect(0, AbsorbsHere);
+				Water->ScatteringCoefficients.Connect(0, ScattersHere);
+			}
+			else
+			{
+				// What has been struck up out of a pool in the floor is seen before that pool (USomaFluidComponent::SetSeenBefore), and the engine draws its water without any other water behind it: through a sheet of clear water one saw the dry, lit stone on the
+				// pool's bottom, and before the dark pool that was a flat grey board. So how much of the way from here to what is seen there goes through the pool's water is worked out, and that takes and scatters light on the way as it does in the pool itself.
+				for (const TCHAR* const Name : { TEXT("PoolAt"), TEXT("PoolAlong"), TEXT("PoolAcross") })
+				{
+					UMaterialExpressionVectorParameter* Given = Graph.Add<UMaterialExpressionVectorParameter>();
+					Given->ParameterName = Name;
+					Given->DefaultValue = FLinearColor(0.f, 0.f, 0.f, 0.f);
+					Given->Group = TEXT("Drawn");
+					Graph.Nodes.Add(Name, Given);
+				}
+				Graph.Nodes.Add(TEXT("Under"), SeesBehind(Graph.Code(CMOT_Float1, { TEXT("At=World"), TEXT("Looks"), TEXT("PoolAt"), TEXT("PoolAlong"), TEXT("PoolAcross") },
+					TEXT("BRANCH\n"
+						"if (dot(PoolAlong, PoolAlong) > 0.0)\n"
+						"{\n"
+						"	const float3 From = At - PoolAt, Way = -normalize(Looks);\n"
+						"	const float Far = max(BehindIt - ToIt, 0.01) / max(abs(dot(Way, View.ViewForward)), 0.2), Over = max(From.z, 0.0);\n"
+						"	if (-Way.z * Far > Over)\n"
+						"	{\n"
+						"		const float To = Over / -Way.z;\n"
+						"		const float3 In = From + Way * To;\n"
+						"		return max(abs(dot(In, PoolAlong)), abs(dot(In, PoolAcross))) < 1.0 ? 1.0 - To / Far : 0.0;\n"
+						"	}\n"
+						"}\n"
+						"return 0.0;"))));
+				Water->AbsorptionCoefficients.Connect(0, Graph.Code(CMOT_Float3, { TEXT("Takes"), TEXT("Part"), TEXT("Under"), TEXT("PoolTakes"), TEXT("PoolSeenInto") },
+					TEXT("return Takes * Part + PoolTakes * (2.3026 * Under / max(PoolSeenInto, 0.01));")));
+				Water->ScatteringCoefficients.Connect(0, Graph.Code(CMOT_Float3, { TEXT("Scatters"), TEXT("Part"), TEXT("Under"), TEXT("PoolScatters"), TEXT("PoolSeenInto") },
+					TEXT("return Scatters * Part + PoolScatters * (2.3026 * Under / max(PoolSeenInto, 0.01));")));
+			}
 			// The mist between it and whatever is seen through it, which the engine draws its water without (SomaLiquidMist.ush): as much of what is behind as comes through that is seen, and the light that it
 			// throws comes on through the liquid as what is behind does. (And through its frost, as far as that lets it: it goes on top of what is there by now, frost and all.)
-			UMaterialExpressionCustom* Mist = SeesBehind(Graph.Code(CMOT_Float4, {}, TEXT("return SomaLiquidMist(Parameters, ToIt, BehindIt);")));
+			// (Before a pool there is mist as far as its surface, and none in it.)
+			UMaterialExpressionCustom* Mist = SeesBehind(bLayer || bWorn ? Graph.Code(CMOT_Float4, {}, TEXT("return SomaLiquidMist(Parameters, ToIt, BehindIt);"))
+				: Graph.Code(CMOT_Float4, { TEXT("Under") }, TEXT("return SomaLiquidMist(Parameters, ToIt, lerp(BehindIt, ToIt, Under));")));
 			Mist->IncludeFilePaths.Add(TEXT("/Plugin/SomaLiquid/Private/SomaLiquidMist.ush"));
 			Graph.Nodes.Add(TEXT("Mist"), Mist);
 			Graph.Nodes.Add(TEXT("Own"), Material->GetEditorOnlyData()->EmissiveColor.Expression);
 			Graph.Nodes.Add(TEXT("Covers"), Material->GetEditorOnlyData()->Opacity.Expression);
-			Graph.Nodes.Add(TEXT("Part"), Part);
 			Water->ColorScaleBehindWater.Connect(0, Graph.Code(CMOT_Float3, { TEXT("Mist") }, TEXT("return Mist.aaa;")));
 			Material->GetEditorOnlyData()->EmissiveColor.Connect(0, SeesBehind(Graph.Code(CMOT_Float3, { TEXT("Own"), TEXT("Mist"), TEXT("Covers"), TEXT("Part"), TEXT("Takes"), TEXT("Scatters") },
 				TEXT("return Own + Mist.rgb * (1.0 - Covers) * exp(-(Takes + Scatters) * Part * max(BehindIt - ToIt, 0.0));"))));
@@ -1379,6 +1526,7 @@ namespace
 		Material->GetEditorOnlyData()->Normal.Connect(0, Shimmers);
 		if (bMetal)
 		{
+			SomaLiquidLooksHallLeaves(Graph);
 			return SomaLiquidLooksSave(Graph);
 		}
 		// (how much of the layer on top shows: most of it for a liquid that is milk; a little for one that is clear;

@@ -127,6 +127,16 @@ public:
 		FQuat4f JumpTurn = FQuat4f::Identity;
 		/** A game's own mark for it. */
 		int32 Tag = INDEX_NONE;
+		/**
+		 * For one without a mark: a number from 0 that it has in the next frame again, if its places have numbers too (From, which goes up
+		 * from point to point then; Where is not needed). What lies on it goes with the very place that it lay on, as on one with a mark.
+		 * None: where that place has gone is looked for, for each particle in every frame.
+		 */
+		int32 Again = INDEX_NONE;
+		/** What it is known by from one frame to the next. INDEX_NONE: nothing. */
+		int32 KnownBy() const { return Tag != INDEX_NONE ? Tag : Again != INDEX_NONE ? INDEX_NONE - 1 - Again : INDEX_NONE; }
+		/** Which point a place of its mesh is now. INDEX_NONE: it is not among them. */
+		int32 PointOf(int32 Place) const;
 		/** Somebody's skin may be of several meshes, as where a head is one of its own: those that are of one body have the same number. None: it is by itself. (Which places are wetted by what lies there goes by it, FSomaFluidMarks; nothing that is solid does.) */
 		int32 Body = INDEX_NONE;
 		FBox3f Bounds = FBox3f(ForceInit);

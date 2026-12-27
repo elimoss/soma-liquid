@@ -218,8 +218,9 @@ struct SOMALIQUID_API FSomaLiquidLook
 
 	/**
 	 * How much of its own colour shows over what is seen through it (0: only what the light it takes and scatters
-	 * leaves; 1: paint): where it lies on something, where it is in the air, and where it is thin in the air (a
-	 * thread, a drop).
+	 * leaves; 1: paint): where it lies on something, where it is in the air, and where it is thin and round in the
+	 * air (a thread, a drop). The engine lights that colour without any shadow, so a twentieth of a pale one is white
+	 * paper in a dark room: water has 0.015 but for its drops.
 	 */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Soma|Liquid", meta = (ClampMin = "0", ClampMax = "1"))
 	float Shows = 0.06f;
@@ -462,7 +463,7 @@ struct SOMALIQUID_API FSomaLiquidLook
 	/**
 	 * Experimental. How much light a metal (Metal) finds to throw back where there is hardly any, loose, in a pool and as a creature's skin. A mirror in a dark hall is dark, for there is little to be seen in it. This puts a bright sky with a
 	 * level edge and a few tall windows round it, which only it sees and which runs over it as it moves; what is truly round it is seen on top of that. 0: there is none, it is an honest mirror; 1: a polished metal in the dark that is as bright
-	 * as white stone there, for the light that comes from all round (the level's sky light) is what this goes by. A puddle, a pool and whatever else of it lies level has none of that, and mirrors what is there. Where the level is bright leave it at 0.
+	 * as white stone there, for the light that comes from all round (the level's sky light) is what this goes by. A puddle, a pool and whatever else of it lies level has none of that, and mirrors what is there. Where the level is bright leave it at 0. (Where the engine has no mirrors, a level that is a dark hall can have USomaLiquidHall in its place.)
 	 */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Soma|Liquid", meta = (ClampMin = "0", ClampMax = "8"))
 	float Gleam = 0.f;
@@ -613,10 +614,20 @@ public:
 	 * Experimental. A liquid part way from one to another (Part: 0, the one; 1, the other): every number of how it moves
 	 * and how it looks lies between theirs, and how hard it is to shear goes by the same ratio for each step of the way.
 	 * How long its strands remember, and how far they stretch, goes by the one that has any (Springs). It has no name, and
-	 * leaves a film if either does.
+	 * leaves a film if either does. From a metal (Metal over 0.5) to a liquid that is none its look goes by way of black glass: the
+	 * metal throws back less and less, up to half way, and from there on the other clears up.
 	 */
 	UFUNCTION(BlueprintPure, Category = "Soma|Liquid")
 	static FSomaLiquid Between(const FSomaLiquid& One, const FSomaLiquid& Other, float Part);
+
+	/**
+	 * Experimental. A look every number of which lies between those of two others (Part: 0, the one; 1, the other), whatever the
+	 * two are. Between gives the same but from a metal to a liquid that is none. There this is for what is drawn in one material
+	 * for both (USomaLiquidMaterials::MakeMixed), and for strands and drops too fine to show more than a colour, which would
+	 * hardly be seen in the dark as black glass.
+	 */
+	UFUNCTION(BlueprintPure, Category = "Soma|Liquid")
+	static FSomaLiquidLook MixLooks(const FSomaLiquidLook& One, const FSomaLiquidLook& Other, float Part);
 
 	/** The thickness (0 to 1) of a liquid that is as hard to shear as this one: what a pool goes by for how it waves and how it slows a wader. */
 	UFUNCTION(BlueprintPure, Category = "Soma|Liquid")

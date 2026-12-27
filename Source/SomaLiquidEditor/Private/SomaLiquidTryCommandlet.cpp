@@ -11,14 +11,17 @@
 #include "HAL/IConsoleManager.h"
 #include "Landscape.h"
 #include "LandscapeHeightfieldCollisionComponent.h"
+#include "MaterialCachedData.h"
 #include "Materials/Material.h"
 #include "Materials/MaterialInstanceDynamic.h"
 #include "Materials/MaterialInterface.h"
+#include "Materials/MaterialParameterCollection.h"
 #include "PhysicsEngine/PhysicsAsset.h"
 #include "PhysicsEngine/SkeletalBodySetup.h"
 #include "SomaFluidComponent.h"
 #include "SomaFluidPushes.h"
 #include "SomaLiquidComponent.h"
+#include "SomaLiquidHall.h"
 #include "SomaLiquidMaterials.h"
 #include "SomaLiquidOutlineComponent.h"
 #include "SomaLiquidStage.h"
@@ -509,12 +512,35 @@ void USomaLiquidTryCommandlet::Splashes(FSomaLiquidStage& On)
 	const int32 Drops = Splash->GetNumThrown();
 	On.Finds(Water > 500.0 && Water < 20000.0 && WaterHigh > 30.0 && WaterHigh < 215.0, FString::Printf(TEXT("a box of 30 cm that falls 2 m deep into water strikes %.1f litres out of it (%d drops), up to %.0f cm high"), 0.001 * Water, Drops, WaterHigh));
 	On.Finds(FMath::Abs(Told - Water) < 0.02 * Water, FString::Printf(TEXT("and the game is told of it (%.1f litres)"), 0.001 * Told));
+	// (how many of the materials that the drops are drawn in are told that this pool is what is seen through them, and how many can be)
+	int32 Can = 0;
+	const auto SeenBefore = [&](const FVector& Over)
+	{
+		int32 Know = 0;
+		Can = 0;
+		TArray<UObject*> All;
+		GetObjectsWithOuter(Splash->GetDrops(), All);
+		for (const UObject* Each : All)
+		{
+			const UMaterialInstanceDynamic* Is = Cast<UMaterialInstanceDynamic>(Each);
+			FLinearColor At, Along, Across;
+			if (Is && Is->GetVectorParameterValue(TEXT("PoolAt"), At) && Is->GetVectorParameterValue(TEXT("PoolAlong"), Along) && Is->GetVectorParameterValue(TEXT("PoolAcross"), Across))
+			{
+				++Can;
+				Know += FVector(At).Equals(Over, 1.0) && FVector(Along).Equals(FVector(1.0 / 120.0, 0.0, 0.0), 1e-4) && FVector(Across).Equals(FVector(0.0, 1.0 / 120.0, 0.0), 1e-4) ? 1 : 0;
+			}
+		}
+		return Know;
+	};
+	const int32 Knew = SeenBefore(WaterAt), Could = Can;
 	On.Go(3.0);
 	const int32 Left = Splash->GetDrops() ? Splash->GetDrops()->GetNumParticles() : 0;
 	On.Finds(Left < Drops / 2, FString::Printf(TEXT("most of it falls back in: %d of the %d drops lie beside the pool three seconds later"), Left, Drops));
 	const double Honey = Falls(HoneyAt);
 	// (Of water there is more than there may be drops of, so that much honey isn't far behind it.)
 	On.Finds(Honey > 100.0 && Honey < 0.75 * Water && Highest < 0.5 * WaterHigh, FString::Printf(TEXT("out of honey it is less, and not half as high: %.1f litres, up to %.0f cm"), 0.001 * Honey, Highest));
+	const int32 Knows = SeenBefore(HoneyAt);
+	On.Finds(Could > 0 && Knew == Could && Can > 0 && Knows == Can, FString::Printf(TEXT("the drops are drawn as seen before the pool that they come out of: %d of %d looks are told of the first pool, and %d of %d of the next"), Knew, Could, Knows, Can));
 	const double Flat = Falls(FlatAt);
 	On.Finds(Flat == 0.0, FString::Printf(TEXT("and out of a pool of 5 cm nothing (%.1f litres)"), 0.001 * Flat));
 
@@ -665,6 +691,21 @@ int32 USomaLiquidTryCommandlet::Main(const FString& Params)
 		Dressed += USomaLiquidMaterials::MakeMaterial(GetTransientPackage(), ESomaLiquidSurface::Loose, Is.Look) && USomaLiquidMaterials::MakeMaterial(GetTransientPackage(), ESomaLiquidSurface::Pool, Is.Look);
 	}
 	On.Finds(Presets >= 11 && Named == Presets && Dressed == Presets, FString::Printf(TEXT("%d liquids of the plugin's own: %d found by their names, %d with materials"), Presets, Named, Dressed));
+
+	// The metals can mirror the plugin's dark hall. (Each reads its numbers, as that collection of them is now. One that was made before there was a hall, and has come back with somebody's branch, looks right wherever the engine has mirrors.)
+	FString Blind;
+	const UMaterialParameterCollection* const Hall = USomaLiquidHall::Collection();
+	for (const TPair<const TCHAR*, ESomaLiquidSurface>& Each : { TPair<const TCHAR*, ESomaLiquidSurface>(TEXT("Metal"), ESomaLiquidSurface::Metal), TPair<const TCHAR*, ESomaLiquidSurface>(TEXT("MetalPool"), ESomaLiquidSurface::MetalPool),
+		TPair<const TCHAR*, ESomaLiquidSurface>(TEXT("WornMetal"), ESomaLiquidSurface::WornMetal) })
+	{
+		const UMaterialInterface* const Base = USomaLiquidMaterials::BaseMaterial(Each.Value);
+		if (!Hall || !Base || !Base->GetCachedExpressionData().ParameterCollectionInfos.ContainsByPredicate([Hall](const FMaterialParameterCollectionInfo& Reads) { return Reads.ParameterCollection == Hall && Reads.StateId == Hall->StateId; }))
+		{
+			Blind += FString::Printf(TEXT(" %s"), Each.Key);
+		}
+	}
+	On.Finds(Blind.IsEmpty(), Hall ? FString::Printf(TEXT("the metals can mirror a dark hall where the engine has no mirrors%s%s"), Blind.IsEmpty() ? TEXT("") : TEXT("; these can't, make them again (-run=SomaLiquidLooks -Only=...):"), *Blind)
+		: FString(TEXT("the numbers of the metals' dark hall are there (MPC_SomaLiquidHall)")));
 
 	// A litre of water and one of honey, poured on a floor.
 	On.Block(FVector(0.0, 0.0, -25.0), FVector(3000.0, 3000.0, 50.0));
@@ -863,6 +904,36 @@ int32 USomaLiquidTryCommandlet::Main(const FString& Params)
 	const bool bClear = IsDrawnIn(Bare, ESomaLiquidSurface::Pool);
 	On.Finds(bSolid && bStands && bRuns && bClear, FString::Printf(TEXT("quicksilver is drawn as a solid metal (a pool: %s, an upright one: %s, loose: %s), and water after it in the same pool isn't (%s)"), bSolid ? TEXT("yes") : TEXT("no"),
 		bStands ? TEXT("yes") : TEXT("no"), bRuns ? TEXT("yes") : TEXT("no"), bClear ? TEXT("right") : TEXT("it is")));
+
+	// From a metal to a liquid that is none it goes by way of black glass, and not by a dull metal or by a white skin on something clear, whichever of the two comes first.
+	{
+		const FSomaLiquid Silver = USomaLiquids::PresetAsItComes(ESomaLiquidPreset::Quicksilver);
+		// (what is seen of its own colour: all of it as long as it is a metal, and else as much as shows)
+		const auto Pale = [](const FSomaLiquidLook& Is) { return Is.Colour.GetLuminance() * (Is.Metal > 0.5f ? 1.f : Is.Shows); };
+		int32 Right = 0, Steps = 0;
+		float Darkest = 1.f;
+		bool bMixed = true;
+		for (const ESomaLiquidPreset Each : { ESomaLiquidPreset::Water, ESomaLiquidPreset::Iridescent, ESomaLiquidPreset::Oil, ESomaLiquidPreset::Honey, ESomaLiquidPreset::Glue })
+		{
+			const FSomaLiquid Clear = USomaLiquids::PresetAsItComes(Each);
+			const FSomaLiquidLook Half = USomaLiquids::MixLooks(Silver.Look, Clear.Look, 0.5f);
+			bMixed &= FMath::IsNearlyEqual(Half.Metal, 0.5f, 0.001f) && Half.Colour.Equals(0.5f * (Silver.Look.Colour + Clear.Look.Colour), 0.001f);
+			float Was = Pale(Silver.Look);
+			for (int32 Step = 1; Step < 20; ++Step)
+			{
+				const float Part = float(Step) / 20.f;
+				const FSomaLiquidLook Is = USomaLiquids::Between(Silver, Clear, Part).Look, Back = USomaLiquids::Between(Clear, Silver, 1.f - Part).Look;
+				const float Now = Pale(Is);
+				const bool bMetal = Is.Metal > 0.5f, bSame = FMath::Abs(Pale(Back) - Now) < 0.001f && (Back.Metal > 0.5f) == bMetal;
+				Right += bMetal == (Step < 10) && bSame && (bMetal ? Is.Shows == 1.f && Now < Was : Now <= Pale(Clear.Look) + 0.001f && (Step == 10 || Now >= Was)) ? 1 : 0;
+				Darkest = FMath::Min(Darkest, bMetal ? Now : Darkest);
+				Was = Now;
+				++Steps;
+			}
+		}
+		On.Finds(Right == Steps && Steps > 0 && bMixed, FString::Printf(TEXT("from quicksilver to five liquids that are no metal, and back, %d of %d steps are a metal that gets darker (down to %.2f of the light) or a liquid that clears up and is never paler than it ends; mixed by their numbers alone they are half a metal half way: %s"),
+			Right, Steps, Darkest, bMixed ? TEXT("yes") : TEXT("no")));
+	}
 
 	// Any other liquid looks as a polished metal if it is told to, by its name as well; a creature's skin of it is solid too, and moves as it did.
 	{

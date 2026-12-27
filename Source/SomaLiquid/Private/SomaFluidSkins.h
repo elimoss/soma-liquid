@@ -130,6 +130,9 @@ struct FSomaFluidPose
 	/** A box round what the movers make of each of its runs, in the solver's space, and one round all of those. None: any of it may be anywhere. */
 	TArray<FBox3f> Rooms;
 	FBox3f Round = FBox3f(ForceInit);
+	/** How far out of those boxes its places are reckoned with (cm): as the skin's own Strays has it, or less where the boxes go by where the runs hang (FSomaFluidSkin::Hangs). bHangs: they do. */
+	float Strays = 0.f;
+	bool bHangs = false;
 	/** Its vertices. None: they were not asked for, or it is posed here (by Moves alone). */
 	FSomaFluidSkinFrame Skin;
 	/**
@@ -199,7 +202,7 @@ struct FSomaFluidSkin : FSomaOwnMesh
 	int32 NumVerts = 0;
 	TWeakPtr<ISomaFluidSkinSource, ESPMode::ThreadSafe> LearntFrom;
 	TArray<FSomaFluidSample> Samples;
-	/** Which of its places speak for it (SomaFluidSpeakers; nothing: all). */
+	/** Which of its places speak for it (SomaFluidSpeakers; nothing: all). Of those between its vertices, only such as do are there (soma.FluidBetween). */
 	TArray<uint8> Speaks;
 	FSomaSkinRuns Runs;
 	int32 NumPlaces() const { return NumVerts + Samples.Num(); }
@@ -211,6 +214,20 @@ struct FSomaFluidSkin : FSomaOwnMesh
 	 * By how far any was that has been looked at.
 	 */
 	float Strays = 0.f;
+	/**
+	 * Cloth that swings strays by tens of centimetres from where its bones have it. With all of it reckoned with that far on every side, nearly the whole of a wide piece was near a few
+	 * drops. So of what strays by more than Loose (cm) it is noted, each time that it is looked at, where each of its runs hangs: how much further than its bones' box that goes on each side
+	 * (HungBy: from the one's least corner to the other's, and from most to most), and by how much that has changed since the tick before (HungOn, cm). Its next poses have their boxes there.
+	 */
+	static constexpr float Loose = 8.f;
+	/** For so many ticks after it was last looked at that is gone by, with more room each time. */
+	static constexpr uint32 HangsFor = 8;
+	TArray<FBox3f> HungBy;
+	TArray<float> HungOn;
+	uint32 HungIn = 0;
+	/** The boxes that its bones make of its runs in the last pose (Loose); and how far out of the boxes where they hang a place has been of late (cm), as Strays. */
+	TArray<FBox3f> ByBones;
+	float StraysHung = 2.f;
 
 	/** Its last poses, and which of them is the last (Notes); and which of its runs the liquid may come to in that. */
 	FSomaFluidPose Poses[3];
@@ -248,6 +265,8 @@ struct FSomaFluidSkin : FSomaOwnMesh
 	/** Finds which of its runs the liquid may come to, by where they are now, where they were a tick ago and (if what is known of the liquid is as old as that) two ticks ago. */
 	void Picks(const FSomaFluidRoom& Room, const FSomaFluidPose* Before, const FSomaFluidPose* Then);
 	void PicksAll();
+	/** Notes where each of its runs hangs, if it is one that strays far (Loose) and its vertices are there. After it was looked at (SomaFluidLooks). Strayed: how far out of its box the furthest place was then. */
+	void Hangs(float Strayed);
 	/** Has its vertices worked out for the pose last noted, on other threads. */
 	void Begins() const;
 	/**

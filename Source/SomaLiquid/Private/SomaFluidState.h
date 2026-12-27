@@ -135,8 +135,16 @@ struct FSomaFluidDrawn
 	/** For how long none of those has moved at all, nor the mesh itself (s); and how long that has to be for it to be a thing that stands (FSomaFluidSolids::FCloud::bStands). */
 	float Stood = 0.f;
 	static constexpr float Stands = 0.25f;
-	/** What is known of its shape. */
+	/** What is known of its shape, and how often it has become another one, in corners or in triangles. */
 	FSomaFluidDrawnReader Reader;
+	int32 Others = 0;
+	/**
+	 * The number of one of its places, the same from frame to frame: of which section it is, whether it is a corner or lies between corners, since when they are
+	 * counted so, and which of them it is. Another shape has other numbers for all of them, and one read anew for those between its corners: what lay on a
+	 * place that had a number before that is looked for once, and not put on another. They go up in the order in which Gather goes through the places.
+	 */
+	static constexpr int32 MostPieces = 16, MostPlaces = 1 << 20;
+	int32 PlaceOf(bool bBetween, int32 Which) const { return (Piece << 27) | (int32(bBetween) << 26) | (((bBetween ? Reader.NumReads() : Others) & 63) << 20) | Which; }
 	/** Whether it is near the liquid in this tick, and the room round the drops that may come to it (NoteSkins): that of the first section of its mesh, which this is the number of. */
 	bool bHere = false;
 	int32 RoomOf = 0;
@@ -453,6 +461,11 @@ struct FSomaFluidState
 	int32 LeavesOut();
 	bool bLooksNew = true;
 	bool bWasAsOne = false;
+	/** The pool in a floor that its liquid is seen before, as the materials are told of it (USomaFluidComponent::SetSeenBefore): the middle of its surface, and which way its length and its width go, each divided by half of itself. All 0: none. */
+	FLinearColor BeforeAt = FLinearColor(0.f, 0.f, 0.f, 0.f);
+	FLinearColor BeforeAlong = FLinearColor(0.f, 0.f, 0.f, 0.f);
+	FLinearColor BeforeAcross = FLinearColor(0.f, 0.f, 0.f, 0.f);
+	void TellsBefore(UMaterialInterface* To) const;
 	/** How often those shares have been made. */
 	uint32 LooksMade = 0;
 	TArray<FSomaFluidSkinned> Skinned;
@@ -468,6 +481,7 @@ struct FSomaFluidState
 		TArray<FVector3f> At;
 		TArray<FVector3f> Faces;
 		TArray<FVector3f> Going;
+		TArray<int32> From;
 		TArray<uint8> Missed;
 		int32 Under = 0;
 		float Came = 0.f;
@@ -477,6 +491,7 @@ struct FSomaFluidState
 			At.Reset();
 			Faces.Reset();
 			Going.Reset();
+			From.Reset();
 			Missed.Reset();
 			Under = 0;
 			Came = Took = 0.f;

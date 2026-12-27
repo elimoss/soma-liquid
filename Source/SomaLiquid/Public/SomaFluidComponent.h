@@ -742,6 +742,14 @@ public:
 	int32 GetDrained() const;
 
 	/**
+	 * Experimental. The pool in a floor that its liquid is seen before, as what a splash has struck up out of that one is: the middle of its surface as that lies still, half its length and width (cm), and how it is turned about the upright (degrees). The engine draws its water without any other
+	 * water behind it: through a clear drop one saw the dry stone on the pool's bottom, and a sheet of water before a dark pool was a flat grey board. Told of the pool, a drop shows what is behind it with as much of that pool's water before it as there is (PoolTakes, PoolScatters and
+	 * PoolSeenInto of its own look). One pool for all of it, the last that it was told of; one without a size: none. For what is drawn in the plugin's own materials. Whoever strikes the drops out says it: USomaSplashComponent does.
+	 */
+	UFUNCTION(BlueprintCallable, Category = "Soma")
+	void SetSeenBefore(FVector Middle, FVector2D HalfSize, float Yaw = 0.f);
+
+	/**
 	 * Experimental. A basin: loose liquid in this box is there to stay. None of it is cleared away (ClearLoose), dries up (Dry), or makes room for more, for as long as it is
 	 * in it: what a game has put into a tub or a gutter, and what a spout pours there. (A pool, USomaLiquidComponent, is no loose liquid, and needs none.) The box is told
 	 * as a drain's is. Gives a number to take it away again by.

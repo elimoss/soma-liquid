@@ -4,6 +4,7 @@
 // each edge it crosses a square. What is made is drawn from where it is, and never comes back to the processor.
 
 #include "SomaFluidCommon.ush"
+#include "SomaLiquidGoes.ush"
 
 #define SIDE 9
 #define POINTS 729
@@ -19,6 +20,8 @@
 #define FILM_EDGE 0.5f
 #define FILM_IN 2.5f
 #define DEEPEST 4.f
+// How many of a block's parts are asked at once whether they reach a cell: one after the other, most of the time was waiting for the next to be read.
+#define LOOKS 16
 
 // ---- What the particles are drawn as (SomaFluidShape.usf)
 
@@ -28,6 +31,8 @@ RWStructuredBuffer<float4> BlobSkew;
 RWStructuredBuffer<float4> LayerOn;
 RWStructuredBuffer<float4> LayerFaces;
 RWStructuredBuffer<float4> LayerDeep;
+// And how fast each goes (cm/s; SomaFluidStep.usf).
+StructuredBuffer<float4> Goes;
 
 // ---- The blocks
 
@@ -96,7 +101,8 @@ uint bFaceLast;
 RWBuffer<uint> OutPlace;
 RWBuffer<uint> OutWays;
 RWBuffer<uint> OutBehind;
-// The colour of each corner, blue, green, red and what it hides from the lowest byte up (FColor): white where nothing is cold, less red the colder the liquid is, less green the further it is set.
+// The colour of each corner, sixteen bits a part, blue and green in the first of two numbers and red and what it hides in the second: red and green are full where nothing is cold, less red the colder the liquid is, less green the
+// further it is set. And blue and what it hides say how fast the liquid goes there (SomaLiquidGoes.ush).
 RWBuffer<uint> OutTint;
 RWBuffer<uint> OutIndex;
 RWBuffer<uint> OutArgs;
@@ -729,6 +735,39 @@ uint Packed(float3 N)
 	return Bytes.x | (Bytes.y << 8) | (Bytes.z << 16) | (127u << 24);
 }
 
+/**
+ * How fast the liquid goes at a corner of the skin (cm/s): as the nearest does of those that reach its cell, of the first few of them that are found. (In the air there is one or two, and it is a drop's own speed. Where many lie
+ * side by side they all go about as fast as the next, and which of them is asked is no matter.)
+ */
+float3 GoesHere(uint Slot, uint3 In, float3 Corner)
+{
+	const uint Begins = TableFirst[Slot], Ends = min(Begins + TableCount[Slot], MostPairs);
+	const uint2 Asks = CellAsks(In);
+	float Best = 1.e30f;
+	uint Its = NOTHING;
+	for (uint k = Begins; Its == NOTHING && k < Ends; k += LOOKS)
+	{
+		uint Reach = 0;
+		[unroll] for (uint a = 0; a < LOOKS; ++a)
+		{
+			Reach |= uint(SpansCell(BlockSpan[min(k + a, Ends - 1)], Asks) && k + a < Ends) << a;
+		}
+		while (Reach != 0)
+		{
+			const uint i = BlockPart[k + firstbitlow(Reach)] >> 1;
+			Reach &= Reach - 1;
+			const float3 D = Corner - BlobAt[i].xyz;
+			const float Far = dot(D, D);
+			if (Far < Best)
+			{
+				Best = Far;
+				Its = i;
+			}
+		}
+	}
+	return Its == NOTHING ? 0.f : Goes[Its].xyz;
+}
+
 static const uint EndA[12] = { 0, 2, 4, 6, 0, 1, 4, 5, 0, 1, 2, 3 };
 static const uint EndB[12] = { 1, 3, 5, 7, 2, 3, 6, 7, 4, 5, 6, 7 };
 
@@ -761,7 +800,8 @@ void SkinCornersCS(uint Number : SV_DispatchThreadID)
 		lerp(lerp(V[0] - V[1], V[2] - V[3], I.y), lerp(V[4] - V[5], V[6] - V[7], I.y), I.z),
 		lerp(lerp(V[0] - V[2], V[1] - V[3], I.x), lerp(V[4] - V[6], V[5] - V[7], I.x), I.z),
 		lerp(lerp(V[0] - V[4], V[1] - V[5], I.x), lerp(V[2] - V[6], V[3] - V[7], I.x), I.y));
-	const int3 Block = BlockOf(TableKey[BlockSlot[b]] - 1);
+	const uint Slot = BlockSlot[b];
+	const int3 Block = BlockOf(TableKey[Slot] - 1);
 	const float3 Corner = (float3(Block * 8 + int3(In)) + I) * Cell;
 	const float FallsSquared = dot(Falls, Falls);
 	const float3 N = FallsSquared > 1.e-12f ? Falls / sqrt(FallsSquared) : float3(0.f, 0.f, 1.f);
@@ -811,7 +851,9 @@ void SkinCornersCS(uint Number : SV_DispatchThreadID)
 	FaceTo[Number] = float4(N, 0.f);
 	OutBehind[EachBehind * Number] = asuint(Much);
 	OutBehind[EachBehind * Number + 1] = asuint(Backed);
-	OutTint[Number] = 0xFFFFFFFFu;
+	const uint2 Pace = SomaLiquidGoesTold(GoesHere(Slot, In, Corner));
+	OutTint[2 * Number] = Pace.x | 0xFFFF0000u;
+	OutTint[2 * Number + 1] = 0xFFFFu | (Pace.y << 16);
 }
 
 /** Where a particle lies among its liquid's veins (SomaFluidVeins::Unpacked), and 1; nothing where it has none. */
@@ -881,7 +923,6 @@ float2 ColdHere(uint i)
  *
  * And where some of it is cold, how cold it is there and how far it is set solid.
  */
-#define LOOKS 16
 [numthreads(64, 1, 1)]
 void SkinLooksCS(uint Number : SV_DispatchThreadID)
 {
@@ -911,7 +952,6 @@ void SkinLooksCS(uint Number : SV_DispatchThreadID)
 		Other = KindLooks[Its + 1];
 	}
 	const uint2 Asks = CellAsks(In);
-	// (LOOKS of the block's parts are asked at once whether they reach this cell: one after the other, most of the time was waiting for the next to be read)
 	for (uint k = Begins; (!bAlone || bVeined || bCutOut || bCold != 0) && k < Ends; k += LOOKS)
 	{
 		uint Reach = 0;
@@ -1020,8 +1060,9 @@ void SkinLooksCS(uint Number : SV_DispatchThreadID)
 	}
 	if (bCold != 0)
 	{
-		const uint2 Left = 255u - uint2(round(255.f * saturate(Chill.xy / max(Chill.z, 1.e-12f))));
-		OutTint[Number] = 0xFF0000FFu | (Left.y << 8) | (Left.x << 16);
+		const uint2 Left = 65535u - uint2(round(65535.f * saturate(Chill.xy / max(Chill.z, 1.e-12f))));
+		OutTint[2 * Number] = (OutTint[2 * Number] & 0xFFFFu) | (Left.y << 16);
+		OutTint[2 * Number + 1] = (OutTint[2 * Number + 1] & 0xFFFF0000u) | Left.x;
 	}
 }
 

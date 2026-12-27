@@ -140,7 +140,10 @@ public:
 	TRefCountPtr<FRDGPooledBuffer> Place;
 	TRefCountPtr<FRDGPooledBuffer> Ways;
 	TRefCountPtr<FRDGPooledBuffer> Behind;
-	/** The colour of each corner, as the bytes of an FColor: white where nothing is cold, with less red the colder the liquid is there, and less green the further it is set solid. */
+	/**
+	 * The colour of each corner, in the order of an FColor but with sixteen bits to a part: red and green full where nothing is cold, less red the colder the liquid is there, and less green the further it is set solid.
+	 * Its blue and what it hides aren't seen: they say how fast the liquid goes there (SomaLiquidGoes.ush), for whatever smooths the picture over several frames.
+	 */
 	TRefCountPtr<FRDGPooledBuffer> Tint;
 	TRefCountPtr<FRDGPooledBuffer> Index;
 	TRefCountPtr<FRDGPooledBuffer> Args;

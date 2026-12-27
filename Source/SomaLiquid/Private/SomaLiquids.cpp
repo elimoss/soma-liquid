@@ -82,6 +82,41 @@ static void SomaLiquidBetween(const UStruct* Of, const void* One, const void* Ot
 	}
 }
 
+/**
+ * What lies between the look of a metal and that of a liquid that is none, so far along (above 0 and below 1), where Is has every number of it part way already. Each of the two is drawn in a material of its own (USomaLiquidMaterials::MaterialFor),
+ * and neither draws well what is half the one and half the other: a metal as dull as the other is pale, or a clear liquid with a skin of chalk. So it goes by way of black glass. The metal throws back less and less, until that is no more than glass
+ * does; the other is black glass too for as long as nobody sees into it. Half way the two look the same, and from there it clears up.
+ */
+static void SomaLiquidLeavesMetal(const FSomaLiquidLook& Metal, const FSomaLiquidLook& Other, float Part, FSomaLiquidLook& Is)
+{
+	const bool bMetal = Part < 0.5f;
+	const FSomaLiquidLook& Its = bMetal ? Metal : Other;
+	// (how much is there of what the one whose turn it is has of its own: nothing half way)
+	const float Own = FMath::Abs(2.f * Part - 1.f);
+	// (a metal throws back what its colour says, and glass a twenty-fifth of what falls on it straight on. What is no metal does that whatever its colour)
+	const FLinearColor Glass = bMetal ? FLinearColor(0.04f, 0.04f, 0.04f) : FLinearColor::Black;
+	Is.Metal = Its.Metal;
+	Is.Gleam = Own * Its.Gleam;
+	Is.Iridescence = Own * Its.Iridescence;
+	for (float FSomaLiquidLook::* Each : { &FSomaLiquidLook::Shows, &FSomaLiquidLook::ShowsInAir, &FSomaLiquidLook::ShowsThin, &FSomaLiquidLook::PoolCovers, &FSomaLiquidLook::PoolCoversShallow })
+	{
+		Is.*Each = FMath::Lerp(1.f, Its.*Each, Own);
+	}
+	const auto Colours = [&Is, &Its, &Glass](float By, std::initializer_list<FLinearColor FSomaLiquidLook::*> Which)
+	{
+		for (FLinearColor FSomaLiquidLook::* Each : Which)
+		{
+			Is.*Each = FMath::Lerp(Glass, Its.*Each, By);
+		}
+	};
+	// (What is seen of its own colour comes evenly: the colour times how much of it shows. If the colour itself did, it would be pale long before it is clear.)
+	const auto Seen = [Own](float Shows, float Now) { return Own * FMath::Min(Shows / FMath::Max(Now, UE_KINDA_SMALL_NUMBER), 1.f); };
+	Colours(Seen(Its.Shows, Is.Shows), { &FSomaLiquidLook::Colour, &FSomaLiquidLook::RimColour });
+	Colours(Seen(Its.PoolCovers, Is.PoolCovers), { &FSomaLiquidLook::PoolColour, &FSomaLiquidLook::PoolRimColour });
+	Colours(Seen(Its.PoolCovers + Its.PoolCoversBroken, Is.PoolCovers + Is.PoolCoversBroken), { &FSomaLiquidLook::PoolBrokenColour });
+	Colours(Own, { &FSomaLiquidLook::BeadColour });
+}
+
 FSomaLiquid USomaLiquids::Between(const FSomaLiquid& One, const FSomaLiquid& Other, float Part)
 {
 	const float By = FMath::Clamp(Part, 0.f, 1.f);
@@ -99,10 +134,22 @@ FSomaLiquid USomaLiquids::Between(const FSomaLiquid& One, const FSomaLiquid& Oth
 			Is.Behaviour.*Number = Over > 0.f ? 1.f / Over : 0.f;
 		}
 	}
+	if (const bool bMetal = One.Look.Metal > 0.5f, bOther = Other.Look.Metal > 0.5f; bMetal != bOther && By > 0.f && By < 1.f)
+	{
+		SomaLiquidLeavesMetal((bMetal ? One : Other).Look, (bMetal ? Other : One).Look, bMetal ? By : 1.f - By, Is.Look);
+	}
 	Is.Name = NAME_None;
 	Is.bLeavesFilm = One.bLeavesFilm || Other.bLeavesFilm;
 	Is.FilmDriesIn = One.FilmDriesIn > 0.f && Other.FilmDriesIn > 0.f ? FMath::Lerp(One.FilmDriesIn, Other.FilmDriesIn, By) : 0.f;
 	Is.bOnFilm = One.bOnFilm || Other.bOnFilm;
+	return Is;
+}
+
+FSomaLiquidLook USomaLiquids::MixLooks(const FSomaLiquidLook& One, const FSomaLiquidLook& Other, float Part)
+{
+	const float By = FMath::Clamp(Part, 0.f, 1.f);
+	FSomaLiquidLook Is = By < 0.5f ? One : Other;
+	SomaLiquidBetween(FSomaLiquidLook::StaticStruct(), &One, &Other, &Is, By);
 	return Is;
 }
 
@@ -116,6 +163,20 @@ float USomaLiquids::ThicknessOf(const FSomaLiquidBehaviour& Behaviour)
 		(BehaviourOfThickness(Mid).Viscosity < Behaviour.Viscosity ? Low : High) = Mid;
 	}
 	return 0.5f * (Low + High);
+}
+
+/**
+ * What is as clear as water. What is seen of a drop of it is what shines through it and what it mirrors. The engine lights whatever colour its water has of its own by every lamp near by and by the whole
+ * sky, with no shadow of anything, and so a twentieth of white made a flake of plaster of each larger lump before dark stone, and white paper of a puddle. So what has a body shows next to none, and
+ * scatters next to nothing. Small drops and threads keep theirs (ShowsThin): without it they are all but gone in a dark hall.
+ */
+static FSomaLiquidLook SomaLiquidsClearLook()
+{
+	FSomaLiquidLook L;
+	L.Scatters = FLinearColor(0.002f, 0.003f, 0.0035f);
+	L.Shows = L.ShowsInAir = 0.015f;
+	L.ShowsThin = 0.15f;
+	return L;
 }
 
 /** Honey's look: the deep amber of 2026-12-20. */
@@ -178,12 +239,12 @@ FSomaLiquid USomaLiquids::PresetAsItComes(ESomaLiquidPreset Which)
 	switch (Which)
 	{
 	case ESomaLiquidPreset::Water:
-		// (the look is the one a look comes with, but for half of its own near-white in the air: what is seen of a drop of water is what shines through it and what it mirrors, and with all of
-		// it a splash was chips of plaster by torchlight. With none at all it can hardly be seen in a dark hall)
 		Is.Name = TEXT("Water");
 		Is.Behaviour = BehaviourOfThickness(0.f);
-		L.ShowsInAir = 0.06f;
-		L.ShowsThin = 0.15f;
+		L = SomaLiquidsClearLook();
+		// (lit as flatly as its drops are: with 0.3 of the colour of broken water a pale blue board lay on a dark pool wherever that had been stirred, and the drops before it were black
+		// holes. Iridescent water keeps it, for its colours are seen by it)
+		L.PoolCoversBroken = 0.05f;
 		break;
 	case ESomaLiquidPreset::Pearl:
 		Is.Name = TEXT("Pearl");
@@ -358,8 +419,7 @@ FSomaLiquid USomaLiquids::PresetAsItComes(ESomaLiquidPreset Which)
 		// that is next to nothing seen straight on)
 		Is.Name = TEXT("Iridescent");
 		Is.Behaviour = BehaviourOfThickness(0.f);
-		L.ShowsInAir = 0.06f;
-		L.ShowsThin = 0.15f;
+		L = SomaLiquidsClearLook();
 		L.Iridescence = 1.f;
 		L.SheenStraight = 0.05f;
 		L.SheenSlant = 1.2f;
