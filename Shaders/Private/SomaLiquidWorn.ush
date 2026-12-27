@@ -1,0 +1,93 @@
+// SomaLiquidWorn.ush: what somebody inside does to the skin that a creature made of liquid wears on its mesh (the plugin's material M_SomaLiquidWorn, USomaLiquidMaterials::PushWorn).
+//
+// They are told as joints, in rows from joint to joint: where each of them is as long as nothing pushes (xyz, cm, in the mesh's own space) and how thick they are there (w); and by how much they have it
+// somewhere else now (xyz), with how far from the piece of limb between it and the next joint the skin can be that this moves (w: the square of that; 0: no limb goes on from there). What a limb is held away from its place by, that part of the skin is taken along by which it pushes against, and
+// what of the skin is in its way further off is pushed on ahead of it. The skin behind it stays where it is, and between the two it is drawn out. So nothing pushes where nobody has moved, and no more comes out than a limb does.
+
+#pragma once
+
+#define SOMA_WORN_JOINTS 20
+
+/** What several pieces take along together: whichever pushes furthest has nearly all the say. */
+float3 SomaWornOf(float4 Sum)
+{
+	return Sum.w > 0.000001 ? Sum.xyz / Sum.w : 0.0;
+}
+
+/**
+ * Adds to Sum what one piece of a limb, from a joint to the next, takes along of the skin at Off (from its first joint, in the mesh's own space): how far and which way, times how much that counts for (xyz), and how much that is (w).
+ * Goes: how far and which way the piece is away from its place at its first joint (xyz, cm), and how wide the skin lies round it there (w); More: how much more of each it is at its second one. False: it takes along nothing within a finger's width of there either.
+ */
+bool SomaWornAdds(inout float4 Sum, float3 Off, float3 Along, float PerLength2, float4 Goes, float4 More)
+{
+	const float U = saturate(dot(Off, Along) * PerLength2);
+	const float4 Here = Goes + More * U;
+	const float Far = length(Here.xyz);
+	if (Far < 0.01)
+	{
+		return true;
+	}
+	const float3 Way = Here.xyz / Far, To = Off - Along * U;
+	const float Out2 = dot(To, To), Out = sqrt(Out2), Before = dot(To, Way), Beside2 = max(Out2 - Before * Before, 0.0), Beside = sqrt(Beside2);
+	// (as wide as the skin lies round them there, which goes with them as it is; and what is in their way further on)
+	const float Wide = Here.w, Its = min(Out, Wide), Edge = Wide + 4.0 + 0.5 * Far, Front = Far + sqrt(max(Its * Its - Beside2, 0.0));
+	if (Before > Front + 2.0 || Before < -0.3 * Out - 2.0 || Beside > Edge + 2.0)
+	{
+		return false;
+	}
+	// (what lies beside them is drawn out, the less the further back it is, and round them it is drawn along, the wider the further they are out)
+	const float Push = max(Front - Before, 0.0) * smoothstep(-0.3, 0.6, Before / max(Out, 0.01)) * (1.0 - smoothstep(Wide, Edge, Beside));
+	const float Counts = Push * Push * Push * Push;
+	Sum += float4(Counts * Push * Way, Counts);
+	return true;
+}
+
+/**
+ * What is taken along of the skin at P (in the mesh's own space): by how much it is pushed from there; and which way it faces then (Faces), by how its nearest surroundings are taken along. Yields: how much of that this part of the skin does (0 to 1).
+ * This is worked out at each corner of the mesh, in each pass that draws it, and again for where it was a frame ago. So a limb that can't reach the skin there costs no more than finding that out, and only where one does push is it asked for the
+ * surroundings as well: gone over whole and three times, an animal's 212,000 corners took 11 ms of a frame on a Mac.
+ */
+float3 SomaWornPushes(float3 P, inout float3 Faces, const float4 Is[SOMA_WORN_JOINTS], const float4 Goes[SOMA_WORN_JOINTS], int Num, float Yields)
+{
+	const float3 Up = normalize(Faces);
+	Faces = Up;
+	if (Yields < 0.002)
+	{
+		return 0.0;
+	}
+	const float3 Side = normalize(cross(Up, abs(Up.z) < 0.8 ? float3(0, 0, 1) : float3(1, 0, 0))), Next = cross(Up, Side);
+	float4 At = 0.0, AtSide = 0.0, AtNext = 0.0;
+	for (int k = 0; k + 1 < min(Num, SOMA_WORN_JOINTS); ++k)
+	{
+		// (the end of a row: the same for each corner)
+		[branch]
+		if (Goes[k].w <= 0.0)
+		{
+			continue;
+		}
+		const float3 Off = P - Is[k].xyz, Along = Is[k + 1].xyz - Is[k].xyz;
+		const float PerLength2 = 1.0 / max(dot(Along, Along), 0.0001);
+		const float3 Away = Off - Along * saturate(dot(Off, Along) * PerLength2);
+		[branch]
+		if (dot(Away, Away) < Goes[k].w)
+		{
+			const float4 From = float4(Goes[k].xyz, Is[k].w + 3.0), More = float4(Goes[k + 1].xyz - Goes[k].xyz, Is[k + 1].w - Is[k].w);
+			[branch]
+			if (SomaWornAdds(At, Off, Along, PerLength2, From, More))
+			{
+				SomaWornAdds(AtSide, Off + Side, Along, PerLength2, From, More);
+				SomaWornAdds(AtNext, Off + Next, Along, PerLength2, From, More);
+			}
+		}
+	}
+	const float3 By = Yields * SomaWornOf(At);
+	const float3 Then = cross(Side + Yields * SomaWornOf(AtSide) - By, Next + Yields * SomaWornOf(AtNext) - By);
+	Faces = dot(Then, Then) > 0.0001 ? normalize(Then) : Up;
+	return By;
+}
+
+/** By how much what is at P is moved for its being behind the wall (Wall: the plane, its normal out of the wall): laid flat 2 cm behind it. */
+float3 SomaWornCut(float3 P, float4 Wall)
+{
+	return Wall.xyz * -min(dot(P, Wall.xyz) - Wall.w + 2.0, 0.0);
+}

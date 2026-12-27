@@ -1,0 +1,150 @@
+#pragma once
+
+#include "CoreMinimal.h"
+#include "Tasks/Task.h"
+#include "UObject/StrongObjectPtr.h"
+#include "UObject/WeakObjectPtr.h"
+
+class FRHITexture;
+class FSomaWetMapGpu;
+class UMaterialInstanceDynamic;
+class USkinnedAsset;
+class USkinnedMeshComponent;
+class UTextureRenderTarget2D;
+struct FSomaLiquidLook;
+struct FSomaWetFeet;
+struct FSomaWetMapMesh;
+
+/**
+ * The film that liquid leaves on a skinned mesh: how wet each place is, and with which of up to four liquids, in a map
+ * over the mesh's own texture space (about a millimetre and a half to a texel), painted on the graphics chip from where
+ * the liquid lies in the world (SomaWetMap.usf) and drawn as an overlay on the mesh itself (M_SomaLiquidFilmMap). A
+ * body and a head that is a mesh of its own are painted by the same rule from the same liquid, so that what lies
+ * across the line where they meet is one film; and which liquid lies where is kept at each texel, so that what lies on
+ * the chest does not change what is seen on the brow. One map for a mesh, whatever wets it.
+ *
+ * It is laid out beside the game, once. Where the mesh's materials have the same places in the texture, each for something else, or its left and right have one texture
+ * between them, mirrored (Epic's mannequins: both), the map has a page for each, and each material of the mesh is drawn with an instance that says which are its own.
+ * A mesh that has different places at one place of its texture all the same can have none (Fails). A component that is given another mesh to draw has another map
+ * from then on, and the one it had fails.
+ */
+class FSomaWetMap : public TSharedFromThis<FSomaWetMap>
+{
+public:
+	/** The mesh's map, or none yet: that of the mesh the component draws now. */
+	static TSharedPtr<FSomaWetMap> Find(const USkinnedMeshComponent* Mesh);
+	/**
+	 * The mesh's map: the one it has, or a new one. Lod: the level of detail that has the vertices the map is painted by.
+	 * Rest, Faces: where they are at rest and how they face; Triangles: of those; VertexOf: which of the mesh's own
+	 * vertices each is (none: the same). It is laid out from copies of these. bCloth: it is a cloth, whose weave most
+	 * films do not level. Null if the mesh cannot be read.
+	 */
+	SOMALIQUID_API static TSharedPtr<FSomaWetMap> Of(USkinnedMeshComponent* Mesh, int32 Lod, TConstArrayView<FVector3f> Rest, TConstArrayView<FVector3f> Faces, TConstArrayView<uint32> Triangles, TConstArrayView<int32> VertexOf,
+		bool bCloth = false);
+	/**
+	 * The map of something that another plugin fits on a body: a cloth, laid out as it is made, by the vertices of its first level of detail, which the
+	 * frames it is fitted in have in their order. Num: how many those are. Null if it cannot be read, or has another number of them.
+	 */
+	SOMALIQUID_API static TSharedPtr<FSomaWetMap> OfWorn(USkinnedMeshComponent* Mesh, int32 Num);
+	/** Whether maps can be painted at all here. */
+	SOMALIQUID_API static bool CanBe();
+	~FSomaWetMap();
+
+	/** Laid out, so that it can be painted. */
+	SOMALIQUID_API bool IsReady();
+	/** It cannot be: the film has to be shown some other way. */
+	SOMALIQUID_API bool Fails();
+	/** How far from the midst of a tile of the map its other texels lie (cm: FSomaWetFeet::Sort). */
+	float Reaches() const;
+	float TexelWide() const;
+	SOMALIQUID_API int32 NumVertices() const;
+	/** Whether what lies at one of its vertices is seen by the map (it is of a material that shows it: a head's skin, and not its teeth). */
+	SOMALIQUID_API bool Shows(int32 Vertex) const;
+
+	/**
+	 * Which of the four a liquid of Who's has, with its look as that is now: the same on every mesh of an actor's skin. A fifth goes with the one it looks most like.
+	 * bLeft: a film left by loose liquid, not by a pool.
+	 */
+	SOMALIQUID_API uint32 ChannelOf(const void* Who, int32 Liquid, const FSomaLiquidLook& Look, bool bLeft);
+	/** Sees to it that what is painted is drawn on the mesh: called each frame while there is liquid about, of a mesh that has any on it, whether more comes to it or not. */
+	void Show();
+	/** Paints what lies on it: where each of its vertices is now, in the space of the feet, and which of the four each liquid is (four bits each). */
+	void Paint(TArray<FVector3f>&& Places, const TSharedRef<const FSomaWetFeet, ESPMode::ThreadSafe>& Feet, const FUintVector2& Channels);
+	/** Wets it with one of its four as wet as each of its vertices is said to be (0 to 1). Not until it is ready. NoChannel: with none of them, so that each place is only so much drier. */
+	SOMALIQUID_API void PaintVertices(TArray<float>&& HowWet, uint32 Channel);
+	static constexpr uint32 NoChannel = 15;
+	/** For whoever checks what is drawn (SomaWetSeams): the map itself, and how the four look by it, as the material has them. None until it is ready. */
+	UTextureRenderTarget2D* GetPicture() const { return Map.Get(); }
+	void GetLooks(TArray<FLinearColor>& Out) const;
+	/** Where in the map (0 to 1) a place of the texture is, on one of the mesh's materials, and where that lies on the mesh as it is or mirrored. */
+	FVector2f PlaceOf(int32 Slot, bool bMirrored, const FVector2f& UV) const;
+	/** Lets what Who has wetted it with dry by so much (1: wholly): all of it, or one liquid of theirs. True if there is less of it to be seen now. */
+	SOMALIQUID_API bool Dries(const void* Who, float Much, int32 Liquid = INDEX_NONE);
+	/**
+	 * Dry again of what Who has wetted it with: of all of it, or of one liquid of theirs. bButShared: not where another has wetted it with
+	 * what looks the same (they have one of the four between them), for that is still there.
+	 */
+	SOMALIQUID_API void Dry(const void* Who, int32 Liquid = INDEX_NONE, bool bButShared = false);
+
+private:
+	/**
+	 * Which liquid has which of the four, and how it looks. One for all the skin of an actor, of however many meshes that is (a body, and a head that is a mesh of its own): so a liquid looks the same on both
+	 * sides of where two of them meet, also where there are more than four, and one has to go as another. A cloth has one to itself, for on that a film looks otherwise.
+	 */
+	struct FFour
+	{
+		/** One of them: whose liquids have it, and on which of the maps (the first says how it looks; with none it is free). */
+		struct FUser
+		{
+			const void* Who = nullptr;
+			int32 Liquid = INDEX_NONE;
+			const FSomaWetMap* On = nullptr;
+		};
+		struct FChannel
+		{
+			TArray<FUser, TInlineAllocator<4>> Users;
+			FLinearColor Colour = FLinearColor::Transparent;
+			FLinearColor Coat = FLinearColor::Transparent;
+			FLinearColor Tint = FLinearColor::Transparent;
+		};
+		TArray<FChannel, TInlineAllocator<4>> Each;
+		/** The maps that go by it. */
+		TArray<FSomaWetMap*, TInlineAllocator<2>> Maps;
+	};
+	/** One of the four looks as is said there now. */
+	void Dresses(int32 Channel);
+	/** It has no part in the four any more. */
+	void Leaves();
+	/** Nothing of it is drawn any more. */
+	void TakeOff();
+	/** Tells the coats their pages, as its actor's scale is now. */
+	void Turns();
+	TFunction<FRHITexture*()> Target() const;
+
+	TWeakObjectPtr<USkinnedMeshComponent> Mesh;
+	/** Which mesh that drew as it was laid out. */
+	TWeakObjectPtr<const USkinnedAsset> Drew;
+	TSharedPtr<FSomaWetMapGpu, ESPMode::ThreadSafe> Gpu;
+	UE::Tasks::TTask<bool> Laying;
+	bool bAsked = false;
+	bool bReady = false;
+	bool bFailed = false;
+	bool bOnCloth = false;
+	TStrongObjectPtr<UTextureRenderTarget2D> Map;
+	/** What it is drawn with, over the mesh's own materials: one for all of these that have the same pages of the map (where their texture lies as it is, and where mirrored). */
+	struct FCoat
+	{
+		FVector4f Pages[2];
+		TStrongObjectPtr<UMaterialInstanceDynamic> Is;
+	};
+	TArray<FCoat, TInlineAllocator<1>> Coats;
+	UMaterialInstanceDynamic* CoatOf(int32 Slot) const;
+	/** Its actor is mirrored itself, by a scale below zero: then what lies as it is is mirrored, and the other way round. */
+	bool bTurned = false;
+	TSharedPtr<FFour> Four;
+	/** What is still to dry off this map of each of the four (out of 255). */
+	float Owes[4] = { 0.f, 0.f, 0.f, 0.f };
+	TArray<int32> SlotAt;
+	TArray<int32> On;
+	double ShownAt = -1.e9;
+};

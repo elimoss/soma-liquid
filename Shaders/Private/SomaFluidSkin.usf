@@ -1,0 +1,1154 @@
+// The skin of one liquid, worked out on the graphics chip: FSomaFluidSurface::Build (SomaFluidSurface.cpp), which says
+// why each part is as it is. Blocks of eight by eight by eight cells wherever there is liquid, found by a table; what
+// the particles count for at each point of a block; in each cell the surface crosses a corner of the skin, and round
+// each edge it crosses a square. What is made is drawn from where it is, and never comes back to the processor.
+
+#include "SomaFluidCommon.ush"
+
+#define SIDE 9
+#define POINTS 729
+#define LEVEL 0.5f
+#define UNKNOWN 1.e9f
+#define HIDDEN 0.04f
+#define LEAST 0.03f
+#define FILM_LEAST 0.05f
+#define FILM_WHOLE 0.11f
+#define FILM_LIFT 0.1f
+#define FILM_UNDER 0.1f
+#define FILM_TRUE 0.35f
+#define FILM_EDGE 0.5f
+#define FILM_IN 2.5f
+#define DEEPEST 4.f
+
+// ---- What the particles are drawn as (SomaFluidShape.usf)
+
+RWStructuredBuffer<float4> BlobAt;
+RWStructuredBuffer<float4> BlobWide;
+RWStructuredBuffer<float4> BlobSkew;
+RWStructuredBuffer<float4> LayerOn;
+RWStructuredBuffer<float4> LayerFaces;
+RWStructuredBuffer<float4> LayerDeep;
+
+// ---- The blocks
+
+// Which liquid it is the skin of, or of all there are at once.
+uint Which;
+#define EVERY 255
+// For a skin over all of them: how much of each look there is in each liquid (two places a liquid), and how many liquids there are.
+StructuredBuffer<float4> KindLooks;
+uint NumKinds;
+// How many numbers there are to a corner in OutBehind: what is behind it, and with a skin over all of them how much of what is there has each look.
+uint EachBehind;
+// For a liquid that something solid has melted into (SomaFluidCut.h): where each particle was in that and where it is now, whether each corner is to say where it was itself (1; 2: it is, but nobody knows),
+// and how close together the particles may lie along a way for what they say not to count for how it goes on there (cm, squared).
+StructuredBuffer<float4> CutFrom;
+StructuredBuffer<float4> CutAt;
+uint bCut;
+float CutFirm;
+// Whether any of the liquid is cold: then each corner is told how cold it is there (OutTint).
+uint bCold;
+float Cell;
+float OverCell;
+// The block all others are counted from: none lies before it along any axis.
+int3 BlockBase;
+uint TableMask;
+uint MostBlocks;
+uint MostPairs;
+uint MostCorners;
+uint MostSquares;
+uint bEvenLayers;
+// By slot of the table: the block it is for (one more than its key; nothing: none), how many of the particles' parts
+// are listed in it (those that reach a point of its own, the first eight along each axis: ListedFrom), how many of those are filled in, and which block that is.
+RWStructuredBuffer<uint> TableKey;
+RWStructuredBuffer<uint> TableCount;
+RWStructuredBuffer<uint> TableDone;
+RWStructuredBuffer<uint> TableFirst;
+RWStructuredBuffer<uint> TableBlock;
+// By block: its slot. And one after the other the parts listed in each (twice the particle's number, and one for its layer).
+RWStructuredBuffer<uint> BlockSlot;
+RWStructuredBuffer<uint> BlockPart;
+// And of each of those, from which of the block's points along each axis to which it reaches, four bits each.
+RWStructuredBuffer<uint> BlockSpan;
+// 0 blocks, 1 parts in blocks, 2 corners, 3 squares, 4 whether anything was left out for want of room.
+RWStructuredBuffer<uint> Tally;
+RWBuffer<uint> BlockArgs;
+// At each point of each block: what the particles count for, and how far over what the liquid lies on it is.
+RWStructuredBuffer<float> Field;
+RWStructuredBuffer<float> Over;
+// Which cells have a corner and which edges a square, 32 to a word, and before each word how many of the block come before it.
+RWStructuredBuffer<uint2> CornerBits;
+RWStructuredBuffer<uint2> SquareBits;
+RWStructuredBuffer<uint> BlockCorners;
+RWStructuredBuffer<uint> BlockSquares;
+RWStructuredBuffer<uint> CornerFirst;
+RWStructuredBuffer<uint> SquareFirst;
+// And by a corner's number the cell it is in, by a square's the edge it is round: which of a block's, and that block (SkinListCS).
+RWStructuredBuffer<uint> CornerCell;
+RWStructuredBuffer<uint> SquareEdge;
+
+// ---- What is drawn: single numbers, as the chip's drawing part reads them
+
+// Which way each corner faces, as one round of evening that out reads and leaves it; and whether that is the last.
+RWStructuredBuffer<float4> FaceFrom;
+RWStructuredBuffer<float4> FaceTo;
+uint bFaceLast;
+
+RWBuffer<uint> OutPlace;
+RWBuffer<uint> OutWays;
+RWBuffer<uint> OutBehind;
+// The colour of each corner, blue, green, red and what it hides from the lowest byte up (FColor): white where nothing is cold, less red the colder the liquid is, less green the further it is set.
+RWBuffer<uint> OutTint;
+RWBuffer<uint> OutIndex;
+RWBuffer<uint> OutArgs;
+
+float Smooth(float X)
+{
+	const float T = saturate(X);
+	return T * T * (3.f - 2.f * T);
+}
+
+int3 BlockOf(uint Key)
+{
+	return int3(Key & 2047u, (Key >> 11) & 2047u, Key >> 22) + BlockBase;
+}
+
+/** The key of a block, or NOTHING for one too far off to have one. */
+uint KeyOf(int3 Block)
+{
+	const int3 In = Block - BlockBase;
+	return any(In < 0) || In.x > 2047 || In.y > 2047 || In.z > 1022 ? NOTHING : uint(In.x) | (uint(In.y) << 11) | (uint(In.z) << 22);
+}
+
+uint SlotFor(uint Key)
+{
+	uint H = Key;
+	H ^= H >> 16;
+	H *= 0x7feb352du;
+	H ^= H >> 15;
+	H *= 0x846ca68bu;
+	H ^= H >> 16;
+	return H & TableMask;
+}
+
+/** Which block of those there are is this one: NOTHING if there is none. */
+uint FindBlock(int3 Block)
+{
+	const uint Key = KeyOf(Block);
+	if (Key == NOTHING)
+	{
+		return NOTHING;
+	}
+	uint Slot = SlotFor(Key);
+	for (uint Tries = 0; Tries < 128; ++Tries)
+	{
+		const uint Has = TableKey[Slot];
+		if (Has == Key + 1)
+		{
+			return TableBlock[Slot];
+		}
+		if (Has == 0)
+		{
+			return NOTHING;
+		}
+		Slot = (Slot + 1) & TableMask;
+	}
+	return NOTHING;
+}
+
+/**
+ * How far under and over what it lies on a layer's part is worked out. (One of a deep layer has no volume: it only says how
+ * far over the solid a place is, and only for those next to itself: over and under it others do.)
+ */
+float2 LayerSpan(float3 Middle, float4 On, float3 Faces, float4 Deep)
+{
+	const float Low = -(Cell + 0.1f), Top = Deep.y + 2.5f * Cell;
+	if (Deep.x > 0.f)
+	{
+		return float2(Low, Top);
+	}
+	const float Stands = dot(Middle - On.xyz, Faces), From = max(Stands - 2.f * Cell, Low);
+	return float2(From, max(min(Top, Stands + 3.f * Cell), From + Cell));
+}
+
+/** The grid points a part of a particle reaches: its two parts are what it counts for in the air (0) and its share of a layer (1). False: it has no such part. */
+bool PointsOf(uint Part, out int3 Low, out int3 High)
+{
+	Low = 0;
+	High = -1;
+	const uint i = Part >> 1;
+	const float4 Skew = BlobSkew[i];
+	if (Which != EVERY && KindIn(asuint(Skew.w)) != Which)
+	{
+		return false;
+	}
+	float3 Middle, Half;
+	if ((Part & 1) == 0)
+	{
+		const float4 At = BlobAt[i], Wide = BlobWide[i];
+		const float Tight = Wide.x * (Wide.y * Wide.z - Skew.y * Skew.y) - Wide.w * (Wide.w * Wide.z - Skew.y * Skew.x) + Skew.x * (Wide.w * Skew.y - Wide.y * Skew.x);
+		if (!(Tight > 1.e-12f && At.w > 0.f && Wide.x > 0.f))
+		{
+			return false;
+		}
+		Middle = At.xyz;
+		Half = sqrt(max(float3(Wide.y * Wide.z - Skew.y * Skew.y, Wide.x * Wide.z - Skew.x * Skew.x, Wide.x * Wide.y - Wide.w * Wide.w) / Tight, 0.f));
+	}
+	else
+	{
+		const float4 On = LayerOn[i], Faces = LayerFaces[i], Deep = LayerDeep[i];
+		if (!(Faces.w > 0.f && On.w > 1.e-3f))
+		{
+			return false;
+		}
+		const float2 Span = LayerSpan(BlobAt[i].xyz, On, Faces.xyz, Deep);
+		Middle = On.xyz + Faces.xyz * (0.5f * (Span.y + Span.x));
+		Half = On.w * sqrt(max(1.f - Faces.xyz * Faces.xyz, 0.f)) + abs(Faces.xyz) * (0.5f * (Span.y - Span.x));
+	}
+	Low = int3(ceil((Middle - Half) * OverCell));
+	High = int3(floor((Middle + Half) * OverCell));
+	return true;
+}
+
+[numthreads(256, 1, 1)]
+void SkinClearCS(uint s : SV_DispatchThreadID)
+{
+	if (s <= TableMask)
+	{
+		TableKey[s] = 0;
+		TableCount[s] = 0;
+		TableDone[s] = 0;
+	}
+	if (s < MostBlocks)
+	{
+		BlockCorners[s] = 0;
+		BlockSquares[s] = 0;
+	}
+	if (s < 8)
+	{
+		Tally[s] = 0;
+	}
+}
+
+/**
+ * The first block, along each axis, that a part is listed in which reaches from this point on: the one whose own the point is. (A block of
+ * which it reaches nothing but the points shared with the next doesn't list it, since what counts at those is worked out in
+ * the next. In a skin over every liquid it does: the looks at a corner go by all that reaches it, in a block's last cells as well, and
+ * those they look for in the block's own list. SkinLooksCS.)
+ */
+int3 ListedFrom(int3 Low)
+{
+	return Which == EVERY ? ((Low + 7) >> 3) - 1 : Low >> 3;
+}
+
+/**
+ * Finds a place in the table for every block that a particle's parts reach into, and counts them there if they are listed in it. (Where
+ * they reach only points it shares with the next there still has to be a block, since its last cells may have the surface in them.)
+ */
+[numthreads(64, 1, 1)]
+void SkinBlocksCS(uint i : SV_DispatchThreadID)
+{
+	if (i >= Count)
+	{
+		return;
+	}
+	for (uint Part = 2 * i; Part < 2 * i + 2; ++Part)
+	{
+		int3 Low, High;
+		if (!PointsOf(Part, Low, High))
+		{
+			continue;
+		}
+		// (a block's points are those of its cells' corners, so the points on a face between two blocks are both blocks')
+		const int3 From = ((Low + 7) >> 3) - 1, To = High >> 3, Listed = ListedFrom(Low);
+		for (int z = From.z; z <= To.z; ++z)
+		{
+			for (int y = From.y; y <= To.y; ++y)
+			{
+				for (int x = From.x; x <= To.x; ++x)
+				{
+					const uint Key = KeyOf(int3(x, y, z));
+					if (Key == NOTHING)
+					{
+						// (too far off to be counted: no more room would help it)
+						InterlockedOr(Tally[4], 2u);
+						continue;
+					}
+					uint Slot = SlotFor(Key);
+					bool bIn = false;
+					for (uint Tries = 0; Tries < 128 && !bIn; ++Tries)
+					{
+						uint Had = 0;
+						InterlockedCompareExchange(TableKey[Slot], 0u, Key + 1, Had);
+						if (Had == 0)
+						{
+							uint Block = 0;
+							InterlockedAdd(Tally[0], 1, Block);
+							TableBlock[Slot] = Block < MostBlocks ? Block : NOTHING;
+							if (Block < MostBlocks)
+							{
+								BlockSlot[Block] = Slot;
+							}
+							else
+							{
+								Tally[4] = 1;
+							}
+						}
+						if (Had == 0 || Had == Key + 1)
+						{
+							if (all(int3(x, y, z) >= Listed))
+							{
+								uint Before = 0;
+								InterlockedAdd(TableCount[Slot], 1, Before);
+							}
+							bIn = true;
+						}
+						else
+						{
+							Slot = (Slot + 1) & TableMask;
+						}
+					}
+					if (!bIn)
+					{
+						Tally[4] = 1;
+					}
+				}
+			}
+		}
+	}
+}
+
+/** Which liquid a particle is of, as a bit of TableDone over the 24 that are for counting. (Those after the seventh share the last one, which is taken for several.) */
+uint KindBit(uint i)
+{
+	return 1u << (24 + min(KindIn(asuint(BlobSkew[i].w)), 7u));
+}
+
+[numthreads(64, 1, 1)]
+void SkinFillCS(uint i : SV_DispatchThreadID)
+{
+	if (i >= Count)
+	{
+		return;
+	}
+	const uint Kind = KindBit(i);
+	for (uint Part = 2 * i; Part < 2 * i + 2; ++Part)
+	{
+		int3 Low, High;
+		if (!PointsOf(Part, Low, High))
+		{
+			continue;
+		}
+		const int3 From = ListedFrom(Low), To = High >> 3;
+		for (int z = From.z; z <= To.z; ++z)
+		{
+			for (int y = From.y; y <= To.y; ++y)
+			{
+				for (int x = From.x; x <= To.x; ++x)
+				{
+					const uint Key = KeyOf(int3(x, y, z));
+					if (Key == NOTHING)
+					{
+						continue;
+					}
+					uint Slot = SlotFor(Key);
+					for (uint Tries = 0; Tries < 128; ++Tries)
+					{
+						if (TableKey[Slot] == Key + 1)
+						{
+							uint Place = 0;
+							InterlockedAdd(TableDone[Slot], 1, Place);
+							if (Which == EVERY && (Place & Kind) == 0)
+							{
+								InterlockedOr(TableDone[Slot], Kind);
+							}
+							const uint To_ = TableFirst[Slot] + (Place & 0xFFFFFFu);
+							if (To_ < MostPairs)
+							{
+								const uint3 First = uint3(max(Low - int3(x, y, z) * 8, 0)), Last = uint3(min(High - int3(x, y, z) * 8, 8));
+								BlockPart[To_] = Part;
+								BlockSpan[To_] = First.x | (First.y << 4) | (First.z << 8) | (Last.x << 12) | (Last.y << 16) | (Last.z << 20);
+							}
+							else
+							{
+								Tally[4] = 1;
+							}
+							break;
+						}
+						Slot = (Slot + 1) & TableMask;
+					}
+				}
+			}
+		}
+	}
+}
+
+/** Whether what reaches from which to which of a block's points (BlockSpan) reaches any from one to another. */
+bool Spans(uint Span, uint3 From, uint3 To)
+{
+	const uint3 First = uint3(Span, Span >> 4, Span >> 8) & 15, Last = uint3(Span >> 12, Span >> 16, Span >> 20) & 15;
+	return all(First <= To) && all(Last >= From);
+}
+
+/**
+ * The same for the points round a cell, all six numbers at once: the first, third and fifth of them and the others, each in a byte
+ * with a bit set over it, less what is asked of them (CellAsks); where one is too small that bit goes. (Those that a part reaches from
+ * are taken as fifteen less them, so that all have to be as large as something.)
+ */
+bool SpansCell(uint Span, uint2 Asks)
+{
+	const uint As = Span ^ 0xFFFu;
+	return ((((As & 0x0F0F0Fu) | 0x101010u) - Asks.x) & ((((As >> 4) & 0x0F0F0Fu) | 0x101010u) - Asks.y) & 0x101010u) == 0x101010u;
+}
+
+uint2 CellAsks(uint3 In)
+{
+	const uint3 To = 14 - In;
+	return uint2(To.x | (To.z << 8) | (In.y << 16), To.y | (In.x << 8) | (In.z << 16));
+}
+
+/** Says how many groups the passes over blocks are: eight to a block for the field, one for the rest. */
+[numthreads(1, 1, 1)]
+void SkinTellCS()
+{
+	const uint Blocks = min(Tally[0], MostBlocks);
+	Tally[1] = TableFirst[TableMask] + TableCount[TableMask];
+	BlockArgs[0] = Blocks;
+	BlockArgs[1] = 8;
+	BlockArgs[2] = 1;
+	BlockArgs[4] = Blocks;
+	BlockArgs[5] = 1;
+	BlockArgs[6] = 1;
+}
+
+// How many of a block's parts are looked through at a time for those that reach a group's points, and there is room for in the list of them.
+#define MOST_NIGH 1024
+groupshared uint Nigh[MOST_NIGH];
+groupshared uint NumNigh;
+// What is to be known of thirty-two parts at a time. What a particle counts for in the air: where it is, w: how much; how
+// it is spread, three numbers and the first of three more; the other two, w: 0. Its share of a layer: the place on the solid, w: how
+// much it counts there; which way that faces, w: one over how far it reaches along it, squared; from where to where off it, what it adds to how
+// thick the liquid is, w: 1; and what it adds to how thick a film is, and to how much of what is there is one.
+#define TOLD 32
+groupshared float4 PartAt[TOLD];
+groupshared float4 PartWide[TOLD];
+groupshared float4 PartSpan[TOLD];
+groupshared float2 PartFilm[TOLD];
+
+void TellPart(uint Place, uint Part)
+{
+	const uint i = Part >> 1;
+	const float4 Middle = BlobAt[i];
+	if ((Part & 1) == 0)
+	{
+		PartAt[Place] = Middle;
+		PartWide[Place] = BlobWide[i];
+		PartSpan[Place] = float4(BlobSkew[i].xy, 0.f, 0.f);
+		return;
+	}
+	const float4 On = LayerOn[i], Faces = LayerFaces[i], Deep = LayerDeep[i];
+	const float OverReach = 1.f / (On.w * On.w);
+	PartAt[Place] = float4(On.xyz, Faces.w);
+	PartWide[Place] = float4(Faces.xyz, OverReach);
+	PartSpan[Place] = float4(LayerSpan(Middle.xyz, On, Faces.xyz, Deep), Deep.x * 3.f / 3.14159265358979f * OverReach, 1.f);
+	PartFilm[Place] = float2(Deep.w * Deep.z, Deep.w) * Faces.w;
+}
+
+/** How much of the liquid is at a place, by what all particles count for there (what they count for in the air; and of layers: how thick the liquid is, how far over the solid the place is times how much they say, how much they say, and of films how thick times how much, and how much); and how far over the solid it is. */
+float2 LiquidAt(float Free, float Thicks, float Overs, float Says, float Evens, float InFilm)
+{
+	if (Says <= 1.e-4f)
+	{
+		return float2(Free, UNKNOWN);
+	}
+	const float Above = Overs / Says;
+	float Thick = Thicks - LEAST;
+	if (bEvenLayers != 0 && InFilm > 1.e-4f)
+	{
+		const float Even = Evens / InFilm * Smooth((InFilm - FILM_EDGE) / (FILM_IN - FILM_EDGE));
+		const float Whole = Smooth((Even - FILM_LEAST) / (FILM_WHOLE - FILM_LEAST)), Thin = 1.f - Smooth((Even - FILM_WHOLE) / (FILM_TRUE - FILM_WHOLE));
+		Thick = lerp(Thick, lerp(-FILM_UNDER, Even + FILM_LIFT * Thin, Whole), min(InFilm / Says, 1.f));
+	}
+	const float Lies = clamp(0.5f + (Thick - Above) / (3.f * Cell), 0.f, 2.f) * Smooth((Says - 0.03f) / 0.09f);
+	// (whichever is more, rounded where they are near alike)
+	return float2(Free <= 0.f ? Lies : Lies <= 0.f ? Free : sqrt(sqrt(Free * Free * Free * Free + Lies * Lies * Lies * Lies)), Above);
+}
+
+/**
+ * What the particles count for at four by four by four of a block's own points, two next to each other to a thread: of those that
+ * reach into the block only some reach these, which are looked for first. What has to be known of those is read by all the
+ * threads at once, one part each, and shared. (When each thread read all of it for itself, one part after the other, and had
+ * one point to work out, the pass took more than twice as long, nearly all of it waiting for memory.)
+ *
+ * Nearly all of its time is the sum at the end, over all of the group's list at each of its points, though a part reaches only a
+ * quarter of those it is summed at. So the lists are kept short: by cubes of points, not rows; by a block's own points only,
+ * the 217 it shares with the next blocks being theirs (SkinFacesCS); and where liquid is crammed by looking through the block's
+ * parts in turns. (With nine groups of nine by three by three, the shared points worked out in every block that has them, and
+ * all of the block's parts summed wherever more than 256 were in the list, as they are under a jet and in a pool, it took two
+ * and a half times as long. Letting each thread go through only those parts that reach its own two points is no quicker:
+ * what is shared is read fastest when all the threads read the same.)
+ */
+[numthreads(2, 4, 4)]
+void SkinFieldCS(uint3 In : SV_GroupThreadID, uint g : SV_GroupIndex, uint3 Group : SV_GroupID)
+{
+	const uint b = Group.x, Slot = BlockSlot[b], Begins = min(TableFirst[Slot], MostPairs), Key = TableKey[Slot], Parts = min(Begins + TableCount[Slot], MostPairs) - Begins;
+	const uint3 Corner = uint3(Group.y & 1, (Group.y >> 1) & 1, Group.y >> 2) * 4, Point = Corner + uint3(2 * In.x, In.yz);
+	const float3 P = float3(BlockOf(Key - 1) * 8 + int3(Point)) * Cell;
+	const float2 Along = float2(0.f, Cell);
+	float2 Free = 0.f, Thicks = 0.f, Overs = 0.f, Says = 0.f, Evens = 0.f, InFilm = 0.f;
+	// (as many of the block's at a time as there is room for in the list: all of them but where liquid is crammed)
+	for (uint Batch = 0; Batch < Parts; Batch += MOST_NIGH)
+	{
+		if (g == 0)
+		{
+			NumNigh = 0;
+		}
+		GroupMemoryBarrierWithGroupSync();
+		const uint Ends = min(Batch + MOST_NIGH, Parts);
+		for (uint k = Batch + g; k < Ends; k += 4 * TOLD)
+		{
+			uint Span[4], Part[4], a;
+			[unroll] for (a = 0; a < 4; ++a)
+			{
+				const uint Place = Begins + min(k + a * TOLD, Ends - 1);
+				Span[a] = BlockSpan[Place];
+				Part[a] = BlockPart[Place];
+			}
+			[unroll] for (a = 0; a < 4; ++a)
+			{
+				if (k + a * TOLD < Ends && Spans(Span[a], Corner, Corner + 3))
+				{
+					uint Place = 0;
+					InterlockedAdd(NumNigh, 1, Place);
+					Nigh[Place] = Part[a];
+				}
+			}
+		}
+		GroupMemoryBarrierWithGroupSync();
+		const uint Num = NumNigh;
+		for (uint First = 0; First < Num; First += TOLD)
+		{
+			if (First + g < Num)
+			{
+				TellPart(g, Nigh[First + g]);
+			}
+			GroupMemoryBarrierWithGroupSync();
+			const uint Here = min(Num - First, TOLD);
+			for (uint n = 0; n < Here; ++n)
+			{
+				const float4 Middle = PartAt[n], Wide = PartWide[n], Span = PartSpan[n];
+				const float3 D = P - Middle.xyz;
+				const float2 X = D.x + Along;
+				if (Span.w <= 0.f)
+				{
+					const float2 Off = X * (Wide.x * X + 2.f * (Wide.w * D.y + Span.x * D.z)) + Wide.y * D.y * D.y + Wide.z * D.z * D.z + 2.f * Span.y * D.y * D.z;
+					const float2 Lies = max(1.f - Off, 0.f);
+					Free += Middle.w * Lies * Lies * Lies;
+					continue;
+				}
+				const float2 Up = X * Wide.x + D.y * Wide.y + D.z * Wide.z, Lies = max(1.f - (X * X + D.y * D.y + D.z * D.z - Up * Up) * Wide.w, 0.f);
+				// (up to its top, and less and less over the last cell under that)
+				const float2 Counts = select(Up >= Span.x, Lies * Lies * saturate((Span.y - Up) * OverCell), 0.f);
+				const float2 Film = PartFilm[n];
+				Thicks += Span.z * Counts;
+				Overs += Middle.w * Counts * Up;
+				Says += Middle.w * Counts;
+				Evens += Film.x * Counts;
+				InFilm += Film.y * Counts;
+			}
+			GroupMemoryBarrierWithGroupSync();
+		}
+	}
+	const uint At = b * POINTS + (Point.z * SIDE + Point.y) * SIDE + Point.x;
+	[unroll] for (uint x = 0; x < 2; ++x)
+	{
+		const float2 Is = LiquidAt(Free[x], Thicks[x], Overs[x], Says[x], Evens[x], InFilm[x]);
+		Field[At + x] = Is.x;
+		Over[At + x] = Is.y;
+	}
+}
+
+/**
+ * The points a block shares with the next ones (its last along each axis are their first): they have worked them out. Where there is
+ * no next block nothing reaches.
+ */
+[numthreads(217, 1, 1)]
+void SkinFacesCS(uint n : SV_GroupIndex, uint3 Group : SV_GroupID)
+{
+	// (the 81 with the last x, the 72 of the rest with the last y, the 64 of the rest with the last z)
+	const uint b = Group.x, m = n < 81 ? n : n < 153 ? n - 81 : n - 153;
+	const uint3 Point = n < 81 ? uint3(8, m % 9, m / 9) : n < 153 ? uint3(m % 8, 8, m / 8) : uint3(m % 8, m / 8, 8);
+	const uint Next = FindBlock(BlockOf(TableKey[BlockSlot[b]] - 1) + int3(Point >> 3)), At = b * POINTS + (Point.z * SIDE + Point.y) * SIDE + Point.x;
+	const uint3 There = Point & 7;
+	const uint From = Next * POINTS + (There.z * SIDE + There.y) * SIDE + There.x;
+	Field[At] = Next == NOTHING ? 0.f : Field[From];
+	Over[At] = Next == NOTHING ? UNKNOWN : Over[From];
+}
+
+groupshared uint Corners[16];
+groupshared uint Squares[48];
+
+/** Which cells the surface crosses, and which edges. */
+[numthreads(8, 8, 8)]
+void SkinCellsCS(uint3 In : SV_GroupThreadID, uint c : SV_GroupIndex, uint3 Group : SV_GroupID)
+{
+	const uint b = Group.x;
+	if (c < 16)
+	{
+		Corners[c] = 0;
+	}
+	if (c < 48)
+	{
+		Squares[c] = 0;
+	}
+	GroupMemoryBarrierWithGroupSync();
+	const uint At = b * POINTS + (In.z * SIDE + In.y) * SIDE + In.x;
+	const bool bIn = Field[At] > LEVEL, bX = Field[At + 1] > LEVEL, bY = Field[At + 9] > LEVEL, bZ = Field[At + 81] > LEVEL;
+	const uint Has = uint(bIn) + uint(bX) + uint(bY) + uint(bZ) + uint(Field[At + 10] > LEVEL) + uint(Field[At + 82] > LEVEL) + uint(Field[At + 90] > LEVEL) + uint(Field[At + 91] > LEVEL);
+	if (Has != 0 && Has != 8)
+	{
+		InterlockedOr(Corners[c >> 5], 1u << (c & 31));
+		if (bIn != bX)
+		{
+			InterlockedOr(Squares[(3 * c) >> 5], 1u << ((3 * c) & 31));
+		}
+		if (bIn != bY)
+		{
+			InterlockedOr(Squares[(3 * c + 1) >> 5], 1u << ((3 * c + 1) & 31));
+		}
+		if (bIn != bZ)
+		{
+			InterlockedOr(Squares[(3 * c + 2) >> 5], 1u << ((3 * c + 2) & 31));
+		}
+	}
+	GroupMemoryBarrierWithGroupSync();
+	uint w, Before;
+	if (c < 16)
+	{
+		Before = 0;
+		for (w = 0; w < c; ++w)
+		{
+			Before += countbits(Corners[w]);
+		}
+		CornerBits[b * 16 + c] = uint2(Corners[c], Before);
+		if (c == 15)
+		{
+			BlockCorners[b] = Before + countbits(Corners[15]);
+		}
+	}
+	if (c < 48)
+	{
+		Before = 0;
+		for (w = 0; w < c; ++w)
+		{
+			Before += countbits(Squares[w]);
+		}
+		SquareBits[b * 48 + c] = uint2(Squares[c], Before);
+		if (c == 47)
+		{
+			BlockSquares[b] = Before + countbits(Squares[47]);
+		}
+	}
+}
+
+/** The number of a cell's corner of the skin; NOTHING if the surface does not cross the cell, or there was no room for it. */
+uint CornerIn(uint b, uint3 In)
+{
+	if (b == NOTHING)
+	{
+		return NOTHING;
+	}
+	const uint c = (In.z * 8 + In.y) * 8 + In.x;
+	const uint2 Word = CornerBits[b * 16 + (c >> 5)];
+	const uint Bit = 1u << (c & 31);
+	if ((Word.x & Bit) == 0)
+	{
+		return NOTHING;
+	}
+	const uint Number = CornerFirst[b] + Word.y + countbits(Word.x & (Bit - 1));
+	return Number < MostCorners ? Number : NOTHING;
+}
+
+/** Each corner and each square put down under its number: what comes after goes by those, and not by cells, nineteen in twenty of which have none. */
+[numthreads(64, 1, 1)]
+void SkinListCS(uint w : SV_GroupIndex, uint3 Group : SV_GroupID)
+{
+	const uint b = Group.x;
+	const bool bCorners = w < 16;
+	const uint At = bCorners ? w : w - 16;
+	const uint2 Word = bCorners ? CornerBits[b * 16 + At] : SquareBits[b * 48 + At];
+	uint Number = (bCorners ? CornerFirst[b] : SquareFirst[b]) + Word.y;
+	for (uint Left = Word.x; Left != 0; Left &= Left - 1)
+	{
+		const uint Is = 32 * At + firstbitlow(Left);
+		if (bCorners && Number < MostCorners)
+		{
+			CornerCell[Number] = b * 512 + Is;
+		}
+		else if (!bCorners && Number < MostSquares)
+		{
+			SquareEdge[Number] = b * 1536 + Is;
+		}
+		++Number;
+	}
+}
+
+/** The block and the cell of a corner; false past the last. */
+bool CellOf(uint Number, out uint b, out uint3 In)
+{
+	const bool bIs = Number < min(Tally[2], MostCorners);
+	const uint Is = bIs ? CornerCell[Number] : 0;
+	b = Is >> 9;
+	In = uint3(Is & 7, (Is >> 3) & 7, (Is >> 6) & 7);
+	return bIs;
+}
+
+/** What the particles count for at any place: in whichever block holds the cell it is in, nothing where none does. */
+float CountsFor(float3 Place, inout int3 HeldAt, inout uint Held)
+{
+	const float3 G = Place * OverCell, Lowest = floor(G), F = G - Lowest;
+	const int3 C = int3(Lowest), Block = C >> 3;
+	if (any(Block != HeldAt))
+	{
+		HeldAt = Block;
+		Held = FindBlock(Block);
+	}
+	if (Held == NOTHING)
+	{
+		return 0.f;
+	}
+	const uint3 In = uint3(C & 7);
+	const uint At = Held * POINTS + (In.z * SIDE + In.y) * SIDE + In.x;
+	return lerp(lerp(lerp(Field[At], Field[At + 1], F.x), lerp(Field[At + 9], Field[At + 10], F.x), F.y),
+		lerp(lerp(Field[At + 81], Field[At + 82], F.x), lerp(Field[At + 90], Field[At + 91], F.x), F.y), F.z);
+}
+
+/** A direction as four signed bytes. */
+uint Packed(float3 N)
+{
+	const uint3 Bytes = uint3(int3(round(clamp(N, -1.f, 1.f) * 127.f)) & 255);
+	return Bytes.x | (Bytes.y << 8) | (Bytes.z << 16) | (127u << 24);
+}
+
+static const uint EndA[12] = { 0, 2, 4, 6, 0, 1, 4, 5, 0, 1, 2, 3 };
+static const uint EndB[12] = { 1, 3, 5, 7, 2, 3, 6, 7, 4, 5, 6, 7 };
+
+/** Each cell's corner: in the midst of where the surface crosses its edges, facing the way the counts fall off fastest there. */
+[numthreads(64, 1, 1)]
+void SkinCornersCS(uint Number : SV_DispatchThreadID)
+{
+	uint b;
+	uint3 In;
+	if (!CellOf(Number, b, In))
+	{
+		return;
+	}
+	const uint At = b * POINTS + (In.z * SIDE + In.y) * SIDE + In.x;
+	const float V[8] = { Field[At], Field[At + 1], Field[At + 9], Field[At + 10], Field[At + 81], Field[At + 82], Field[At + 90], Field[At + 91] };
+	float3 Sum = 0.f;
+	float Hits = 0.f;
+	for (uint e = 0; e < 12; ++e)
+	{
+		const uint A = EndA[e], B = EndB[e];
+		if ((V[A] > LEVEL) != (V[B] > LEVEL))
+		{
+			const float3 PA = float3(A & 1, (A >> 1) & 1, A >> 2), PB = float3(B & 1, (B >> 1) & 1, B >> 2);
+			Sum += PA + (PB - PA) * ((LEVEL - V[A]) / (V[B] - V[A]));
+			Hits += 1.f;
+		}
+	}
+	const float3 I = Sum / max(Hits, 1.f);
+	const float3 Falls = float3(
+		lerp(lerp(V[0] - V[1], V[2] - V[3], I.y), lerp(V[4] - V[5], V[6] - V[7], I.y), I.z),
+		lerp(lerp(V[0] - V[2], V[1] - V[3], I.x), lerp(V[4] - V[6], V[5] - V[7], I.x), I.z),
+		lerp(lerp(V[0] - V[4], V[1] - V[5], I.x), lerp(V[2] - V[6], V[3] - V[7], I.x), I.y));
+	const int3 Block = BlockOf(TableKey[BlockSlot[b]] - 1);
+	const float3 Corner = (float3(Block * 8 + int3(In)) + I) * Cell;
+	const float FallsSquared = dot(Falls, Falls);
+	const float3 N = FallsSquared > 1.e-12f ? Falls / sqrt(FallsSquared) : float3(0.f, 0.f, 1.f);
+	// How much liquid is behind it. Of a layer: as far as the corner stands over what the layer lies on. Of liquid in
+	// the air: as far in as the particles count for more than the skin's level, looked for every three quarters of a cell.
+	// And so of what stands well out from a layer: a string where it leaves the coat it hangs from (Side).
+	float Much = -1.f, Side = 0.f;
+	const float H[8] = { Over[At], Over[At + 1], Over[At + 9], Over[At + 10], Over[At + 81], Over[At + 82], Over[At + 90], Over[At + 91] };
+	if (max(max(max(H[0], H[1]), max(H[2], H[3])), max(max(H[4], H[5]), max(H[6], H[7]))) < 1.e8f)
+	{
+		Much = clamp(lerp(lerp(lerp(H[0], H[1], I.x), lerp(H[2], H[3], I.x), I.y), lerp(lerp(H[4], H[5], I.x), lerp(H[6], H[7], I.x), I.y), I.z), 0.f, DEEPEST);
+		if (Much > 0.35f)
+		{
+			const float3 Up = float3((H[1] - H[0]) + (H[3] - H[2]) + (H[5] - H[4]) + (H[7] - H[6]),
+				(H[2] - H[0]) + (H[3] - H[1]) + (H[6] - H[4]) + (H[7] - H[5]),
+				(H[4] - H[0]) + (H[5] - H[1]) + (H[6] - H[2]) + (H[7] - H[3]));
+			const float UpSquared = dot(Up, Up);
+			Side = smoothstep(0.35f, 0.6f, Much) * (1.f - smoothstep(0.25f, 0.65f, UpSquared > 1.e-12f ? dot(N, Up) / sqrt(UpSquared) : 1.f));
+		}
+	}
+	const float Layer = Much;
+	if (Much < 0.f || Side > 0.f)
+	{
+		Side = Layer >= 0.f ? Side : 1.f;
+		const float Pace = 0.75f * Cell;
+		const uint Paces = uint(ceil(DEEPEST / Pace));
+		float Last = LEVEL;
+		int3 HeldAt = int3(0x7fffffff, 0, 0);
+		uint Held = NOTHING;
+		Much = DEEPEST;
+		for (uint n = 1; n <= Paces; ++n)
+		{
+			const float Counted = CountsFor(Corner - N * (Pace * float(n)), HeldAt, Held);
+			if (Counted < LEVEL)
+			{
+				Much = (float(n - 1) + (Last - LEVEL) / max(Last - Counted, 1.e-6f)) * Pace;
+				break;
+			}
+			Last = Counted;
+		}
+		Much = lerp(Layer, clamp(Much, 0.5f * Cell, DEEPEST), Side);
+	}
+	const float Backed = 1.f - Side;
+	OutPlace[3 * Number] = asuint(Corner.x);
+	OutPlace[3 * Number + 1] = asuint(Corner.y);
+	OutPlace[3 * Number + 2] = asuint(Corner.z);
+	FaceTo[Number] = float4(N, 0.f);
+	OutBehind[EachBehind * Number] = asuint(Much);
+	OutBehind[EachBehind * Number + 1] = asuint(Backed);
+	OutTint[Number] = 0xFFFFFFFFu;
+}
+
+/** Where a particle lies among its liquid's veins (SomaFluidVeins::Unpacked), and 1; nothing where it has none. */
+float3 VeinsOf(uint i)
+{
+	const uint Kept = uint(BlobSkew[i].z);
+	return Kept != 0 ? float3((float2(Kept & 255, Kept >> 8) - 128.f) / 127.f, 1.f) : 0.f;
+}
+
+/** What the particles round a corner say of where they were in what they were cut out of, summed up: where they are, seen from the corner, and what they say (FSomaFluidCutSum). */
+struct FCutSum
+{
+	float Says;
+	float3 Off;
+	float4 Told;
+	float3 Squares;
+	float3 Across;
+	float4 ToldX;
+	float4 ToldY;
+	float4 ToldZ;
+};
+
+void CutAdds(inout FCutSum Sum, float By, float3 Where, float4 What)
+{
+	const float3 Moved = By * Where;
+	Sum.Says += By;
+	Sum.Off += Moved;
+	Sum.Told += By * What;
+	Sum.Squares += Moved * Where;
+	Sum.Across += Moved.xxy * Where.yzz;
+	Sum.ToldX += Moved.x * What;
+	Sum.ToldY += Moved.y * What;
+	Sum.ToldZ += Moved.z * What;
+}
+
+/** And what that comes to at the corner: the straight way through what they say that fits it best (FSomaFluidCutSum::Fit). */
+float4 CutHere(FCutSum Sum)
+{
+	const float Over = 1.f / max(Sum.Says, 1.e-20f);
+	const float3 Middle = Over * Sum.Off;
+	const float4 Mean = Over * Sum.Told;
+	const float3 S = Over * Sum.Squares - Middle * Middle + CutFirm, O = Over * Sum.Across - Middle.xxy * Middle.yzz;
+	// (how they lie, turned round: and the way from their middle to the corner through that)
+	const float A = S.y * S.z - O.z * O.z, B = O.y * O.z - O.x * S.z, C = O.x * O.z - O.y * S.y;
+	const float OverAll = 1.f / max(S.x * A + O.x * B + O.y * C, 1.e-20f);
+	const float3 Back = -OverAll * float3(dot(float3(A, B, C), Middle), dot(float3(B, S.x * S.z - O.y * O.y, O.x * O.y - S.x * O.z), Middle), dot(float3(C, O.x * O.y - S.x * O.z, S.x * S.y - O.x * O.x), Middle));
+	return Mean + Back.x * (Over * Sum.ToldX - Middle.x * Mean) + Back.y * (Over * Sum.ToldY - Middle.y * Mean) + Back.z * (Over * Sum.ToldZ - Middle.z * Mean) + float4(CutFirm * Back, 0.f);
+}
+
+/** How cold a particle is, and whether it is set solid (0 to 1). */
+float2 ColdHere(uint i)
+{
+	const uint Is = asuint(BlobSkew[i].w);
+	return float2(float(ColdnessIn(Is)) / 255.f, SetIn(Is) ? 1.f : 0.f);
+}
+
+/**
+ * For a skin over every liquid: how much of what is at each corner has each look (FSomaFluidSurface::LooksRound, LooksAt).
+ * Each particle that reaches there has a say, as much as it counts for there: so one liquid goes over into the other across
+ * as far as a particle reaches. What lies on something says the more the nearer it is over the solid to where the corner is:
+ * of two liquids one over the other, the one on top is seen.
+ *
+ * And for a liquid with veins, where among them each corner lies: as those round it that have some do, each by the square of how much it
+ * counts for, and as far from the middle as they do. (By their plain mean what has been stirred came to the middle of them all, and was the same all over.)
+ *
+ * And for one that something has melted into, where in that thing each corner was.
+ *
+ * And where some of it is cold, how cold it is there and how far it is set solid.
+ */
+#define LOOKS 16
+[numthreads(64, 1, 1)]
+void SkinLooksCS(uint Number : SV_DispatchThreadID)
+{
+	uint b;
+	uint3 In;
+	if (!CellOf(Number, b, In))
+	{
+		return;
+	}
+	const float3 P = asfloat(uint3(OutPlace[3 * Number], OutPlace[3 * Number + 1], OutPlace[3 * Number + 2]));
+	const uint Slot = BlockSlot[b], Begins = TableFirst[Slot], Ends = min(Begins + TableCount[Slot], MostPairs);
+	// (2 numbers of each corner are known already; 8 more are its looks, 2 more its place among the veins, and the last 4 where it was cut out of)
+	const bool bLooks = EachBehind >= 10, bVeined = (EachBehind & 3) == 0, bCutOut = bCut == 1;
+	const float4 CutBase = bCutOut ? CutFrom[BlockPart[Begins] >> 1] : 0.f;
+	FCutSum Cut = (FCutSum)0;
+	float4 One = 0.f, Other = 0.f;
+	float4 Among = 0.f;
+	float3 Chill = 0.f;
+	uint n;
+	// (where a block has only one of the liquids in it, as most do, all of its corners look as that one does)
+	const uint Kinds = TableDone[Slot] >> 24;
+	const bool bAlone = !bLooks || (Kinds != 0 && (Kinds & (Kinds - 1)) == 0 && Kinds < 128);
+	if (bAlone)
+	{
+		const uint Its = 2 * min(firstbitlow(Kinds), NumKinds - 1);
+		One = KindLooks[Its];
+		Other = KindLooks[Its + 1];
+	}
+	const uint2 Asks = CellAsks(In);
+	// (LOOKS of the block's parts are asked at once whether they reach this cell: one after the other, most of the time was waiting for the next to be read)
+	for (uint k = Begins; (!bAlone || bVeined || bCutOut || bCold != 0) && k < Ends; k += LOOKS)
+	{
+		uint Reach = 0;
+		[unroll] for (uint a = 0; a < LOOKS; ++a)
+		{
+			Reach |= uint(SpansCell(BlockSpan[min(k + a, Ends - 1)], Asks) && k + a < Ends) << a;
+		}
+		while (Reach != 0)
+		{
+			n = k + firstbitlow(Reach);
+			Reach &= Reach - 1;
+			const uint Part = BlockPart[n], i = Part >> 1;
+			float Says = 0.f;
+			if ((Part & 1) == 0)
+			{
+				const float4 Middle = BlobAt[i], Wide = BlobWide[i];
+				const float2 Skew = BlobSkew[i].xy;
+				const float3 D = P - Middle.xyz;
+				const float Lies = 1.f - (dot(Wide.xyz, D * D) + 2.f * (Wide.w * D.x * D.y + Skew.x * D.x * D.z + Skew.y * D.y * D.z));
+				Says = Lies > 0.f ? Middle.w * Lies * Lies * Lies : 0.f;
+			}
+			else
+			{
+				const float4 On = LayerOn[i], Faces = LayerFaces[i];
+				const float3 D = P - On.xyz;
+				const float OverReach = 1.f / (On.w * On.w), Up = dot(D, Faces.xyz), Off = (dot(D, D) - Up * Up) * OverReach;
+				if (Off < 1.f)
+				{
+					// (a whole layer of them counts for about five between them, what is in the air for about one)
+					const float Apart = Up - dot(BlobAt[i].xyz - On.xyz, Faces.xyz), Past = 1.f - min(Apart * Apart * OverReach, 1.f);
+					Says = 0.2f * Faces.w * (1.f - Off) * (1.f - Off) * (0.02f + Past * Past);
+				}
+			}
+			if (Says > 0.f)
+			{
+				const uint Its = 2 * min(KindIn(asuint(BlobSkew[i].w)), NumKinds - 1);
+				One += bAlone ? 0.f : KindLooks[Its] * Says;
+				Other += bAlone ? 0.f : KindLooks[Its + 1] * Says;
+				const float3 Lies = VeinsOf(i);
+				Among += float4(Lies, dot(Lies.xy, Lies.xy)) * (Says * Says);
+				if (bCutOut)
+				{
+					CutAdds(Cut, Says * Says, CutAt[i].xyz - P, CutFrom[i] - CutBase);
+				}
+				Chill += float3(ColdHere(i), 1.f) * Says;
+			}
+		}
+	}
+	const float All = dot(One, 1.f) + dot(Other, 1.f);
+	const bool bLost = bVeined && Among.z < 1.e-12f, bCutLost = bCutOut && Cut.Says < 1.e-12f;
+	float4 WasAt = bCutOut && !bCutLost ? CutBase + CutHere(Cut) : 0.f;
+	if (All > 1.e-6f)
+	{
+		One /= All;
+		Other /= All;
+	}
+	const bool bNoneCold = bCold != 0 && Chill.z <= 1.e-6f;
+	if (All <= 1.e-6f || bLost || bCutLost || bNoneCold)
+	{
+		// (nothing reaches it, as at the rim of a drop: as the nearest particle is)
+		float Best = 1.e30f, BestAmong = 1.e30f;
+		uint Its = 0;
+		for (n = Begins; n < Ends; ++n)
+		{
+			const uint i = BlockPart[n] >> 1;
+			const float3 D = P - BlobAt[i].xyz;
+			const float Far = dot(D, D);
+			if (Far < Best)
+			{
+				Best = Far;
+				Its = 2 * min(KindIn(asuint(BlobSkew[i].w)), NumKinds - 1);
+				WasAt = bCutLost ? CutFrom[i] + float4(P - CutAt[i].xyz, 0.f) : WasAt;
+				Chill = bNoneCold ? float3(ColdHere(i), 1.f) : Chill;
+			}
+			const float3 Lies = VeinsOf(i);
+			if (bLost && Lies.z > 0.f && Far < BestAmong)
+			{
+				BestAmong = Far;
+				Among = float4(Lies, dot(Lies.xy, Lies.xy));
+			}
+		}
+		if (All <= 1.e-6f)
+		{
+			One = KindLooks[Its];
+			Other = KindLooks[Its + 1];
+		}
+	}
+	const uint To = EachBehind * Number + 2;
+	for (uint k = 0; bLooks && k < 4; ++k)
+	{
+		OutBehind[To + k] = asuint(One[k]);
+		OutBehind[To + 4 + k] = asuint(Other[k]);
+	}
+	if (bVeined)
+	{
+		// (SomaFluidVeins::Between)
+		Among /= max(Among.z, 1.e-12f);
+		Among.xy *= min(sqrt(Among.w / max(dot(Among.xy, Among.xy), 1.e-6f)), 3.f);
+		const uint VeinsTo = To + (bLooks ? 8 : 0);
+		OutBehind[VeinsTo] = asuint(Among.x);
+		OutBehind[VeinsTo + 1] = asuint(Among.y);
+	}
+	for (uint k = 0; bCut != 0 && k < 4; ++k)
+	{
+		OutBehind[To + EachBehind - 6 + k] = asuint(WasAt[k]);
+	}
+	if (bCold != 0)
+	{
+		const uint2 Left = 255u - uint2(round(255.f * saturate(Chill.xy / max(Chill.z, 1.e-12f))));
+		OutTint[Number] = 0xFF0000FFu | (Left.y << 8) | (Left.x << 16);
+	}
+}
+
+/** The ways the corners face, evened out between each and those in the cells round it, the more alike they face the more. */
+[numthreads(64, 1, 1)]
+void SkinEvensCS(uint Number : SV_DispatchThreadID)
+{
+	uint b;
+	uint3 In;
+	if (!CellOf(Number, b, In))
+	{
+		return;
+	}
+	// (the cells round one lie in its own block, or past one side of it along each axis: eight blocks at the most)
+	const int3 Block = BlockOf(TableKey[BlockSlot[b]] - 1), Here = int3(In), Past = int3(Here.x == 0 ? -1 : Here.x == 7 ? 1 : 0, Here.y == 0 ? -1 : Here.y == 7 ? 1 : 0, Here.z == 0 ? -1 : Here.z == 7 ? 1 : 0);
+	uint Beside[8];
+	uint n;
+	for (n = 0; n < 8; ++n)
+	{
+		const int3 Off = int3((n & 1) != 0 ? Past.x : 0, (n & 2) != 0 ? Past.y : 0, (n & 4) != 0 ? Past.z : 0);
+		const bool bThere = ((n & 1) == 0 || Past.x != 0) && ((n & 2) == 0 || Past.y != 0) && ((n & 4) == 0 || Past.z != 0);
+		Beside[n] = n == 0 ? b : bThere ? FindBlock(Block + Off) : NOTHING;
+	}
+	const float3 Own = FaceFrom[Number].xyz;
+	float3 Sum = Own;
+	for (n = 0; n < 27; ++n)
+	{
+		const int3 Of = Here + int3(n % 3, n / 3 % 3, n / 9) - 1, In8 = Of >> 3;
+		const uint Theirs = CornerIn(Beside[(In8.x != 0 ? 1 : 0) | (In8.y != 0 ? 2 : 0) | (In8.z != 0 ? 4 : 0)], uint3(Of & 7));
+		if (Theirs != NOTHING)
+		{
+			const float3 Other = FaceFrom[Theirs].xyz;
+			const float Alike = max(dot(Own, Other), 0.f);
+			Sum += Other * (Alike * Alike);
+		}
+	}
+	const float SumSquared = dot(Sum, Sum);
+	const float3 N = SumSquared > 1.e-12f ? Sum / sqrt(SumSquared) : Own;
+	if (bFaceLast == 0)
+	{
+		FaceTo[Number] = float4(N, 0.f);
+		return;
+	}
+	const float3 Across = normalize(abs(N.z) < 0.9f ? float3(-N.y, N.x, 0.f) : float3(0.f, -N.z, N.y));
+	OutWays[2 * Number] = Packed(Across);
+	OutWays[2 * Number + 1] = Packed(N);
+}
+
+/** The squares: round each edge the surface crosses, between the corners of the four cells round it. */
+[numthreads(64, 1, 1)]
+void SkinSquaresCS(uint Number : SV_DispatchThreadID)
+{
+	if (Number >= min(Tally[3], MostSquares))
+	{
+		return;
+	}
+	const uint Is = SquareEdge[Number], b = Is / 1536, c = Is % 1536 / 3, Axis = Is % 3;
+	const int3 Block = BlockOf(TableKey[BlockSlot[b]] - 1), Here = int3(c & 7, (c >> 3) & 7, c >> 6);
+	const uint At = b * POINTS + uint((Here.z * SIDE + Here.y) * SIDE + Here.x);
+	const uint Step = Axis == 0 ? 1 : Axis == 1 ? 9 : 81;
+	const float V0 = Field[At], V1 = Field[At + Step], One = Over[At], Other = Over[At + Step];
+	const bool bIn = V0 > LEVEL;
+	const float Stands = One < 1.e8f ? (Other < 1.e8f ? One + (Other - One) * ((LEVEL - V0) / (V1 - V0)) : One) : Other;
+	// (the four cells round the edge, going round it: the turn from the first to the second to the third is about the edge's own axis)
+	uint Round[4];
+	bool bWhole = Stands >= -HIDDEN;
+	for (uint n = 0; n < 4; ++n)
+	{
+		// (off: how far back along the two other axes)
+		int3 Off;
+		if (Axis == 0)
+		{
+			Off = int3(0, n == 0 || n == 3 ? -1 : 0, n < 2 ? -1 : 0);
+		}
+		else if (Axis == 1)
+		{
+			Off = int3(n < 2 ? -1 : 0, 0, n == 0 || n == 3 ? -1 : 0);
+		}
+		else
+		{
+			Off = int3(n == 0 || n == 3 ? -1 : 0, n < 2 ? -1 : 0, 0);
+		}
+		const int3 Of = Here + Off;
+		const uint Has = any(Of < 0) ? FindBlock(Block + (Of >> 3)) : b;
+		Round[n] = CornerIn(Has, uint3(Of & 7));
+		bWhole = bWhole && Round[n] != NOTHING;
+	}
+	const uint To = 6 * Number;
+	if (!bWhole)
+	{
+		for (uint k = 0; k < 6; ++k)
+		{
+			OutIndex[To + k] = 0;
+		}
+		return;
+	}
+	OutIndex[To] = Round[0];
+	OutIndex[To + 1] = bIn ? Round[2] : Round[1];
+	OutIndex[To + 2] = bIn ? Round[1] : Round[2];
+	OutIndex[To + 3] = Round[0];
+	OutIndex[To + 4] = bIn ? Round[3] : Round[2];
+	OutIndex[To + 5] = bIn ? Round[2] : Round[3];
+}
+
+/** How much there is to draw. */
+[numthreads(1, 1, 1)]
+void SkinArgsCS()
+{
+	const uint Blocks = min(Tally[0], MostBlocks);
+	const uint Has = Blocks > 0 ? CornerFirst[Blocks - 1] + BlockCorners[Blocks - 1] : 0;
+	const uint Squares_ = Blocks > 0 ? SquareFirst[Blocks - 1] + BlockSquares[Blocks - 1] : 0;
+	Tally[2] = Has;
+	Tally[3] = Squares_;
+	if (Has > MostCorners || Squares_ > MostSquares)
+	{
+		Tally[4] = 1;
+	}
+	OutArgs[0] = 6 * min(Squares_, MostSquares);
+	OutArgs[1] = 1;
+	OutArgs[2] = 0;
+	OutArgs[3] = 0;
+	OutArgs[4] = 0;
+	// (and how many groups the passes over corners and over squares are)
+	BlockArgs[8] = (min(Has, MostCorners) + 63) / 64;
+	BlockArgs[9] = 1;
+	BlockArgs[10] = 1;
+	BlockArgs[12] = (min(Squares_, MostSquares) + 63) / 64;
+	BlockArgs[13] = 1;
+	BlockArgs[14] = 1;
+}

@@ -1,0 +1,167 @@
+// What draws some of the liquid to a place besides its weight, on the graphics chip: FSomaFluidPull::On in SomaFluidSolver.cpp, which says why it is so.
+// Included by SomaFluidStep.usf. Whatever asks what the liquid would have done by itself goes by ActsOn() too, or it takes the pull for a push.
+#pragma once
+
+// How many pulls there are. Nothing: only its weight acts on it.
+uint NumPulls;
+// How long before the end of the frame its first step begins (s), and which of its steps this is: the rods are given where they are at the frame's end, and go there evenly.
+float PullsFrom;
+float PullsStep;
+// Four places a pull: what it is worth, never harder than, how fast the liquid's going is brought to that of the rods, how much of its weight is carried;
+// how many times a rod's width it reaches, its first rod and how many it has (as bits), and 1 where it draws what it holds toward the middle of that; and a bit for each liquid it pulls on, in the last two.
+// After those of all of them four places a rod: its two ends, each with how wide it is there; and how each of them goes. (Those two have a last number where it is a pull's toward the middle of
+// what it holds: how finely places and speeds are counted in Middles, so many to a cm and to a cm/s.)
+StructuredBuffer<float4> Pulls;
+// For each step, and in it for each pull that draws what it holds toward the middle of that (FSomaFluidPull::bToItsMiddle), eight numbers: how far all that it holds is from its rod, how much of it there is, and how much faster than
+// the rod it goes. Whole numbers, so that they come to the same in whatever order the threads come. (There in name alone where there is none of those.)
+RWStructuredBuffer<uint> Middles;
+
+/** Whether one of the pulls has to do with a liquid. */
+bool PullsOn(uint n, uint Kind)
+{
+	const uint4 Kinds = asuint(Pulls[4 * n + 2 + (Kind >> 7)]);
+	return (Kinds[(Kind >> 5) & 3] >> (Kind & 31) & 1u) != 0;
+}
+
+bool ToItsMiddle(uint n)
+{
+	return Pulls[4 * n + 1].w > 0.f;
+}
+
+uint FirstRodOf(uint n)
+{
+	return 4 * (NumPulls + asuint(Pulls[4 * n + 1].y));
+}
+
+/** The rod of a pull that a place is nearest to: how far off that is as a share of how wide it is there (squared), which way, and how it goes there. Wide: nothing, where none reaches it. */
+void RodAt(uint n, float3 P, float Before, out float Least, out float Wide, out float3 Off, out float3 Goes)
+{
+	const float4 Reaches = Pulls[4 * n + 1];
+	const uint First = FirstRodOf(n), Has = asuint(Reaches.z);
+	Least = Reaches.x * Reaches.x;
+	Wide = 0.f;
+	Off = 0.f;
+	Goes = 0.f;
+	for (uint r = 0; r < Has; ++r)
+	{
+		const float4 A = Pulls[First + 4 * r], B = Pulls[First + 4 * r + 1];
+		const float3 GoesA = Pulls[First + 4 * r + 2].xyz, GoesB = Pulls[First + 4 * r + 3].xyz;
+		const float3 From = A.xyz - GoesA * Before, Along = B.xyz - GoesB * Before - From;
+		const float Long = dot(Along, Along), T = Long > 1.e-6f ? saturate(dot(P - From, Along) / Long) : 0.f, R = max(lerp(A.w, B.w, T), 0.1f);
+		const float3 Out = P - (From + Along * T);
+		const float Share = dot(Out, Out) / (R * R);
+		if (Share < Least)
+		{
+			Least = Share;
+			Wide = R;
+			Off = Out;
+			Goes = lerp(GoesA, GoesB, T);
+		}
+	}
+}
+
+/** What one of the pulls makes of a speed in a step. */
+float3 Pulled(uint n, float3 P, float3 Speed, float Before)
+{
+	const float4 Is = Pulls[4 * n];
+	const float Loses = Pulls[4 * n + 1].x;
+	float Least, Wide;
+	float3 Off, Goes;
+	RodAt(n, P, Before, Least, Wide, Off, Goes);
+	if (Wide <= 0.f)
+	{
+		return Speed;
+	}
+	const float Holds = min(1.f, (Loses - sqrt(Least)) / (0.3f * Loses)), Stiff = min(2.f * Is.x / (Wide * Wide), Is.y / max(length(Off), 1.e-4f));
+	const float3 Then = (Speed - Goes - Gravity * (Is.w * Dt) - Off * (Stiff * Dt)) / (1.f + Is.z * Dt + Stiff * Dt * Dt);
+	return Speed + (Then + Goes - Speed) * Holds;
+}
+
+/** And one that draws what it holds toward the middle of that: the same of all of it, but for how far each is from there. So what it does to them adds up to nothing. */
+float3 DrawnIn(uint n, float3 P, float3 Speed, float Before)
+{
+	float Least, Wide;
+	float3 Off, Goes;
+	RodAt(n, P, Before, Least, Wide, Off, Goes);
+	if (Wide <= 0.f)
+	{
+		return Speed;
+	}
+	const uint First = FirstRodOf(n), Sums = 8 * (uint(PullsStep) * NumPulls + n);
+	const float4 A = Pulls[First], GoesA = Pulls[First + 2];
+	const float Share = 1.f / max(float(Middles[Sums + 3]), 1.f), R = max(A.w, 0.1f), Stiff = 2.f * Pulls[4 * n].x / (R * R);
+	const float3 Middle = float3(asint(uint3(Middles[Sums], Middles[Sums + 1], Middles[Sums + 2]))) * (Share / GoesA.w);
+	const float3 All = GoesA.xyz + float3(asint(uint3(Middles[Sums + 4], Middles[Sums + 5], Middles[Sums + 6]))) * (Share / Pulls[First + 3].w) + Gravity * Dt;
+	const float3 From = P - (A.xyz - GoesA.xyz * Before) - Middle;
+	return All + (Speed - All - From * (Stiff * Dt)) / (1.f + Stiff * Dt * Dt);
+}
+
+/** What acts on the liquid from outside makes of a particle's speed in a step: its weight, and what pulls on it. */
+float3 ActsOn(float3 P, float3 Speed, uint Kind)
+{
+	const float Before = PullsFrom - PullsStep * Dt;
+	Speed += Gravity * Dt;
+	uint Own = NOTHING;
+	for (uint n = 0; n < NumPulls; ++n)
+	{
+		if (PullsOn(n, Kind))
+		{
+			if (ToItsMiddle(n))
+			{
+				Own = n;
+			}
+			else
+			{
+				Speed = Pulled(n, P, Speed, Before);
+			}
+		}
+	}
+	if (Own != NOTHING)
+	{
+		Speed = DrawnIn(Own, P, Speed, Before);
+	}
+	return AtMost(Speed, TopSpeed);
+}
+
+/** Before a step sets out: where the middle of what such a pull holds is, and how all of it goes. Only asked for where there is one. */
+[numthreads(64, 1, 1)]
+void MiddlesCS(uint i : SV_DispatchThreadID)
+{
+	const uint What = i < Count ? asuint(Going[i].w) : 0, Kind = KindIn(What);
+	if (i >= Count || InPipe(i) || SetIn(What))
+	{
+		return;
+	}
+	uint Own = NOTHING;
+	for (uint n = 0; n < NumPulls; ++n)
+	{
+		if (ToItsMiddle(n) && PullsOn(n, Kind))
+		{
+			Own = n;
+		}
+	}
+	if (Own == NOTHING)
+	{
+		return;
+	}
+	const float Before = PullsFrom - PullsStep * Dt;
+	const float3 P = AtNow[i].xyz;
+	float Least, Wide;
+	float3 Off, Goes;
+	RodAt(Own, P, Before, Least, Wide, Off, Goes);
+	if (Wide <= 0.f)
+	{
+		return;
+	}
+	const uint First = FirstRodOf(Own), Sums = 8 * (uint(PullsStep) * NumPulls + Own);
+	const float4 GoesA = Pulls[First + 2];
+	const uint3 From = asuint(int3(round((P - (Pulls[First].xyz - GoesA.xyz * Before)) * GoesA.w)));
+	const uint3 Faster = asuint(int3(round((Going[i].xyz - GoesA.xyz) * Pulls[First + 3].w)));
+	InterlockedAdd(Middles[Sums], From.x);
+	InterlockedAdd(Middles[Sums + 1], From.y);
+	InterlockedAdd(Middles[Sums + 2], From.z);
+	InterlockedAdd(Middles[Sums + 3], 1u);
+	InterlockedAdd(Middles[Sums + 4], Faster.x);
+	InterlockedAdd(Middles[Sums + 5], Faster.y);
+	InterlockedAdd(Middles[Sums + 6], Faster.z);
+}

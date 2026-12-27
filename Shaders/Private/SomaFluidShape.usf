@@ -1,0 +1,404 @@
+// What each particle of the loose liquid is drawn as, and what of it lies on something solid, on the graphics chip:
+// FSomaFluidSolver::Shape (SomaFluidSolver.cpp), which says why each part is as it is.
+
+#include "SomaFluidCommon.ush"
+
+// ---- What the last step left (as SomaFluidStep.usf has it)
+
+RWStructuredBuffer<float4> AtNow;
+RWStructuredBuffer<float4> Going;
+// (w: where the particle lies among its liquid's veins, and 65,536 times how much of it has dried up, in 255ths)
+RWStructuredBuffer<float4> CarriedOn;
+RWStructuredBuffer<float4> TouchFaces;
+RWStructuredBuffer<float4> TouchGoing;
+RWStructuredBuffer<uint> TouchPart;
+RWStructuredBuffer<uint> Near;
+RWStructuredBuffer<uint> NearNum;
+
+// ---- What is found
+
+// What lies on a solid: which way that faces under it, w: how far over it the particle is; how it goes there, w: how
+// much of the particle lies so (0 to 1); which solid that is and which point of it. As a round reads and leaves them.
+RWStructuredBuffer<float4> LieFrom;
+RWStructuredBuffer<float4> LieGoesFrom;
+RWStructuredBuffer<uint2> LieOnFrom;
+RWStructuredBuffer<float4> LieTo;
+RWStructuredBuffer<float4> LieGoesTo;
+RWStructuredBuffer<uint2> LieOnTo;
+// x: how far over the solid the liquid round it reaches; y: how thick the layer is there, evened out; z: how far that
+// is known; w: how much of the particle lies so, as above (so that a round of evening out reads one list the less).
+RWStructuredBuffer<float4> DeepFrom;
+RWStructuredBuffer<float4> DeepTo;
+// What it counts for as liquid in the air (FSomaFluidBlob): where, w: what it counts for at its middle; and its reaches
+// (xx, yy, zz, xy; xz, yz, where it lies among its liquid's veins, what it is as bits: KindIn, ColdnessIn).
+RWStructuredBuffer<float4> BlobAt;
+RWStructuredBuffer<float4> BlobWide;
+RWStructuredBuffer<float4> BlobSkew;
+// And as part of a layer (FSomaFluidLayer): the place under it, w: how far round that it is spread; which way the
+// solid faces there, w: how much of it lies so; its volume, how far the liquid reaches, how thick the layer is, how far it is a film.
+RWStructuredBuffer<float4> LayerOn;
+RWStructuredBuffer<float4> LayerFaces;
+RWStructuredBuffer<float4> LayerDeep;
+
+float3 Upward;
+
+/** A direction of unit length, or another where there is none to speak of. */
+float3 WayOf(float3 V, float3 Otherwise)
+{
+	const float Squared = dot(V, V);
+	return Squared > 1.e-6f ? V / sqrt(Squared) : Otherwise;
+}
+
+[numthreads(64, 1, 1)]
+void LieBeginsCS(uint i : SV_DispatchThreadID)
+{
+	if (i >= Count)
+	{
+		return;
+	}
+	const float4 Solid = TouchGoing[i];
+	const uint Which = asuint(Solid.w);
+	if (Which == NOTHING)
+	{
+		LieTo[i] = float4(0.f, 0.f, 1.f, 0.f);
+		LieGoesTo[i] = 0.f;
+		LieOnTo[i] = uint2(NOTHING, NOTHING);
+		return;
+	}
+	const float4 Faces = TouchFaces[i];
+	LieTo[i] = Faces;
+	LieGoesTo[i] = float4(Solid.xyz, 1.f - Eased(1.f * Spacing, 1.55f * Spacing, Faces.w));
+	LieOnTo[i] = uint2(Which, TouchPart[i]);
+}
+
+[numthreads(64, 1, 1)]
+void LiesCS(uint i : SV_DispatchThreadID)
+{
+	if (i >= Count)
+	{
+		return;
+	}
+	float4 Lies = LieFrom[i], Goes = LieGoesFrom[i];
+	uint2 On = LieOnFrom[i];
+	// (what is still in the pipe it comes out of lies on nothing)
+	if (Goes.w < 0.999f && AtNow[i].w >= 0.f)
+	{
+		const float3 P = AtNow[i].xyz;
+		float3 Ways = 0.f, Goings = 0.f;
+		float Lifted = 0.f, Held = 0.f, MostBy = 0.f;
+		uint Most = NOTHING;
+		const uint Has = NearNum[i];
+		for (uint k = 0; k < Has; ++k)
+		{
+			const uint j = Near[NearAt(i, k)];
+			const float4 Theirs = LieGoesFrom[j];
+			if (Theirs.w <= 0.05f)
+			{
+				continue;
+			}
+			const float4 Under = LieFrom[j];
+			const float3 Off = P - AtNow[j].xyz;
+			const float Lift = dot(Off, Under.xyz);
+			const float By = Theirs.w * Eased(0.05f * Spacing, 0.2f * Spacing, Lift) * CountsAt(min(dot(Off, Off) * Per * Per, 1.f));
+			if (By > 0.f)
+			{
+				Ways += Under.xyz * By;
+				Goings += Theirs.xyz * By;
+				Lifted += (Under.w + Lift) * By;
+				Held += By;
+				if (By > MostBy)
+				{
+					MostBy = By;
+					Most = j;
+				}
+			}
+		}
+		if (Held > 1.e-4f)
+		{
+			const float3 Way = WayOf(Ways / Held, Upward);
+			const float Above = Lifted / Held;
+			const float May = lerp(1.f - Eased(max(0.5f, 1.6f * Spacing), max(0.9f, 2.2f * Spacing), Above), 1.f, Eased(-0.5f, -0.15f, dot(Way, Upward)));
+			const float Share = min(Held / 0.03f, 1.f) * May * (1.f - Eased(6.f * Spacing, 7.f * Spacing, Above));
+			if (Share > Goes.w)
+			{
+				if (asuint(TouchGoing[i].w) == NOTHING || Lies.w > 1.f * Spacing)
+				{
+					Lies = float4(Way, Above);
+					Goes.xyz = Goings / Held;
+					On = Most != NOTHING ? LieOnFrom[Most] : uint2(NOTHING, NOTHING);
+				}
+				Goes.w = Share;
+			}
+		}
+	}
+	LieTo[i] = Lies;
+	LieGoesTo[i] = Goes;
+	LieOnTo[i] = On;
+}
+
+/** How bare the layer is over each, how thick it is there by its own neighbours, and the first round of how far up it reaches. */
+[numthreads(64, 1, 1)]
+void DeepBeginsCS(uint i : SV_DispatchThreadID)
+{
+	if (i >= Count)
+	{
+		return;
+	}
+	const float4 Lies = LieFrom[i];
+	const float Share = LieGoesFrom[i].w;
+	if (Share <= 0.05f)
+	{
+		DeepTo[i] = 0.f;
+		return;
+	}
+	const float3 P = AtNow[i].xyz, Foot = P - Lies.xyz * Lies.w;
+	float Covered = 0.f, Dense = Share, Top = Lies.w;
+	const uint Has = NearNum[i];
+	for (uint k = 0; k < Has; ++k)
+	{
+		const uint j = Near[NearAt(i, k)];
+		const float Theirs = LieGoesFrom[j].w;
+		if (Theirs <= 0.05f)
+		{
+			continue;
+		}
+		const float4 Under = LieFrom[j];
+		const float3 At = AtNow[j].xyz, Off = At - P;
+		Top = max(Top, Under.w);
+		const float Up = dot(Off, Lies.xyz);
+		if (Up > 0.35f * Spacing)
+		{
+			const float Aside = sqrt(max(dot(Off, Off) - Up * Up, 0.f));
+			Covered += Theirs * Eased(0.35f * Spacing, 0.7f * Spacing, Up) * (1.f - Eased(0.6f * Spacing, Spacing, Aside));
+		}
+		const float3 Along = At - Under.xyz * Under.w - Foot;
+		const float Over = dot(Along, Lies.xyz);
+		Dense += Theirs * (1.f - Eased(0.7f, 1.f, sqrt(max(dot(Along, Along) - Over * Over, 0.f)) * Per));
+	}
+	const float Open = 1.f - Eased(0.5f, 1.5f, Covered);
+	const float Deep = max(Lies.w - 0.45f * Spacing - Spacing, 0.f) + Spacing * Spacing * Spacing / (0.727f * 3.14159265358979f * Far * Far) * Dense;
+	DeepTo[i] = float4(Top, Deep, Open, Share);
+}
+
+/** That evened out between neighbours, and how far up the layer reaches carried on. */
+[numthreads(64, 1, 1)]
+void DeepEvensCS(uint i : SV_DispatchThreadID)
+{
+	if (i >= Count)
+	{
+		return;
+	}
+	float4 Own = DeepFrom[i];
+	if (Own.w > 0.05f)
+	{
+		const float3 P = AtNow[i].xyz;
+		float Sum = Own.z * Own.y, By = Own.z, Top = Own.x;
+		const uint Has = NearNum[i];
+		for (uint k = 0; k < Has; ++k)
+		{
+			const uint j = Near[NearAt(i, k)];
+			const float4 Deep = DeepFrom[j];
+			if (Deep.w <= 0.05f)
+			{
+				continue;
+			}
+			Top = max(Top, Deep.x);
+			if (Deep.z > 0.f)
+			{
+				const float3 Off = AtNow[j].xyz - P;
+				const float With = Deep.z * Deep.w * CountsAt(min(dot(Off, Off) * Per * Per, 1.f));
+				Sum += With * Deep.y;
+				By += With;
+			}
+		}
+		Own.x = Top;
+		if (By > 1.e-4f)
+		{
+			Own.y = Sum / By;
+			Own.z = max(Own.z, min(By, 1.f));
+		}
+	}
+	DeepTo[i] = Own;
+}
+
+/** The axes a symmetric matrix stretches along (the columns of Axes) and by how much, by Jacobi's turns: SomaFluidAxes. */
+void AxesOf(inout float M[3][3], out float Axes[3][3])
+{
+	[unroll] for (uint r = 0; r < 3; ++r)
+	{
+		[unroll] for (uint c = 0; c < 3; ++c)
+		{
+			Axes[r][c] = r == c ? 1.f : 0.f;
+		}
+	}
+	for (uint Sweep = 0; Sweep < 5; ++Sweep)
+	{
+		[unroll] for (uint Pair = 0; Pair < 3; ++Pair)
+		{
+			const uint p = Pair == 2 ? 1 : 0, q = Pair == 0 ? 1 : 2;
+			if (abs(M[p][q]) < 1.e-12f)
+			{
+				continue;
+			}
+			const float Theta = (M[q][q] - M[p][p]) / (2.f * M[p][q]);
+			const float T = (Theta >= 0.f ? 1.f : -1.f) / (abs(Theta) + sqrt(Theta * Theta + 1.f));
+			const float C = 1.f / sqrt(T * T + 1.f), S = T * C;
+			uint k;
+			[unroll] for (k = 0; k < 3; ++k)
+			{
+				const float Kp = M[k][p], Kq = M[k][q];
+				M[k][p] = C * Kp - S * Kq;
+				M[k][q] = S * Kp + C * Kq;
+			}
+			[unroll] for (k = 0; k < 3; ++k)
+			{
+				const float Pk = M[p][k], Qk = M[q][k];
+				M[p][k] = C * Pk - S * Qk;
+				M[q][k] = S * Pk + C * Qk;
+			}
+			[unroll] for (k = 0; k < 3; ++k)
+			{
+				const float Kp = Axes[k][p], Kq = Axes[k][q];
+				Axes[k][p] = C * Kp - S * Kq;
+				Axes[k][q] = S * Kp + C * Kq;
+			}
+		}
+	}
+}
+
+/** How far a particle is drawn as what is in the air is, though it lies on something: what does not lie so, and what stands out of the layer as that is evened out. */
+float InAirOf(uint j)
+{
+	return AtNow[j].w < 0.f ? 0.f : max(1.f - LieGoesFrom[j].w, Eased(0.3f, 0.9f, (LieFrom[j].w - DeepFrom[j].y) / Spacing + 0.55f));
+}
+
+float SpreadShare(float3 Off)
+{
+	const float Away = length(Off) * Per;
+	return max(1.f - Away * Away * Away, 0.f);
+}
+
+[numthreads(64, 1, 1)]
+void ShapeCS(uint i : SV_DispatchThreadID)
+{
+	if (i >= Count)
+	{
+		return;
+	}
+	const float Rest = Spacing, Bulk = Rest * Rest * Rest, Full = 0.14f * Far * Far;
+	const float3 P = AtNow[i].xyz;
+	const uint Has = NearNum[i];
+	uint k;
+	float3 Middle = P;
+	float3 Wide = 1.f / (Rest * Rest), Skew = 0.f;
+	if (Has >= 3)
+	{
+		// (where the middle of them is and how they are spread round it, both from here: so they are gone through once)
+		float3 Mean = 0.f, Straight = 0.f, Cross = 0.f;
+		float Weight = 1.f;
+		for (k = 0; k < Has; ++k)
+		{
+			const float3 Off = AtNow[Near[NearAt(i, k)]].xyz - P;
+			const float Share = SpreadShare(Off);
+			Mean += Off * Share;
+			Straight += Off * Off * Share;
+			Cross += Off.xxy * Off.yzz * Share;
+			Weight += Share;
+		}
+		Mean /= Weight;
+		Straight = Straight / Weight - Mean * Mean;
+		Cross = Cross / Weight - Mean.xxy * Mean.yzz;
+		float M[3][3] = { { Straight.x, Cross.x, Cross.y }, { Cross.x, Straight.y, Cross.z }, { Cross.y, Cross.z, Straight.z } };
+		float Axes[3][3];
+		AxesOf(M, Axes);
+		const float3 X = WayOf(float3(Axes[0][0], Axes[1][0], Axes[2][0]), float3(1.f, 0.f, 0.f));
+		float3 Y = float3(Axes[0][1], Axes[1][1], Axes[2][1]);
+		Y = WayOf(Y - X * dot(Y, X), float3(0.f, 1.f, 0.f));
+		const float3 Z = cross(X, Y);
+		const float3 Ratio = sqrt(max(float3(M[0][0], M[1][1], M[2][2]), 0.f) / Full);
+		Middle = P + 0.85f * Mean;
+		const float3 Reaches = clamp(Ratio, 0.5f, 1.f) * (2.f * Rest), Inv = 1.f / (Reaches * Reaches);
+		Wide = Inv.x * X * X + Inv.y * Y * Y + Inv.z * Z * Z;
+		Skew = Inv.x * X.xxy * X.yzz + Inv.y * Y.xxy * Y.yzz + Inv.z * Z.xxy * Z.yzz;
+	}
+	const float4 Under = LieFrom[i], Deep = DeepFrom[i];
+	// (what wets nothing at all is no layer of what it lies on)
+	float Lies = LieGoesFrom[i].w * (1.f + min(Stuffs[KindIn(asuint(Going[i].w))].Wets, 0.f));
+	// (what dries up counts for less and less, and lies the thinner)
+	const float DriedUp = floor(CarriedOn[i].w / 65536.f), Shown = 1.f - DriedUp / 255.f;
+	// (what is deeper than three particles is drawn by the particles themselves)
+	const float Many = Lies > 0.f ? Deep.y / Rest : 0.f, AsLayer = 1.f - Eased(3.f, 3.5f, Many), AsFree = Eased(2.5f, 3.f, Many);
+	float4 On = float4(P, Rest), Faces = float4(0.f, 0.f, 1.f, 0.f), Is = 0.f;
+	if (Lies > 0.01f)
+	{
+		const float3 Way = Under.xyz, Foot = P - Way * Under.w;
+		float Company = 0.f, Bent = 0.f, Apart = 0.f;
+		for (k = 0; k < Has; ++k)
+		{
+			const uint j = Near[NearAt(i, k)];
+			const float Theirs = LieGoesFrom[j].w;
+			if (Theirs <= 0.05f)
+			{
+				continue;
+			}
+			const float4 Other = LieFrom[j];
+			const float3 Turns = Other.xyz - Way, Off = AtNow[j].xyz - Other.xyz * Other.w - Foot;
+			Company += Theirs;
+			Bent += Theirs * dot(Turns, Turns);
+			Apart += Theirs * (dot(Off, Off) + 0.25f * Rest * Rest);
+		}
+		float Across = Rest * lerp(1.25f, 2.2f, saturate(Company / 4.f));
+		float Film = Eased(1.5f, 4.f, Company);
+		const float Wet = Stuffs[KindIn(asuint(Going[i].w))].Wets;
+		if (Wet > 0.f)
+		{
+			const float Least = Bulk / ((4.f / 2.2f * Rest) * (4.f / 2.2f * Rest));
+			const float Spaced = sqrt(Bulk / clamp(Deep.y, Least, Rest));
+			Across = lerp(Across, 2.2f * Spaced, Wet);
+			Film = lerp(Film, 1.f, Wet);
+		}
+		if (Apart > 1.e-5f && Bent > 1.e-8f * Apart)
+		{
+			const float Flat = 0.5f * sqrt(Apart / Bent);
+			Across = min(Across, max(Flat, Rest));
+			Lies *= Eased(0.8f * Rest, 1.3f * Rest, Flat);
+		}
+		if (Lies > 0.01f)
+		{
+			On = float4(Foot, Across);
+			Faces = float4(Way, Lies * Shown);
+			Is = float4(Lies * Bulk * AsLayer * Shown, Deep.x + 0.5f * Rest, Deep.y * AsLayer * Shown, Film);
+		}
+		else
+		{
+			Lies = 0.f;
+		}
+	}
+	else
+	{
+		Lies = 0.f;
+	}
+	const float Tight = Wide.x * (Wide.y * Wide.z - Skew.z * Skew.z) - Skew.x * (Skew.x * Wide.z - Skew.z * Skew.y) + Skew.y * (Skew.x * Skew.z - Wide.y * Skew.y);
+	// (what stands out of the layer, and what lies next to that, is drawn as what is in the air is, as well)
+	float Out = 0.f;
+	if (Lies > 0.f)
+	{
+		Out = InAirOf(i);
+		for (k = 0; k < Has; ++k)
+		{
+			const uint j = Near[NearAt(i, k)];
+			const float Beside = 1.f - Eased(Rest, 1.6f * Rest, length(AtNow[j].xyz - P));
+			if (Beside > Out)
+			{
+				Out = max(Out, Beside * InAirOf(j));
+			}
+		}
+	}
+	// (what is still in the pipe it comes out of is not seen)
+	BlobAt[i] = float4(Middle, AtNow[i].w < 0.f ? 0.f : max(max(min(2.f - 2.f * Lies, 1.f), AsFree), Out) * Bulk * 1.5667f * sqrt(max(Tight, 0.f)) * Shown);
+	BlobWide[i] = float4(Wide, Skew.x);
+	BlobSkew[i] = float4(Skew.y, Skew.z, CarriedOn[i].w - 65536.f * DriedUp, Going[i].w);
+	LayerOn[i] = On;
+	LayerFaces[i] = Faces;
+	LayerDeep[i] = Is;
+}

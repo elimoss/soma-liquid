@@ -1,0 +1,128 @@
+// What the liquid pushes each part of a body with, on the graphics chip: FSomaFluidSolver::Leans and PushesBack in SomaFluidSolver.cpp, which say why
+// it is so. Included by SomaFluidStep.usf. Its passes are only asked for where somebody is to be told of a push.
+#pragma once
+
+// One more than the highest number of a part of a body. Nothing: nobody is to be told.
+uint NumPushed;
+// How much of the weight of what lies on a part, or is held there by a pull, is in its push (FSomaFluidSolver::CoatWeighs).
+float CoatWeighs;
+// How finely the sums are counted: so many to one of what they are of (x: the push, y: how it turns, z: what it brings).
+float3 PushPer;
+// Which part each place of what is solid is of: each cloud's points, by their own numbers, from its PartFirst on; and from PartsAfter on the surfaces and the shapes.
+StructuredBuffer<uint> PushParts;
+uint PartsAfter;
+// How much a particle of each liquid counts for: its mass (g), by how much harder than that it hits.
+StructuredBuffer<float> PushMasses;
+// Two places a particle: what it has lost in the step of its speed (w: whether a pull holds it up, 0 to 1), and of how it goes round where the solver's space has its beginning.
+RWStructuredBuffer<float4> Lost;
+// What each leans on, as the round before had it and as this one has it. x: how far off that is through the liquid (cm); y: which part it is of (as bits).
+RWStructuredBuffer<float2> LeansFrom;
+RWStructuredBuffer<float2> LeansTo;
+// Seven sums to a part (its push, how it turns, what it brings), two numbers to each: the lower half of it first.
+RWStructuredBuffer<uint> PushSums;
+#define PUSH_SUMS 14
+#define LEANS_THROUGH 60.f
+
+/** Called by the pass that gives each its speed at the step's end, before it is put in the place of the one it had when the step began. Was: where it was then; Way: how far it has come since; Ends: where it is now. */
+void Loses(uint i, float3 Was, float3 Way, float3 Ends, float3 Speed)
+{
+	// (its speed and what its weight gives it, not what a pull does to it; but whether a pull holds it up is kept)
+	const float3 Began = AtMost(Going[i].xyz + Gravity * Dt, TopSpeed), Less = Began - Speed;
+	const float Upheld = NumPulls == 0 ? 0.f : min(length(ActsOn(Was, Going[i].xyz, KindIn(asuint(Going[i].w))) - Began) / max(length(Gravity) * Dt, 1.e-6f), 1.f);
+	Lost[2 * i] = float4(Less, Upheld);
+	Lost[2 * i + 1] = float4(cross(Ends, Less) - cross(Way, Began), 0.f);
+}
+
+/** One of the rounds in which they ask one another what they lean on. */
+[numthreads(64, 1, 1)]
+void LeansCS(uint i : SV_DispatchThreadID)
+{
+	if (i >= Count)
+	{
+		return;
+	}
+	const float3 P = AtNow[i].xyz;
+	const uint Solid = asuint(TouchGoing[i].w), Has = NearNum[i];
+	const float Off = TouchFaces[i].w;
+	const bool bTouches = Solid != NOTHING && Off < Spacing;
+	float Least = bTouches ? Off : 1.e9f;
+	uint By = NOTHING;
+	for (uint First = 0; First < Has; First += NEAR_AT_ONCE)
+	{
+		uint j[NEAR_AT_ONCE];
+		float Through[NEAR_AT_ONCE];
+		EACH_OF_NEAR(a)
+		{
+			j[a] = Near[NearAt(i, min(First + a, Has - 1))];
+		}
+		EACH_OF_NEAR(b)
+		{
+			Through[b] = LeansFrom[j[b]].x + distance(P, AtNow[j[b]].xyz);
+		}
+		EACH_OF_NEAR(k)
+		{
+			if (First + k < Has && Through[k] < Least)
+			{
+				Least = Through[k];
+				By = j[k];
+			}
+		}
+	}
+	uint Part = 0;
+	if (By != NOTHING)
+	{
+		Part = asuint(LeansFrom[By].y);
+	}
+	else if (bTouches)
+	{
+		Part = PushParts[Solid < NumClouds ? Clouds[Solid].PartFirst + TouchPart[i] : PartsAfter + Solid - NumClouds];
+	}
+	LeansTo[i] = float2(Least, asfloat(Part));
+}
+
+/** Adds to a sum. In whole numbers, so that it comes to the same in whatever order they are added, and in two of them, so that it never runs over. */
+void AddsTo(uint At, float What, float Finely)
+{
+	const uint Whole = asuint(int(round(What * Finely)));
+	uint Had;
+	InterlockedAdd(PushSums[At], Whole, Had);
+	// (one for what has run over; and less than nothing is all ones above)
+	const uint Over = (Had + Whole < Had ? 1u : 0u) + ((Whole & 0x80000000u) != 0 ? 0xFFFFFFFFu : 0u);
+	if (Over != 0)
+	{
+		uint Unused;
+		InterlockedAdd(PushSums[At + 1], Over, Unused);
+	}
+}
+
+/** What each has lost in the step, to the push of the part it leans on. */
+[numthreads(64, 1, 1)]
+void PushesCS(uint i : SV_DispatchThreadID)
+{
+	if (i >= Count)
+	{
+		return;
+	}
+	const float2 Leans = LeansFrom[i];
+	const uint Part = asuint(Leans.y);
+	if (Part == 0 || Part >= NumPushed || Leans.x >= LEANS_THROUGH * Spacing)
+	{
+		return;
+	}
+	const float Pull = length(Gravity), Falls = Pull * Dt;
+	const float3 Down = Pull > 1.e-4f ? Gravity / Pull : 0.f, Less = Lost[2 * i].xyz;
+	const float Down_ = dot(Less, Down);
+	const float Rests = (Down_ <= 2.f * Falls ? max(Down_, 0.f) : lerp(Down_, Falls, Eased(2.f * Falls, 3.f * Falls, Down_)))
+		* max(1.f - Eased(3.f * Spacing, 6.f * Spacing, Leans.x), Lost[2 * i].w) * (1.f - CoatWeighs);
+	const float4 Goes = Going[i];
+	const float Mass = PushMasses[KindIn(asuint(Goes.w))];
+	const float3 Gives = (Less - Down * Rests) * Mass, Turns = (Lost[2 * i + 1].xyz - cross(AtNow[i].xyz, Down) * Rests) * Mass;
+	const uint At = Part * PUSH_SUMS;
+	AddsTo(At, Gives.x, PushPer.x);
+	AddsTo(At + 2, Gives.y, PushPer.x);
+	AddsTo(At + 4, Gives.z, PushPer.x);
+	AddsTo(At + 6, Turns.x, PushPer.y);
+	AddsTo(At + 8, Turns.y, PushPer.y);
+	AddsTo(At + 10, Turns.z, PushPer.y);
+	AddsTo(At + 12, dot(Gives, Goes.xyz + Less), PushPer.z);
+}

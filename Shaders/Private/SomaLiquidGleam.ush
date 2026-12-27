@@ -1,0 +1,38 @@
+/**
+ * What a polished metal has to throw back where there is hardly any light: a sky of its own, which only it sees.
+ *
+ * A mirror shows what is round it, and in a dark hall that is dark: quicksilver there is black glass with a few sparks in it, however well it is polished. So that a metal can be told to be one in the dark too, there is, as far as its
+ * look asks for that (Gleam), a bright sky round it over a level edge, with dark ground below and a few tall windows. It stands still in the world, so it runs over a body that turns or walks as what is truly there does, and what is
+ * truly there is seen on top of it. It is as bright as the light that comes from all round there (the sky light of the level), and goes out where that does.
+ *
+ * Read by the liquids' materials (SomaLiquidLooksCommandlet.cpp).
+ */
+#pragma once
+
+/**
+ * What is seen of that sky at a point (cd/m2) in a metal of a colour. Rough: how rough the metal is, which blurs it. Lies (0 to 1): it is liquid that runs and lies, and none of that sky is seen in what of it lies level.
+ * (A puddle is flat, and so much of an even sky is in it that it looked like pale paint on the floor. What a mirror shows of the hall is little there too, but that moves and has edges.)
+ */
+float3 SomaLiquidGleam(FMaterialPixelParameters Parameters, float3 Colour, float Gleam, float Rough, float Lies)
+{
+	Gleam *= 1.0 - Lies * smoothstep(0.80, 0.97, Parameters.WorldNormal.z);
+	const float3 Goes = normalize(Parameters.ReflectionVector);
+	// (as far as one point of the picture takes in: where the body is bent round within a few points, hard edges would sparkle)
+	const float Blur = 0.012 + 0.8 * saturate(Rough) + 0.7 * min(length(DDX(Goes)) + length(DDY(Goes)), 1.0);
+	float3 Is = 0.0;
+	BRANCH
+	if (Gleam > 0.001)
+	{
+		// The sky is brightest right over its edge and deeper the higher one looks; the ground is black at its edge and a little paler at one's feet.
+		const float Sky = lerp(1.0, 0.14, smoothstep(0.0, 0.85, Goes.z)), Ground = lerp(0.015, 0.16, smoothstep(0.1, 1.0, -Goes.z));
+		// The windows: five all round, not quite as far from one another each time.
+		const float Round = atan2(Goes.y, Goes.x), Next = Round * (5.0 / 6.2831853) + 0.22 * sin(2.0 * Round + 1.0) + 0.3;
+		const float Wide = Blur * (5.0 / 6.2831853) / max(length(Goes.xy), 0.1);
+		const float Windows = (1.0 - smoothstep(0.13 - Wide, 0.13 + Wide, abs(frac(Next) - 0.5))) * smoothstep(0.10 - Blur, 0.10 + Blur, Goes.z) * (1.0 - smoothstep(0.66 - Blur, 0.66 + Blur, Goes.z));
+		// (a lacquer over a metal throws a little of the brightest back as it is, and at a slant any metal throws back all colours alike)
+		const float Slant = pow(1.0 - saturate(dot(Parameters.WorldNormal, Parameters.CameraVector)), 5.0);
+		Is = lerp(Colour, 1.0, Slant) * lerp(Ground, Sky, smoothstep(-Blur, Blur, Goes.z)) + lerp(Colour, 1.0, 0.3) * (1.8 * Windows);
+		Is *= ResolvedView.SkyLightColor.rgb * Gleam;
+	}
+	return Is;
+}

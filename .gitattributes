@@ -1,0 +1,2 @@
+# The few materials are small and lie here as they are, not through Git LFS: a copy of this folder is whole however it was fetched.
+*.uasset -filter -diff -merge -text

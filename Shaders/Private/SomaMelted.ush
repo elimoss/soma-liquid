@@ -1,0 +1,289 @@
+/**
+ * What the liquid looks like that something solid has melted into (USomaMeltComponent, the material M_SomaLiquidMelted): that thing still, its own stone or wood, drawn out and
+ * folded as the liquid runs.
+ *
+ * As it becomes liquid the thing is photographed square on, from one side (a floor's top) or from all six: its colour, the way it faces, how far off it is at each point, and the rest of what its
+ * material says: how rough it is, how dark its hollows are to the light from all round (its ambient occlusion), how much of a metal it is, and in the fourth number how much of the point is
+ * the thing at all. The liquid's skin says at each of its points where in the solid thing that was (SomaFluidCut.h), and here each point looks itself up in the photographs.
+ *
+ * Liquid or not, what lies where it always was looks as the thing did: it is moved onto the thing's own surface, faces as that did, and is as deep in its joints as those were, for whoever looks into them
+ * from the side as well. So in the frame in which the thing is gone and its liquid is there nothing is seen to change. What has gone from its place looks like what it is: wet, with the pattern drawn along.
+ *
+ * The material's nodes do no more than call SomaMeltedOnto and SomaMeltedLook, and hand on all that these could want to read. So a change of the look is made here, and the material
+ * need not be made anew for it.
+ *
+ *   From         where a point was: from the middle of the thing's box, along the world's axes as it melted (cm). Its fourth: how cold it is, for a liquid that says so
+ *   Middle       where that middle was; and Is, Was: where a point is, and where it was before SomaMeltedOnto moved it. All three from the same place, along the world's axes (cm)
+ *   Turn         the turn from the world's axes, as they lay to the thing when it melted, to its own (a quaternion)
+ *   Half         half of the photographed box along the thing's axes (cm); and how far beyond each side of it the camera stood
+ *   Its          how many sides were photographed (1: the top; 6); how far from the thing's surface a point is still moved onto it (cm); how far a point has to have gone from where
+ *                it was for anything to be seen of that, and how far for it to look molten all through (cm)
+ *   Shows        how rough it is while it is solid (where no photograph says so), and molten; how much darker molten (1: no darker); how much of its relief is left then
+ *   More         how far over that middle the thing's own flat top is (cm; for one that is photographed from the top); how much of the light that comes straight at it is thrown back, molten (the material's
+ *                Specular); how hard it has set again (0 to 1); and how far apart the liquid's particles lie (cm)
+ *   Joints       how deep the thing's joints are drawn under its surface at the most (cm; many materials draw them deeper than the mesh is); how much of their dark stays on what is molten; how far past the thing
+ *                the photograph goes, where what is round it lies over the liquid's edge (cm); and how much higher its pattern is seen than it says that it lies (cm, SomaMeltStands.h)
+ *
+ * What of it has got cold has frost on it, as all loose liquid has (SomaLiquidFrost.ush): SomaMeltedFrosted lays that over what SomaMeltedLook gives.
+ */
+#pragma once
+
+#include "/Plugin/SomaLiquid/Private/SomaLiquidFrost.ush"
+
+/** One of the sides that the thing is seen from: the way out of it, and what is to the right and up in its photograph. In this order: the top, the bottom, and the two ends of x and of y. */
+struct FSomaMeltedSide
+{
+	float3 Out;
+	float3 Right;
+	float3 Up;
+	/** Half of what the photograph holds, across and up (cm). */
+	float2 Wide;
+};
+
+FSomaMeltedSide SomaMeltedSide(int Side, int Sides, float3 Half)
+{
+	const int Axis = Side / 2;
+	const float3 Way = float3(Axis == 1 ? 1.0 : 0.0, Axis == 2 ? 1.0 : 0.0, Axis == 0 ? 1.0 : 0.0);
+	FSomaMeltedSide Is;
+	Is.Out = (Side & 1) != 0 ? -Way : Way;
+	Is.Up = Side < 2 ? float3(1.0, 0.0, 0.0) : float3(0.0, 0.0, 1.0);
+	// (the camera looks inward, and what is to its right is Up x the way it looks, in Unreal's axes)
+	Is.Right = cross(Is.Up, -Is.Out);
+	Is.Wide = float2(dot(Half, abs(Is.Right)), dot(Half, abs(Is.Up)));
+	// (six are laid out on one sheet, in squares)
+	Is.Wide = Sides > 1 ? max(Is.Wide.x, Is.Wide.y).xx : Is.Wide;
+	Is.Wide = max(Is.Wide, 0.01);
+	return Is;
+}
+
+/** Where in its photograph a place is seen from a side, on the sheet that all of them are on: three across and two down where there are six. */
+float2 SomaMeltedOnSheet(FSomaMeltedSide Is, int Side, int Sides, float3 At)
+{
+	const float2 In = 0.5 + 0.5 * float2(dot(At, Is.Right), -dot(At, Is.Up)) / Is.Wide;
+	// (never over into the next one's)
+	return Sides > 1 ? (clamp(In, 0.002, 0.998) + float2(Side % 3, Side / 3)) / float2(3.0, 2.0) : In;
+}
+
+float3 SomaMeltedTurned(float4 Turn, float3 Way)
+{
+	const float3 Twice = 2.0 * cross(Turn.xyz, Way);
+	return Way + Turn.w * Twice + cross(Turn.xyz, Twice);
+}
+
+/** How far out of a place the thing's own surface is, as one side sees it (cm; far below nought where that side sees nothing of the thing). */
+float SomaMeltedOff(Texture2D Deep, SamplerState DeepSampler, FSomaMeltedSide Is, int Side, int Sides, float3 At, float4 Half)
+{
+	const float Far = Texture2DSampleLevel(Deep, DeepSampler, SomaMeltedOnSheet(Is, Side, Sides, At), 0.0).r;
+	return dot(Half.xyz, abs(Is.Out)) + Half.w - Far - dot(At, Is.Out);
+}
+
+/** How molten it looks at a place (0 to 1): by how far it has gone from where it was. Is: where it is, from the middle of the thing's box. */
+float SomaMeltedThere(float4 From, float3 Is, float4 Its)
+{
+	return smoothstep(Its.z, Its.w, length(Is - From.xyz));
+}
+
+/** For the vertices: where nothing has moved yet, onto the surface that the thing itself had there (cm, the world's axes). */
+float3 SomaMeltedOnto(float4 From, float3 Faces, float3 Was, float3 Middle, Texture2D Deep, SamplerState DeepSampler, float4 Turn, float4 Half, float4 Its, float4 More)
+{
+	const float3 Out = normalize(Faces);
+	const float Solid = 1.0 - SomaMeltedThere(From, Was - Middle, Its);
+	const int Sides = int(Its.x + 0.5);
+	float3 Onto = 0.0;
+#ifdef SHADOW_DEPTH_SHADER
+	// What throws a shadow is the thing's mesh as it is, and not the joints and the lower bricks that its material draws under that: they lie in the shadow of the mesh's own face. So the skin that stands in for it
+	// throws one from where that face was. (Of what is photographed from all round its liquid fills the mesh, and the skin lies there without being moved.)
+	const bool bShadow = true;
+#else
+	const bool bShadow = false;
+#endif
+	BRANCH
+	if (bShadow)
+	{
+		Onto = Sides == 1 ? float3(0.0, 0.0, (More.x - SomaMeltedTurned(Turn, Was - Middle).z) * smoothstep(0.15, 0.4, SomaMeltedTurned(Turn, Out).z)) : 0.0;
+	}
+	else if (Solid > 0.0 && Sides > 0)
+	{
+		const float3 At = SomaMeltedTurned(Turn, Was - Middle), Looks = SomaMeltedTurned(Turn, Out);
+		LOOP
+		for (int Side = 0; Side < Sides; ++Side)
+		{
+			const FSomaMeltedSide Is = SomaMeltedSide(Side, Sides, Half.xyz);
+			const float Seen = smoothstep(0.15, 0.4, dot(Looks, Is.Out));
+			BRANCH
+			if (Seen > 0.0)
+			{
+				// The highest of what is round it, as far as to the next of the skin's points: so the skin goes from brick to brick, over the joints. How deep those are is seen by looking into them (SomaMeltedInto).
+				float Off = -1.0e6;
+				LOOP
+				for (int n = 0; n < 9; ++n)
+				{
+					float2 Aside = 0.0;
+					sincos(0.785398 * n, Aside.x, Aside.y);
+					Aside *= n < 8 ? 0.7 * More.w : 0.0;
+					const float High = SomaMeltedOff(Deep, DeepSampler, Is, Side, Sides, At + Is.Right * Aside.x + Is.Up * Aside.y, Half);
+					Off = abs(High) < 1.6 * Its.y ? max(Off, High) : Off;
+				}
+				Onto += Off > -1.0e5 ? Is.Out * (Off * Seen * (1.0 - smoothstep(Its.y, 1.6 * Its.y, abs(Off)))) : 0.0;
+			}
+		}
+	}
+	return SomaMeltedTurned(float4(-Turn.xyz, Turn.w), Onto) * Solid;
+}
+
+/** Over how much of the thing its pattern is evened out in what has been dragged far from where it was (cm). */
+static const float SomaMeltedStirred = 14.0;
+
+/** How many times as long as it was the pattern may be drawn out before it is evened out. */
+static const float SomaMeltedDrags = 3.0;
+
+/** How far back along the way one looks what is seen is looked for from, for each cm that this is higher than the skin (cm): the bricks beside a place may be higher than the skin is there. */
+static const float SomaMeltedBack = 1.5;
+
+/**
+ * From a place on the skin on along the way one looks (both by the thing's own axes): how far it is to the surface that the photograph has there (cm). A material that draws its joints deeper than its mesh is
+ * (by parallax) shows another point of the wall the more one looks at it from the side, and so does what stands in for it.
+ */
+float SomaMeltedInto(Texture2D Deep, SamplerState DeepSampler, FSomaMeltedSide Is, int Side, int Sides, float3 At, float3 Goes, float4 Half, float Deepest)
+{
+	const float Down = -dot(Goes, Is.Out);
+	float Met = 0.0;
+	BRANCH
+	if (Down > 0.02 && Deepest > 0.0)
+	{
+		const float Back = SomaMeltedBack / max(Down, 0.1);
+		At -= Goes * Back;
+		float Over = -SomaMeltedOff(Deep, DeepSampler, Is, Side, Sides, At, Half);
+		const int Steps = int(lerp(36.0, 14.0, saturate(Down)) + 0.5);
+		const float Each = (Deepest + SomaMeltedBack) / (max(Down, 0.1) * Steps);
+		LOOP
+		for (int k = 1; k <= Steps && Over > 0.0; ++k)
+		{
+			const float Then = -SomaMeltedOff(Deep, DeepSampler, Is, Side, Sides, At + Goes * (Each * k), Half);
+			if (Then <= 0.0)
+			{
+				Met = Each * (k - 1 + Over / max(Over - Then, 1.0e-4)) - Back;
+				break;
+			}
+			Over = Then;
+		}
+	}
+	return Met;
+}
+
+/**
+ * For the picture: its colour; and the way it faces (the world), how rough it is, how much it throws back, how much of the light from all round gets to it, how much of a metal it is, and how far behind the skin
+ * what is seen there lies, along the way one looks (cm). Faces: as the liquid's skin does; Looks: the way to the eye.
+ */
+float3 SomaMeltedLook(float4 From, float3 Faces, float3 Looks, float3 Is, float3 Was, float3 Middle, Texture2D Colour, SamplerState ColourSampler, Texture2D Relief, SamplerState ReliefSampler,
+	Texture2D Deep, SamplerState DeepSampler, Texture2D Rest, SamplerState RestSampler, float4 Turn, float4 Half, float4 Its, float4 Shows, float4 More, float4 Joints,
+	inout float3 OutFaces, inout float OutRough, inout float OutShines, inout float OutOpen, inout float OutMetal, inout float OutInto)
+{
+	const int Sides = max(int(Its.x + 0.5), 1);
+	const float3 N = normalize(Faces);
+	const float Molten = SomaMeltedThere(From, Was - Middle, Its);
+	// What has not moved is what is seen just there of the thing; what has, is what it was where it comes from. Between the two it is drawn from the one to the other.
+	const float3 Here = SomaMeltedTurned(Turn, Is - Middle), There = SomaMeltedTurned(Turn, From.xyz);
+	const float3 Goes = -SomaMeltedTurned(Turn, normalize(Looks));
+	float3 Place = lerp(Here, There, Molten);
+	// The side that sees it: the one in whose photograph the thing's surface is nearest to it.
+	int Best = 0;
+	BRANCH
+	if (Sides > 1)
+	{
+		float Least = 1.0e9;
+		LOOP
+		for (int Side = 0; Side < Sides; ++Side)
+		{
+			const float Off = abs(SomaMeltedOff(Deep, DeepSampler, SomaMeltedSide(Side, Sides, Half.xyz), Side, Sides, Place, Half));
+			if (Off < Least)
+			{
+				Least = Off;
+				Best = Side;
+			}
+		}
+	}
+	const FSomaMeltedSide By = SomaMeltedSide(Best, Sides, Half.xyz);
+	const float Down = -dot(Goes, By.Out);
+	// Whatever is seen higher than it lies is seen nearer to the eye, the more so the more one looks at it from the side. (What has run a hand's breadth away has no more to do with that.)
+	Place -= (Goes + By.Out * Down) * (Joints.w / max(Down, 0.1) * (1.0 - smoothstep(0.0, 12.0, length(Here - There))));
+	OutInto = 0.0;
+	float Cut = 0.0;
+	BRANCH
+	if (Molten < 1.0)
+	{
+		// (a side that is cut through it, under its own surface: that faces as it is cut, and not as the stone does whose colour it has)
+		Cut = saturate(1.0 - 2.0 * dot(SomaMeltedTurned(Turn, N), By.Out)) * smoothstep(0.3, 1.5, SomaMeltedOff(Deep, DeepSampler, By, Best, Sides, Place, Half));
+		// (Its joints close as it goes molten: how deep one sees into them goes with that, and in their place their dark is laid on it as a colour.)
+		OutInto = SomaMeltedInto(Deep, DeepSampler, By, Best, Sides, Place, Goes, Half, Joints.x) * (1.0 - Molten);
+		Place += Goes * OutInto;
+	}
+	const float2 In = SomaMeltedOnSheet(By, Best, Sides, Place);
+	// (how much of the photograph a point of the picture takes in goes by how the places change from one to the next: so nothing jumps where the side changes)
+	const float3 FromX = DDX(From.xyz), FromY = DDY(From.xyz), IsX = DDX(Is), IsY = DDY(Is);
+	const float3 PlaceX = SomaMeltedTurned(Turn, lerp(IsX, FromX, Molten)), PlaceY = SomaMeltedTurned(Turn, lerp(IsY, FromY, Molten));
+	const float2 Sheet = (Sides > 1 ? float2(1.0 / 3.0, 1.0 / 2.0) : float2(1.0, 1.0)) * 0.5 / By.Wide;
+	float2 InX = Sheet * float2(dot(PlaceX, By.Right), -dot(PlaceX, By.Up)), InY = Sheet * float2(dot(PlaceY, By.Right), -dot(PlaceY, By.Up));
+	// (What has been dragged far off is stirred: strings of it are of the thing's own colour as that is over a few cm of it, and smooth. Its joints, which the drops have in pieces, would be black scraps all over them.)
+	const float Stirred = smoothstep(8.0, 28.0, length(Is - Middle - From.xyz));
+	// (And where drops from all over the thing have come to lie beside each other, each has the mean of what lies round it: the pattern of a place that is drawn out more than some three times isn't one any more, only flecks as
+	// large as a drop. How far apart in the thing what lies one drop apart was: over so much of it the pattern is evened out.)
+	const float Drags = max(length(FromX) / max(length(IsX), 1.0e-4), length(FromY) / max(length(IsY), 1.0e-4));
+	const float Mixed = saturate(Drags / SomaMeltedDrags - 1.0) * Molten;
+	const float2 Evens = Sheet * max(SomaMeltedStirred * Stirred, min(Drags * More.w, 60.0) * Mixed);
+	InX = length(InX) < Evens.x ? float2(Evens.x, 0.0) : InX;
+	InY = length(InY) < Evens.y ? float2(0.0, Evens.y) : InY;
+	float3 Drawn = Texture2DSampleGrad(Colour, ColourSampler, In, InX, InY).rgb;
+	// (Beside the thing the photographs are black. By its edge, and seen from afar, a point takes in some of that: what is told of it is made good by how much of it is the thing. No such photograph: nought everywhere.)
+	float4 Also = Texture2DSampleGrad(Rest, RestSampler, In, InX, InY);
+	const bool bTold = Also.a > 0.004;
+	Also = bTold ? float4(saturate(Also.rgb / Also.a), saturate(Also.a)) : float4(Shows.x, 1.0, 0.25, 1.0);
+	Drawn = saturate(Drawn / max(Also.a, 0.1));
+	// (What keeps the light from its joints is that they are deep. Stirred there are none, and nothing of their dark is left.)
+	Also.g = lerp(Also.g, 1.0, max(Stirred, Mixed));
+	const float3 Out = SomaMeltedTurned(float4(-Turn.xyz, Turn.w), By.Out);
+	float3 Stood = Texture2DSampleGrad(Relief, ReliefSampler, In, InX, InY).xyz;
+	Stood = dot(Stood, Stood) > 0.01 ? normalize(Stood) : Out;
+	// Solid, it faces as the thing did. Molten, the relief of the stone lies on the skin of the liquid: how that slopes in the photograph and how the places change from one point of the
+	// picture to the next say how high it goes from the one to the other (Mikkelsen's way), so that it is drawn out and turned as they are.
+	const float3 Slope = -(Stood - dot(Stood, Out) * Out) / max(dot(Stood, Out), 0.2);
+	const float3 R1 = cross(IsY, N), R2 = cross(N, IsX);
+	const float Det = dot(IsX, R1);
+	// Set hard again it is dry stone to look at, with all of its relief, in the shape that it has run into.
+	const float Wet = Molten * (1.0 - saturate(More.z));
+	const float Rises = lerp(1.0, Shows.w, Wet) * (1.0 - max(Stirred, Mixed));
+	const float3 Bent = abs(Det) * N - (Rises * sign(Det)) * (dot(Slope, FromX) * R1 + dot(Slope, FromY) * R2);
+	const float3 Runs = dot(Bent, Bent) > 1.0e-20 ? normalize(Bent) : N;
+	OutFaces = normalize(lerp(lerp(Stood, N, Cut), Runs, smoothstep(0.0, 0.35, Molten)));
+	OutRough = lerp(Also.r, min(Also.r, Shows.y), Wet);
+	// (one number for both: up to a half, how much it throws back that isn't a metal; from there on, how much of one it is)
+	OutShines = lerp(Also.b <= 0.5 ? 2.0 * Also.b : 0.5, More.y, Wet);
+	OutOpen = Also.g;
+	OutMetal = saturate(2.0 * Also.b - 1.0);
+	// What of it is under the floor round the thing isn't seen, through that one's joints neither: those are drawn as deep as they are along the way one looks, and it would otherwise be in front of them.
+	const float2 Past = abs(Here.xy) - (Half.xy - Joints.z);
+	OutInto += Joints.z > 0.0 && max(Past.x, Past.y) > 0.0 && Here.z < Half.z + 0.3 ? 1.5 * Joints.x / max(Down, 0.1) : 0.0;
+	return Drawn * lerp(1.0, Shows.z, Wet) * lerp(1.0, Also.g, saturate(Joints.y) * Molten);
+}
+
+/**
+ * The frost on what of it is cold, over its own look (Own, and what that gave out): its colour. At: the place in the world (cm); Faces: the way it is seen to face; Eye: the way to the eye; Point: how large a point of the picture is there
+ * (cm); Cold and Set: how cold it is there, and how far it is set by that (0 to 1); Frosts: how much frost lies on it (1: as on ice).
+ * Nobody sees into stone: so there is no clear ice on it, but white over its own colour, and that a little bluer and darker where it is as cold as can be.
+ */
+float3 SomaMeltedFrosted(float3 Own, float3 At, float3 Faces, float3 Eye, float Point, float Cold, float Set, float Frosts, inout float OutRough, inout float OutShines, inout float OutOpen, inout float OutMetal)
+{
+	BRANCH
+	if (Cold > 0.004)
+	{
+		const FSomaFrost Is = SomaFrostAt(At, Faces, Eye, Point, Cold, Set, Frosts);
+		const float3 Under = Own * lerp(1.0, float3(0.62, 0.76, 0.92), 0.8 * Set * smoothstep(0.75, 1.0, Cold));
+		Own = lerp(Under, lerp(Under, float3(0.72, 0.80, 0.87), Is.White), Is.Covers);
+		OutRough = lerp(OutRough, max(OutRough, Is.Rough), saturate(max(2.0 * Is.Covers, Cold * Cold)));
+		OutShines = lerp(OutShines, 0.35, Is.Covers);
+		// (it lies in the joints as well, and is as white there)
+		OutOpen = lerp(OutOpen, 1.0, 0.5 * Is.Covers * Is.White);
+		OutMetal *= 1.0 - Is.Covers;
+	}
+	return Own;
+}

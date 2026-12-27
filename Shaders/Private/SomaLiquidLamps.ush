@@ -1,0 +1,106 @@
+/**
+ * The light of lamps that comes through a body of liquid and out of it again on the side turned away from them.
+ *
+ * Unreal's water, which is how the liquids are shaded, is lit inside by the sun and by the light from all round. A lamp lights only its skin. So a white liquid with a lamp
+ * behind it was dark grey, where stone or milk as thick as that would let some of the light through. Here every lamp near a point lets light in on the side it shines on, and as much of
+ * it comes out at the point as gets through a layer that throws light about: the more the shorter its way, so that the edges of a stream are bright and its middle keeps a glow.
+ * How much that is goes by how cloudy the liquid is and how dark (the most of its Scatters, the least of its Takes). One that is clear or black lets nothing out this way. The colour
+ * is the look's own: tinted by the way through it as well, honey with a torch behind it was red.
+ *
+ * What is clear shows every lamp behind it as well, for a drop is a lens: small and bright in it, wherever one looks through it toward the lamp. Real water that flies about glitters by that, and hardly by what it mirrors: the more a lamp stands behind it the brighter it is, up to four times as bright as
+ * white paper before the same lamp, and with the light behind whoever looks it is dark.
+ *
+ * Read by the liquids' materials (SomaLiquidLooksCommandlet.cpp). Lamps cast no shadows here, as they cast none on water in the engine itself without virtual shadow maps.
+ */
+#pragma once
+
+// (The engine lists the lamps near each small piece of the picture, and only the pass that draws the water has that list. In all others nothing is added.)
+#if PIXELSHADER && MATERIAL_SHADINGMODEL_SINGLELAYERWATER && SHADING_PATH_DEFERRED && defined(IS_BASE_PASS) && IS_MOBILE_BASE_PASS == 0
+	#define SOMA_LIQUID_LAMPS 1
+	// (the engine gives the list this name further on, for the same functions)
+	#ifndef ForwardLightStruct
+		#define ForwardLightStruct OpaqueBasePass.Shared.Forward
+		#define SOMA_LIQUID_LAMPS_NAMED 1
+	#endif
+	#include "/Engine/Private/LightGridCommon.ush"
+	#ifdef SOMA_LIQUID_LAMPS_NAMED
+		#undef ForwardLightStruct
+		#undef SOMA_LIQUID_LAMPS_NAMED
+	#endif
+#else
+	#define SOMA_LIQUID_LAMPS 0
+#endif
+
+/** How much of that light a vein lets out, where the liquid between the veins lets all of it out (0 to 1). */
+static const float SomaVeinLets = 0.4;
+/**
+ * How much of a lamp's light goes on through a drop to whoever looks at that lamp through it. Of a real one some 0.9 do, the rest is thrown back at both skins. Less here, for it asks for no shadows,
+ * and with all of it the rims of what flew before dark stone were flat yellow chips by torchlight.
+ */
+static const float SomaDropLets = 0.6;
+
+/**
+ * What leaves a point of the skin of the light that lamps send in elsewhere, before the liquid's colour. Faces: the way the skin faces there; Cm: how thick the liquid is there (cm);
+ * Takes, Scatters: how much of the light a cm of it takes, and throws about; ScattersOn: how much of what is thrown about goes on nearly the way it came; Vein: how much of the
+ * point is a vein (0 to 1).
+ * And Glints: what is seen through it there of the lamps themselves, before what the liquid takes of that. Looks: the way to the eye (1 long); Through: which way one looks on out of it on its other side (SomaThroughDrop); Spread: over how wide a part of all ways that goes within a point of the picture (one over how
+ * sharply a lamp is seen; 0: none are); Behind: so far behind the skin something solid is seen (cm), and no lamp behind that is.
+ */
+float3 SomaLiquidLamps(FMaterialPixelParameters Parameters, float3 Faces, float Cm, float3 Takes, float3 Scatters, float ScattersOn, float Vein, float3 Looks, float3 Through, float Spread, float Behind, out float3 Glints)
+{
+	float3 Comes = 0.0;
+	Glints = 0.0;
+#if SOMA_LIQUID_LAMPS
+	const float Cloudy = max3(Scatters.x, Scatters.y, Scatters.z), Dark = min3(Takes.x, Takes.y, Takes.z);
+	const float3 At = GetTranslatedWorldPosition(Parameters);
+	const uint2 Pixel = uint2((Parameters.SvPosition.xy - ResolvedView.ViewRectMin.xy) * View.LightProbeSizeRatioAndInvSizeRatio.zw);
+	const FCulledLightsGridHeader Lamps = GetCulledLightsGridHeader(ComputeLightGridCellIndex(Pixel, Parameters.SvPosition.w, 0));
+	const uint Num = min(Lamps.NumLights, GetMaxLightsPerCell());
+	LOOP
+	for (uint n = 0; n < Num; ++n)
+	{
+		const FLocalLightData Lamp = GetLocalLightDataFromGrid(Lamps.DataStartIndex + n, 0);
+		const float3 To = UnpackLightTranslatedWorldPosition(Lamp) - At;
+		const float Far = max(dot(To, To), 1.0);
+		const float3 Way = To * rsqrt(Far);
+		const float Reach = UnpackLightInvRadius(Lamp), Part = Far * Reach * Reach, Power = UnpackLightFalloffExponent(Lamp);
+		float Falls = saturate(1.0 - Part * Part);
+		Falls = Power == 0.0 ? Falls * Falls / Far : pow(saturate(1.0 - Part), Power);
+		if (UnpackLightType(UnpackLightSceneInfoExtraDataPacked(Lamp)) == LIGHT_TYPE_SPOT)
+		{
+			const float2 Cone = GetLightSpotAngles(Lamp);
+			const float In = saturate((dot(Way, UnpackLightDirection(Lamp)) - Cone.x) * Cone.y);
+			Falls *= In * In;
+		}
+		// (How much gets in round there: nearly all of it from a little past the side on, a third where the light just passes by, and none where the lamp lights the skin itself. And
+		// how far it has come through the liquid: in something round as thick as that, the straight way from where the lamp's light ends on it. So its edges are bright, and it gets darker
+		// towards the middle. Light is thrown on mostly forwards, and gets as far as it would if less than half as much of it were thrown about and taken.)
+		const float Turned = dot(Faces, Way), Away = saturate(-Turned);
+		const float Goes = 0.4 * Cm * sqrt(0.5 * (1.0 - sqrt(saturate(1.0 - Away * Away))));
+		Comes += UnpackLightColor(Lamp) * (Falls * saturate((0.3 - Turned) / 0.8)) * exp(-Dark * Goes) / (1.0 + 0.75 * Cloudy * Goes);
+		if (Spread > 0.0)
+		{
+			Glints += UnpackLightColor(Lamp) * (Falls * exp((dot(Through, Way) - 1.0) / Spread) * step(-dot(Looks, Way) * sqrt(Far), Behind));
+		}
+	}
+	// (all ways together make 1, however wide the spread: so drops that are smaller than a point of the picture are as bright as they are on the whole)
+	Glints *= SomaDropLets / (2.0 * PI * max(Spread, 0.001) * (1.0 - exp(-2.0 / max(Spread, 0.001))));
+	// (and of what gets in only what the liquid throws well aside comes out here at all: the thinner it is the less, for the rest goes straight on. And little of that through a
+	// vein, which goes some way in)
+	Comes *= (1.0 - exp((ScattersOn - 1.0) * Cloudy * Cm)) / PI * lerp(1.0, SomaVeinLets, Vein);
+#endif
+	return Comes;
+}
+
+/** Without the lamps themselves. */
+float3 SomaLiquidLamps(FMaterialPixelParameters Parameters, float3 Faces, float Cm, float3 Takes, float3 Scatters, float ScattersOn, float Vein)
+{
+	float3 Glints;
+	return SomaLiquidLamps(Parameters, Faces, Cm, Takes, Scatters, ScattersOn, Vein, Faces, Faces, 0.0, 0.0, Glints);
+}
+
+/** As a material asks that was made before there was a ScattersOn: with none. */
+float3 SomaLiquidLamps(FMaterialPixelParameters Parameters, float3 Faces, float Cm, float3 Takes, float3 Scatters, float Vein)
+{
+	return SomaLiquidLamps(Parameters, Faces, Cm, Takes, Scatters, 0.0, Vein);
+}

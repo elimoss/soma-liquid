@@ -1,0 +1,92 @@
+// The triangles of a liquid's skin that mirrors are to show (SomaLiquidMirrors.h). The skin that the graphics chip has made has room for
+// more triangles than there are in this frame, and only the chip knows how many those are; what rays meet is built over a list
+// of a length that is said beforehand. So they are copied into a list of the mirrors' own, and what is left of that is made nothing.
+
+#include "/Engine/Public/Platform.ush"
+
+// The skin's own list, three corners a triangle, and how many numbers of it are of this frame (the first).
+Buffer<uint> Index;
+Buffer<uint> Args;
+// How many cm of liquid are behind each corner, and whether it lies on something (the first of so many pairs a corner).
+Buffer<float2> Behind;
+uint PairsEach;
+uint MostTriangles;
+// What a cm of it stops of red, green and blue, and how much of its own colour it shows where it lies on something (w).
+float4 Stops;
+// Where it is only a film there: how much of its own colour that shows (x), and how many cm of the liquid it stops as much as (y).
+float2 Film;
+// Clear liquid that lies on something is seen as what it lies on. In a mirror it would hide that: where more than this part of
+// what is under it is seen through it, it is left out (1: nowhere).
+float SeenThrough;
+// Several liquids in one skin (Several: 1): the pairs after a corner's first say how much of what is there is of each of eight, and "Looks" has a
+// row for each with the numbers of its look. Of those: the texels of what a cm takes and scatters (x, y), and the places of what is in Stops.w (z)
+// and in Film (w, FilmPlace), as four times the texel and the part of it.
+uint Several;
+Texture2D<float4> Looks;
+uint4 Places;
+uint FilmPlace;
+
+RWBuffer<uint> Shown;
+
+float NumberAt(uint Place, uint Row)
+{
+	return Looks.Load(int3(Place / 4, Row, 0))[Place % 4];
+}
+
+float2 PairOf(uint3 Of, uint Pair)
+{
+	return (Behind[PairsEach * Of.x + Pair] + Behind[PairsEach * Of.y + Pair] + Behind[PairsEach * Of.z + Pair]) / 3.0;
+}
+
+// How much of what it lies on is seen through it there. As it is drawn on the screen (SomaLiquidLooksCommandlet.cpp): its skin is drawn up to
+// a millimetre further out than a film is thick, and it goes over into its film under two and a half.
+float SeenUnder(uint3 Of, float Cm)
+{
+	float4 Whole = Stops;
+	float2 Thin = Film;
+	if (Several != 0 && PairsEach >= 5)
+	{
+		float All = 0.0001;
+		Whole = 0.0;
+		Thin = 0.0;
+		for (uint Row = 0; Row < 8; ++Row)
+		{
+			const float Much = PairOf(Of, 1 + Row / 2)[Row % 2];
+			if (Much > 0.002)
+			{
+				Whole.rgb += Much * (Looks.Load(int3(Places.x, Row, 0)).rgb + Looks.Load(int3(Places.y, Row, 0)).rgb);
+				Whole.w += Much * NumberAt(Places.z, Row);
+				Thin += Much * float2(NumberAt(Places.w, Row), NumberAt(FilmPlace, Row));
+				All += Much;
+			}
+		}
+		Whole /= All;
+		Thin /= All;
+	}
+	const float Truly = Cm - 0.1 * smoothstep(0.0, 0.21, Cm) * (1.0 - smoothstep(0.21, 0.35, Cm));
+	const float3 Lets = lerp((1.0 - saturate(Whole.w)) * exp(-Whole.rgb * Truly), (1.0 - saturate(Thin.x)) * exp(-Whole.rgb * Thin.y), 1.0 - smoothstep(0.0, 0.25, Truly));
+	return dot(Lets, float3(0.3, 0.59, 0.11));
+}
+
+[numthreads(64, 1, 1)]
+void LiquidTwinCS(uint Triangle : SV_DispatchThreadID)
+{
+	if (Triangle >= MostTriangles)
+	{
+		return;
+	}
+	const uint At = 3 * Triangle;
+	uint3 Of = 0;
+	if (At + 2 < Args[0])
+	{
+		Of = uint3(Index[At], Index[At + 1], Index[At + 2]);
+		const float2 Said = PairOf(Of, 0);
+		if (Said.y > 0.5 && SeenUnder(Of, max(Said.x, 0.0)) > SeenThrough)
+		{
+			Of = 0;
+		}
+	}
+	Shown[At] = Of.x;
+	Shown[At + 1] = Of.y;
+	Shown[At + 2] = Of.z;
+}

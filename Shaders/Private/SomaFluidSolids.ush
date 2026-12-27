@@ -1,0 +1,809 @@
+// What is solid to the liquid, asked on the graphics chip: the same as FSomaFluidSolids::Nearest in
+// SomaFluidSolver.cpp. Clouds first (a skin, what is worn: points of a surface that changes shape), then surfaces
+// (meshes that keep their shape), then shapes (balls, boxes, rods, hulls), numbered in that order.
+#pragma once
+
+#include "SomaFluidCommon.ush"
+
+struct FSomaFluidCloudHere
+{
+	uint PartFirst;
+	float Spare0;
+	float Spare1;
+	float Cell;
+	int3 Cells;
+	float Covers;
+	float3 Least;
+	uint StartFirst;
+	float3 Most;
+	uint PointFirst;
+};
+struct FSomaFluidSurfaceHere
+{
+	float3 Low;
+	float Cell;
+	int3 Cells;
+	uint StartFirst;
+	float3 Least;
+	uint ListFirst;
+	float3 Most;
+	uint CornerFirst;
+	float3 Going;
+	float Spare0;
+	float3 Turning;
+	float Spare1;
+	float3 Middle;
+	float Spare2;
+};
+struct FSomaFluidShapeHere
+{
+	float3 Middle;
+	uint Kind;
+	float4 Turn;
+	float3 Half;
+	float Radius;
+	float3 Going;
+	float HalfLength;
+	float3 Turning;
+	uint PlaneFirst;
+	float3 Least;
+	uint PlaneNum;
+	float3 Most;
+	uint Spare;
+};
+#define SHAPE_BALL 0u
+#define SHAPE_BOX 1u
+#define SHAPE_ROD 2u
+#define SHAPE_HULL 3u
+
+uint NumClouds;
+uint NumSurfaces;
+// Which shapes may be near a place: the room in cells (FSomaFluidSolids::FShapeCells), and for each where its shapes' numbers begin in ShapesNear, those behind them.
+float3 ShapesLow;
+float ShapesPer;
+int3 ShapesCells;
+StructuredBuffer<FSomaFluidCloudHere> Clouds;
+// Where each cell's points begin (and, last, where the last cell's end); the points in the order of the cells: where
+// each is (w: which point of the cloud it is), which way the surface faces there, how it goes.
+StructuredBuffer<uint> CloudStart;
+StructuredBuffer<float4> CloudAt;
+StructuredBuffer<float4> CloudFaces;
+StructuredBuffer<float4> CloudGoing;
+StructuredBuffer<FSomaFluidSurfaceHere> Surfaces;
+// Where each cell's triangles begin, which they are; and by triangle its three corners and the plane it lies in (which way that faces, w: how far along it), four after each other.
+StructuredBuffer<uint> SurfaceStart;
+StructuredBuffer<uint> SurfaceList;
+StructuredBuffer<float4> SurfaceCorners;
+StructuredBuffer<FSomaFluidShapeHere> Shapes;
+StructuredBuffer<uint> ShapesNear;
+StructuredBuffer<float4> Planes;
+
+struct FTouch
+{
+	float Distance;
+	float3 Faces;
+	float3 Going;
+	uint Solid;
+	uint Element;
+	// (whether there may be another solid here that faces another way)
+	bool bMore;
+};
+
+FTouch NoTouch()
+{
+	FTouch Touch;
+	Touch.Distance = 1.e9f;
+	Touch.Faces = float3(0.f, 0.f, 1.f);
+	Touch.Going = float3(0.f, 0.f, 0.f);
+	Touch.Solid = NOTHING;
+	Touch.Element = NOTHING;
+	Touch.bMore = false;
+	return Touch;
+}
+
+float3 Turned(float4 Q, float3 V)
+{
+	const float3 T = 2.f * cross(Q.xyz, V);
+	return V + Q.w * T + cross(Q.xyz, T);
+}
+
+float3 Unturned(float4 Q, float3 V)
+{
+	return Turned(float4(-Q.xyz, Q.w), V);
+}
+
+bool InBox(float3 P, float3 Least, float3 Most)
+{
+	return all(P > Least) && all(P < Most);
+}
+
+/** The point of a triangle nearest a point: SomaFluidNearestOnTriangle. */
+float3 NearestOnTriangle(float3 P, float3 A, float3 B, float3 C)
+{
+	const float3 AB = B - A, AC = C - A, AP = P - A;
+	const float D1 = dot(AB, AP), D2 = dot(AC, AP);
+	if (D1 <= 0.f && D2 <= 0.f)
+	{
+		return A;
+	}
+	const float3 BP = P - B;
+	const float D3 = dot(AB, BP), D4 = dot(AC, BP);
+	if (D3 >= 0.f && D4 <= D3)
+	{
+		return B;
+	}
+	const float VC = D1 * D4 - D3 * D2;
+	if (VC <= 0.f && D1 >= 0.f && D3 <= 0.f)
+	{
+		return A + AB * (D1 / max(D1 - D3, 1.e-12f));
+	}
+	const float3 CP = P - C;
+	const float D5 = dot(AB, CP), D6 = dot(AC, CP);
+	if (D6 >= 0.f && D5 <= D6)
+	{
+		return C;
+	}
+	const float VB = D5 * D2 - D1 * D6;
+	if (VB <= 0.f && D2 >= 0.f && D6 <= 0.f)
+	{
+		return A + AC * (D2 / max(D2 - D6, 1.e-12f));
+	}
+	const float VA = D3 * D6 - D5 * D4;
+	if (VA <= 0.f && (D4 - D3) >= 0.f && (D5 - D6) >= 0.f)
+	{
+		return B + (C - B) * ((D4 - D3) / max((D4 - D3) + (D5 - D6), 1.e-12f));
+	}
+	const float OverAll = 1.f / max(VA + VB + VC, 1.e-12f);
+	return A + AB * (VB * OverAll) + AC * (VC * OverAll);
+}
+
+/** How far along the way from one point to another it goes through a triangle (2: it does not): SomaFluidCrosses. */
+float CrossedAt(float3 From, float3 To, float3 A, float3 B, float3 C)
+{
+	const float3 Way = To - From, E1 = B - A, E2 = C - A;
+	const float3 P = cross(Way, E2);
+	const float Det = dot(E1, P);
+	if (abs(Det) < 1.e-12f)
+	{
+		return 2.f;
+	}
+	const float Inv = 1.f / Det;
+	const float3 T = From - A;
+	const float U = dot(T, P) * Inv;
+	if (U < 0.f || U > 1.f)
+	{
+		return 2.f;
+	}
+	const float3 Q = cross(T, E1);
+	const float V = dot(Way, Q) * Inv;
+	if (V < 0.f || U + V > 1.f)
+	{
+		return 2.f;
+	}
+	const float Along = dot(E2, Q) * Inv;
+	return Along < 0.f || Along > 1.f ? 2.f : Along;
+}
+
+// A cloud's cells are counted round after so many along each axis, by how many points it has (FSomaFluidSolids::FCloud::Cells): powers of
+// two, and at least eight.
+
+/** Where in the lists the points of the nine rows of three cells round a place are. (Again: of what is left of the rows where they go over the end of the count of the cells and begin anew.) */
+FNineRuns CloudRows(FSomaFluidCloudHere Cloud, int3 Here, uint FirstX, bool bAgain)
+{
+	const uint3 Cells = uint3(Cloud.Cells);
+	const uint From = bAgain ? 0 : FirstX, To = bAgain ? FirstX + 3 - Cells.x : min(FirstX + 3, Cells.x);
+	uint Begins[9], Has[9];
+	[unroll] for (uint r = 0; r < 9; ++r)
+	{
+		const uint Y = uint(Here.y + int(r % 3) - 1) & (Cells.y - 1), Z = uint(Here.z + int(r / 3) - 1) & (Cells.z - 1);
+		const uint First = Cloud.StartFirst + (Z * Cells.y + Y) * Cells.x, Is = CloudStart[First + From];
+		Begins[r] = Cloud.PointFirst + Is;
+		Has[r] = CloudStart[First + To] - Is;
+	}
+	return NineRuns(Begins, Has);
+}
+
+/** Whether any point of it is in a cell or in one next to it: a bit each, behind where the cells' points begin. Sixty-four to a row, whose cells are there again and again where it has fewer. */
+bool CloudIsNear(FSomaFluidCloudHere Cloud, int3 Here)
+{
+	const uint3 Cells = uint3(Cloud.Cells), In = uint3(Here) & uint3(63, Cells.yz - 1);
+	return ((CloudStart[Cloud.StartFirst + Cells.x * Cells.y * Cells.z + 1 + (In.z * Cells.y + In.y) * 2 + (In.x >> 5)] >> (In.x & 31)) & 1) != 0;
+}
+
+void NearestOfCloud(uint c, float3 P, inout FTouch Out, inout float Best, inout uint Within, inout bool bFolds)
+{
+	const FSomaFluidCloudHere Cloud = Clouds[c];
+	if (!InBox(P, Cloud.Least, Cloud.Most))
+	{
+		return;
+	}
+	// Where the surface is, by the points of it within reach: each says how far over it the place is, and they are
+	// weighed by how near they are.
+	const float CoversSquared = Cloud.Covers * Cloud.Covers, OverSquared = 1.f / CoversSquared;
+	const int3 Here = int3(floor(P / Cloud.Cell));
+	if (!CloudIsNear(Cloud, Here))
+	{
+		return;
+	}
+	const uint Across = uint(Cloud.Cells.x), FirstX = uint(Here.x - 1) & (Across - 1), Runs = FirstX > Across - 3 ? 2 : 1;
+	float Weight = 0.f, OverIt = 0.f, NearestSquared = CoversSquared;
+	float3 Ways = 0.f, Goes = 0.f;
+	uint NearestAt = NOTHING;
+	for (uint Round = 0; Round < Runs; ++Round)
+	{
+		const FNineRuns Rows = CloudRows(Cloud, Here, FirstX, Round > 0);
+		for (uint First = 0; First < Rows.Num; First += AT_ONCE)
+		{
+			uint At[AT_ONCE], n, Unused;
+			float3 Off[AT_ONCE], Facing[AT_ONCE], Gone[AT_ONCE];
+			float Squared[AT_ONCE], Least = CoversSquared;
+			[unroll] for (n = 0; n < AT_ONCE; ++n)
+			{
+				At[n] = InRuns(Rows, min(First + n, Rows.Num - 1), Unused);
+				Off[n] = P - CloudAt[At[n]].xyz;
+			}
+			[unroll] for (n = 0; n < AT_ONCE; ++n)
+			{
+				Squared[n] = First + n < Rows.Num ? dot(Off[n], Off[n]) : CoversSquared;
+				Least = min(Least, Squared[n]);
+			}
+			if (Least >= CoversSquared)
+			{
+				continue;
+			}
+			// (of those out of reach nothing is wanted: another's is read again)
+			[unroll] for (n = 0; n < AT_ONCE; ++n)
+			{
+				const uint Of = Squared[n] < CoversSquared ? At[n] : Cloud.PointFirst;
+				Facing[n] = CloudFaces[Of].xyz;
+				Gone[n] = CloudGoing[Of].xyz;
+			}
+			[unroll] for (n = 0; n < AT_ONCE; ++n)
+			{
+				if (Squared[n] < CoversSquared)
+				{
+					float Counts = 1.f - Squared[n] * OverSquared;
+					Counts *= Counts;
+					Weight += Counts;
+					OverIt += Counts * dot(Off[n], Facing[n]);
+					Ways += Facing[n] * Counts;
+					Goes += Gone[n] * Counts;
+					if (Squared[n] < NearestSquared)
+					{
+						NearestSquared = Squared[n];
+						NearestAt = At[n];
+					}
+				}
+			}
+		}
+	}
+	if (NearestAt == NOTHING || Weight <= 1.e-6f)
+	{
+		return;
+	}
+	float3 Way = Ways / Weight;
+	float Distance = OverIt / Weight;
+	const float Agree = length(Way);
+	if (Agree > 0.5f)
+	{
+		Way /= Agree;
+	}
+	else
+	{
+		// (between two faces of it that look at each other: it goes by the nearer)
+		Way = CloudFaces[NearestAt].xyz;
+		Distance = dot(P - CloudAt[NearestAt].xyz, Way);
+	}
+	Within += Distance < Far ? 1 : 0;
+	bFolds = bFolds || Agree < 0.95f;
+	if (Distance < Best)
+	{
+		Best = Distance;
+		Out.Distance = Distance;
+		Out.Faces = Way;
+		Out.Going = Goes / Weight;
+		Out.Solid = c;
+		Out.Element = asuint(CloudAt[NearestAt].w);
+	}
+}
+
+void NearestOfSurface(uint s, float3 P, float3 Was, inout FTouch Out, inout float Best, inout bool bFolds)
+{
+	const FSomaFluidSurfaceHere Surface = Surfaces[s];
+	if (!InBox(P, Surface.Least, Surface.Most) && !InBox(Was, Surface.Least, Surface.Most))
+	{
+		return;
+	}
+	const float OverCell = 1.f / Surface.Cell;
+	const int3 From = max(int3(floor((min(P, Was) - Far - Surface.Low) * OverCell)), 0);
+	const int3 To = min(int3(floor((max(P, Was) + Far - Surface.Low) * OverCell)), Surface.Cells - 1);
+	const bool bMoved = any(abs(Was - P) > 1.e-5f);
+	float NearestSquared = Far * Far, Crossed = 2.f, Found = Far + 0.01f;
+	uint Triangle = NOTHING, CrossedTriangle = NOTHING;
+	float3 On = 0.f;
+	for (int z = From.z; z <= To.z; ++z)
+	{
+		for (int y = From.y; y <= To.y; ++y)
+		{
+			for (int x = From.x; x <= To.x; ++x)
+			{
+				const uint Cell = Surface.StartFirst + uint((z * Surface.Cells.y + y) * Surface.Cells.x + x);
+				const uint Ends = SurfaceStart[Cell + 1];
+				for (uint k = SurfaceStart[Cell]; k < Ends; ++k)
+				{
+					const uint t = SurfaceList[Surface.ListFirst + k];
+					if (t == Triangle || t == CrossedTriangle)
+					{
+						continue;
+					}
+					const uint At = Surface.CornerFirst + 4 * t;
+					// (its plane first: from further off that than what has been found, on the same side as before, it is neither the nearest nor gone through)
+					const float4 Plane = SurfaceCorners[At + 3];
+					const float Over = dot(P, Plane.xyz) - Plane.w, Before = dot(Was, Plane.xyz) - Plane.w;
+					if (abs(Over) > Found && Over * Before > 0.f && abs(Before) > 0.01f)
+					{
+						continue;
+					}
+					const float3 A = SurfaceCorners[At].xyz, B = SurfaceCorners[At + 1].xyz, C = SurfaceCorners[At + 2].xyz;
+					if (bMoved)
+					{
+						// (of two gone through at the same place, or as near, the first of the mesh's own: which cell it was found in first says nothing)
+						const float Along = CrossedAt(Was, P, A, B, C);
+						if (Along < Crossed || (Along == Crossed && Along < 2.f && t < CrossedTriangle))
+						{
+							Crossed = Along;
+							CrossedTriangle = t;
+						}
+					}
+					const float3 Here = NearestOnTriangle(P, A, B, C);
+					const float Away = dot(P - Here, P - Here);
+					if (Away < NearestSquared || (Away == NearestSquared && Triangle != NOTHING && t < Triangle))
+					{
+						NearestSquared = Away;
+						Found = sqrt(Away) + 0.01f;
+						Triangle = t;
+						On = Here;
+					}
+				}
+			}
+		}
+	}
+	const uint Uses = CrossedTriangle != NOTHING ? CrossedTriangle : Triangle;
+	if (Uses == NOTHING)
+	{
+		return;
+	}
+	// (a floor and a wall can be one mesh)
+	bFolds = true;
+	const uint UsesAt = Surface.CornerFirst + 4 * Uses;
+	const float3 A = SurfaceCorners[UsesAt].xyz, B = SurfaceCorners[UsesAt + 1].xyz, C = SurfaceCorners[UsesAt + 2].xyz;
+	const float3 Raw = cross(B - A, C - A);
+	const float RawSquared = dot(Raw, Raw);
+	float3 Flat = RawSquared > 1.e-12f ? Raw / sqrt(RawSquared) : float3(0.f, 0.f, 1.f);
+	float3 Way = Flat;
+	float Distance = 0.f;
+	if (CrossedTriangle != NOTHING)
+	{
+		// (it has gone through: it is inside by how far it is past, and the way out is the way it came from)
+		if (dot(Was - A, Flat) < 0.f)
+		{
+			Flat = -Flat;
+		}
+		Way = Flat;
+		Distance = min(dot(P - A, Flat), 0.f);
+	}
+	else
+	{
+		// (solid from both sides: so far off it, on whichever side it is)
+		Distance = sqrt(NearestSquared);
+		if (Distance > 1.e-4f)
+		{
+			Way = (P - On) / Distance;
+		}
+		else if (dot(Was - A, Flat) < 0.f)
+		{
+			Way = -Flat;
+		}
+	}
+	if (Distance < Best)
+	{
+		Best = Distance;
+		Out.Distance = Distance;
+		Out.Faces = Way;
+		Out.Going = Surface.Going + cross(Surface.Turning, P - Surface.Middle);
+		Out.Solid = NumClouds + s;
+		Out.Element = Uses;
+	}
+}
+
+/** How far off a shape a place is, and which way that faces: FSomaFluidSolids::OffShape. */
+float OffShape(FSomaFluidShapeHere Shape, float3 P, out float3 Faces)
+{
+	const float3 In = Unturned(Shape.Turn, P - Shape.Middle);
+	float Distance = 1.e9f;
+	float3 Way = float3(0.f, 0.f, 1.f);
+	if (Shape.Kind == SHAPE_BALL)
+	{
+		const float Away = length(In);
+		Distance = Away - Shape.Radius;
+		Way = Away > 1.e-4f ? In / Away : float3(0.f, 0.f, 1.f);
+	}
+	else if (Shape.Kind == SHAPE_ROD)
+	{
+		const float3 Off = In - float3(0.f, 0.f, clamp(In.z, -Shape.HalfLength, Shape.HalfLength));
+		const float Away = length(Off);
+		Distance = Away - Shape.Radius;
+		Way = Away > 1.e-4f ? Off / Away : float3(1.f, 0.f, 0.f);
+	}
+	else if (Shape.Kind == SHAPE_BOX)
+	{
+		const float3 Past = abs(In) - Shape.Half;
+		const float3 Side = float3(In.x < 0.f ? -1.f : 1.f, In.y < 0.f ? -1.f : 1.f, In.z < 0.f ? -1.f : 1.f);
+		if (all(Past <= 0.f))
+		{
+			// (inside: out by the nearest face)
+			if (Past.x >= Past.y && Past.x >= Past.z)
+			{
+				Distance = Past.x;
+				Way = float3(Side.x, 0.f, 0.f);
+			}
+			else if (Past.y >= Past.z)
+			{
+				Distance = Past.y;
+				Way = float3(0.f, Side.y, 0.f);
+			}
+			else
+			{
+				Distance = Past.z;
+				Way = float3(0.f, 0.f, Side.z);
+			}
+		}
+		else
+		{
+			const float3 Outside = max(Past, 0.f);
+			Distance = length(Outside);
+			Way = Outside * Side / max(Distance, 1.e-6f);
+		}
+	}
+	else
+	{
+		// (a hull: how far past the plane it is furthest past)
+		Distance = -1.e9f;
+		for (uint p = Shape.PlaneFirst; p < Shape.PlaneFirst + Shape.PlaneNum; ++p)
+		{
+			const float4 Plane = Planes[p];
+			const float Past = dot(In, Plane.xyz) - Plane.w;
+			if (Past > Distance)
+			{
+				Distance = Past;
+				Way = Plane.xyz;
+			}
+		}
+	}
+	Faces = Turned(Shape.Turn, Way);
+	return Distance;
+}
+
+/** What has gone into a box or a hull, or clean through one, between two places: it is in it by the face it came in by. FSomaFluidSolids::Enters. */
+void EntersShape(FSomaFluidShapeHere Shape, float3 Was, float3 P, inout float Distance, inout float3 Faces)
+{
+	const bool bBox = Shape.Kind == SHAPE_BOX;
+	if (!bBox && Shape.Kind != SHAPE_HULL)
+	{
+		return;
+	}
+	const float3 A = Unturned(Shape.Turn, Was - Shape.Middle), B = Unturned(Shape.Turn, P - Shape.Middle);
+	float In = 0.f, Leaves = 1.f, Past = 0.f;
+	float3 Way = 0.f;
+	bool bEnters = false;
+	const uint Num = bBox ? 6 : Shape.PlaneNum;
+	for (uint n = 0; n < Num; ++n)
+	{
+		float4 Plane;
+		if (bBox)
+		{
+			const float3 Axis = float3(n < 2 ? 1.f : 0.f, n == 2 || n == 3 ? 1.f : 0.f, n > 3 ? 1.f : 0.f);
+			Plane = float4((n & 1) != 0 ? -Axis : Axis, dot(Shape.Half, Axis));
+		}
+		else
+		{
+			Plane = Planes[Shape.PlaneFirst + n];
+		}
+		const float From = dot(A, Plane.xyz) - Plane.w, Is = dot(B, Plane.xyz) - Plane.w;
+		if (From > 0.f && Is > 0.f)
+		{
+			return;
+		}
+		if (From > 0.f)
+		{
+			const float At = From / (From - Is);
+			if (At >= In)
+			{
+				In = At;
+				Way = Plane.xyz;
+				Past = Is;
+				bEnters = true;
+			}
+		}
+		else if (Is > 0.f)
+		{
+			Leaves = min(Leaves, From / (From - Is));
+		}
+	}
+	if (bEnters && In < Leaves)
+	{
+		Distance = Past;
+		Faces = Turned(Shape.Turn, Way);
+	}
+}
+
+void NearestOfShape(uint s, float3 P, float3 Was, inout FTouch Out, inout float Best, inout uint Within)
+{
+	const FSomaFluidShapeHere Shape = Shapes[s];
+	if (!InBox(P, Shape.Least, Shape.Most))
+	{
+		return;
+	}
+	float3 Faces;
+	float Distance = OffShape(Shape, P, Faces);
+	if (any(abs(Was - P) > 1.e-5f))
+	{
+		EntersShape(Shape, Was, P, Distance, Faces);
+	}
+	Within += Distance < Far ? 1 : 0;
+	if (Distance < Best)
+	{
+		Best = Distance;
+		Out.Distance = Distance;
+		Out.Faces = Faces;
+		Out.Going = Shape.Going + cross(Shape.Turning, P - Shape.Middle);
+		Out.Solid = NumClouds + NumSurfaces + s;
+		Out.Element = NOTHING;
+	}
+}
+
+/** Where in ShapesNear the numbers of the shapes are that may be near a place: the first, and behind the last. */
+uint2 ShapesRound(float3 P)
+{
+	const int3 In = int3(clamp(floor((P - ShapesLow) * ShapesPer), 0.f, float3(ShapesCells - 1)));
+	const uint Cell = uint((In.z * ShapesCells.y + In.y) * ShapesCells.x + In.x);
+	return uint2(ShapesNear[Cell], ShapesNear[Cell + 1]);
+}
+
+/** The solid nearest a point, if one is within a particle's reach of it or the point is in one. Was: where the point was before. */
+FTouch NearestSolid(float3 P, float3 Was)
+{
+	FTouch Out = NoTouch();
+	float Best = Far;
+	uint Within = 0;
+	bool bFolds = false;
+	for (uint c = 0; c < NumClouds; ++c)
+	{
+		NearestOfCloud(c, P, Out, Best, Within, bFolds);
+	}
+	for (uint m = 0; m < NumSurfaces; ++m)
+	{
+		NearestOfSurface(m, P, Was, Out, Best, bFolds);
+	}
+	const uint2 Round = ShapesRound(P);
+	for (uint s = Round.x; s < Round.y; ++s)
+	{
+		NearestOfShape(ShapesNear[s], P, Was, Out, Best, Within);
+	}
+	Out.bMore = bFolds || Within > 1;
+	return Out;
+}
+
+// ---- Another solid within reach of a place, that faces another way than those found before it and stands up in front
+// of them: FSomaFluidSolids::Another. Those found before: which way each faces, w: how far off it is (one or two).
+
+bool IsOther(float3 Faces, float4 HadA, float4 HadB, uint NumHad)
+{
+	return dot(Faces, HadA.xyz) < 0.7f && (NumHad < 2 || dot(Faces, HadB.xyz) < 0.7f);
+}
+
+/** How high a place stands over each of those: the least of it. */
+float StandsOver(float3 Place, float3 P, float4 HadA, float4 HadB, uint NumHad)
+{
+	const float OverA = HadA.w + dot(Place - P, HadA.xyz);
+	return NumHad < 2 ? OverA : min(OverA, HadB.w + dot(Place - P, HadB.xyz));
+}
+
+void AnotherOfCloud(uint c, float3 P, float4 HadA, float4 HadB, uint NumHad, inout FTouch Out, inout float Best)
+{
+	const FSomaFluidCloudHere Cloud = Clouds[c];
+	if (!InBox(P, Cloud.Least, Cloud.Most))
+	{
+		return;
+	}
+	const float CoversSquared = Cloud.Covers * Cloud.Covers, OverSquared = 1.f / CoversSquared;
+	const int3 Here = int3(floor(P / Cloud.Cell));
+	if (!CloudIsNear(Cloud, Here))
+	{
+		return;
+	}
+	const uint Across = uint(Cloud.Cells.x), FirstX = uint(Here.x - 1) & (Across - 1), Runs = FirstX > Across - 3 ? 2 : 1;
+	float Weight = 0.f, OverIt = 0.f, NearestSquared = CoversSquared;
+	float3 Ways = 0.f, Goes = 0.f;
+	uint NearestAt = NOTHING;
+	for (uint Round = 0; Round < Runs; ++Round)
+	{
+		const FNineRuns Rows = CloudRows(Cloud, Here, FirstX, Round > 0);
+		for (uint First = 0; First < Rows.Num; First += AT_ONCE)
+		{
+			uint At[AT_ONCE], n, Unused;
+			float3 Place[AT_ONCE], Facing[AT_ONCE], Gone[AT_ONCE];
+			bool bIn[AT_ONCE], bAny = false;
+			[unroll] for (n = 0; n < AT_ONCE; ++n)
+			{
+				At[n] = InRuns(Rows, min(First + n, Rows.Num - 1), Unused);
+				Place[n] = CloudAt[At[n]].xyz;
+			}
+			// (within reach, and standing over what is there already)
+			[unroll] for (n = 0; n < AT_ONCE; ++n)
+			{
+				const float3 Off = P - Place[n];
+				bIn[n] = First + n < Rows.Num && dot(Off, Off) < CoversSquared && StandsOver(Place[n], P, HadA, HadB, NumHad) >= 0.05f * Cloud.Covers;
+				bAny = bAny || bIn[n];
+			}
+			if (!bAny)
+			{
+				continue;
+			}
+			[unroll] for (n = 0; n < AT_ONCE; ++n)
+			{
+				const uint Of = bIn[n] ? At[n] : Cloud.PointFirst;
+				Facing[n] = CloudFaces[Of].xyz;
+				Gone[n] = CloudGoing[Of].xyz;
+			}
+			[unroll] for (n = 0; n < AT_ONCE; ++n)
+			{
+				// (a point of the far side of something thin looks another way too, but has this one behind it)
+				const float3 Off = P - Place[n];
+				const float Squared = dot(Off, Off), Past = dot(Off, Facing[n]);
+				if (bIn[n] && Past >= -0.25f * Cloud.Covers && IsOther(Facing[n], HadA, HadB, NumHad))
+				{
+					float Counts = 1.f - Squared * OverSquared;
+					Counts *= Counts;
+					Weight += Counts;
+					OverIt += Counts * Past;
+					Ways += Facing[n] * Counts;
+					Goes += Gone[n] * Counts;
+					if (Squared < NearestSquared)
+					{
+						NearestSquared = Squared;
+						NearestAt = At[n];
+					}
+				}
+			}
+		}
+	}
+	if (NearestAt == NOTHING || Weight <= 1.e-6f)
+	{
+		return;
+	}
+	float3 Way = Ways / Weight;
+	float Distance = OverIt / Weight;
+	const float Agree = length(Way);
+	if (Agree > 0.5f)
+	{
+		Way /= Agree;
+	}
+	else
+	{
+		Way = CloudFaces[NearestAt].xyz;
+		Distance = dot(P - CloudAt[NearestAt].xyz, Way);
+	}
+	if (Distance < Best && IsOther(Way, HadA, HadB, NumHad))
+	{
+		Best = Distance;
+		Out.Distance = Distance;
+		Out.Faces = Way;
+		Out.Going = Goes / Weight;
+		Out.Solid = c;
+		Out.Element = asuint(CloudAt[NearestAt].w);
+	}
+}
+
+void AnotherOfSurface(uint s, float3 P, float4 HadA, float4 HadB, uint NumHad, inout FTouch Out, inout float Best)
+{
+	const FSomaFluidSurfaceHere Surface = Surfaces[s];
+	if (!InBox(P, Surface.Least, Surface.Most))
+	{
+		return;
+	}
+	const float OverCell = 1.f / Surface.Cell;
+	const int3 From = max(int3(floor((P - Best - Surface.Low) * OverCell)), 0);
+	const int3 To = min(int3(floor((P + Best - Surface.Low) * OverCell)), Surface.Cells - 1);
+	for (int z = From.z; z <= To.z; ++z)
+	{
+		for (int y = From.y; y <= To.y; ++y)
+		{
+			for (int x = From.x; x <= To.x; ++x)
+			{
+				const uint Cell = Surface.StartFirst + uint((z * Surface.Cells.y + y) * Surface.Cells.x + x);
+				const uint Ends = SurfaceStart[Cell + 1];
+				for (uint k = SurfaceStart[Cell]; k < Ends; ++k)
+				{
+					const uint t = SurfaceList[Surface.ListFirst + k];
+					const uint At = Surface.CornerFirst + 4 * t;
+					const float4 Plane = SurfaceCorners[At + 3];
+					if (abs(dot(P, Plane.xyz) - Plane.w) > Best + 0.01f)
+					{
+						continue;
+					}
+					const float3 A = SurfaceCorners[At].xyz, B = SurfaceCorners[At + 1].xyz, C = SurfaceCorners[At + 2].xyz;
+					if (max(max(StandsOver(A, P, HadA, HadB, NumHad), StandsOver(B, P, HadA, HadB, NumHad)), StandsOver(C, P, HadA, HadB, NumHad)) < 0.1f * Far)
+					{
+						continue;
+					}
+					const float3 Off = P - NearestOnTriangle(P, A, B, C);
+					const float Away = length(Off);
+					if (Away >= Best || Away < 1.e-4f || !IsOther(Off / Away, HadA, HadB, NumHad))
+					{
+						continue;
+					}
+					Best = Away;
+					Out.Distance = Away;
+					Out.Faces = Off / Away;
+					Out.Going = Surface.Going + cross(Surface.Turning, P - Surface.Middle);
+					Out.Solid = NumClouds + s;
+					Out.Element = t;
+				}
+			}
+		}
+	}
+}
+
+void AnotherOfShape(uint s, float3 P, float4 HadA, float4 HadB, uint NumHad, inout FTouch Out, inout float Best)
+{
+	const FSomaFluidShapeHere Shape = Shapes[s];
+	if (!InBox(P, Shape.Least, Shape.Most))
+	{
+		return;
+	}
+	float3 Faces;
+	const float Distance = OffShape(Shape, P, Faces);
+	if (Distance >= Best || !IsOther(Faces, HadA, HadB, NumHad))
+	{
+		return;
+	}
+	// (a little way up from where it is nearest, along the way those face, it is still there: a wall. Not so the edge
+	// of a box that lies level with the floor.)
+	const float Up = 0.3f * Far;
+	float3 Unused;
+	if (OffShape(Shape, P - Faces * Distance + HadA.xyz * Up, Unused) >= 0.85f * Up)
+	{
+		return;
+	}
+	if (NumHad > 1 && OffShape(Shape, P - Faces * Distance + HadB.xyz * Up, Unused) >= 0.85f * Up)
+	{
+		return;
+	}
+	Best = Distance;
+	Out.Distance = Distance;
+	Out.Faces = Faces;
+	Out.Going = Shape.Going + cross(Shape.Turning, P - Shape.Middle);
+	Out.Solid = NumClouds + NumSurfaces + s;
+	Out.Element = NOTHING;
+}
+
+FTouch AnotherSolid(float3 P, float4 HadA, float4 HadB, uint NumHad)
+{
+	FTouch Out = NoTouch();
+	float Best = Far;
+	for (uint c = 0; c < NumClouds; ++c)
+	{
+		AnotherOfCloud(c, P, HadA, HadB, NumHad, Out, Best);
+	}
+	for (uint m = 0; m < NumSurfaces; ++m)
+	{
+		AnotherOfSurface(m, P, HadA, HadB, NumHad, Out, Best);
+	}
+	const uint2 Round = ShapesRound(P);
+	for (uint s = Round.x; s < Round.y; ++s)
+	{
+		AnotherOfShape(ShapesNear[s], P, HadA, HadB, NumHad, Out, Best);
+	}
+	return Out;
+}

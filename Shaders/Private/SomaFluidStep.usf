@@ -1,0 +1,2165 @@
+// The loose liquid's step on the graphics chip: FSomaFluidSolver::Substep, pass by pass. What each part does and why
+// is said there. A pass reads what other particles are only from arrays that no particle writes in that pass.
+//
+// How it is laid out: every array of the step stays an unordered-access buffer from beginning to end, and all passes
+// of a step are dispatched one after the other with a barrier between (SomaFluidGpu.cpp).
+
+#include "SomaFluidCommon.ush"
+
+// ---- What the liquid is, per particle
+
+// Where it is; w: how long it has been in the world (s), or less than nothing: how long until it leaves the pipe it
+// comes out of (FSomaFluidSolver::InPipe).
+RWStructuredBuffer<float4> AtNow;
+// How it goes (cm/s); w: what it is (as bits: KindIn, ColdnessIn, SetIn).
+RWStructuredBuffer<float4> Going;
+// What the evening out of speeds did to it in the last step; w: how thick the liquid lies on the solid there (cm).
+RWStructuredBuffer<float4> Sheared;
+// How what it lies on is going, by how much it lies on it; w: how long it has lain still (s).
+RWStructuredBuffer<float4> Carried;
+// How far that takes it along in the whole frame (cm). It is taken along a step at a time, and is where it is next to the rest of the liquid;
+// to the solids, which are where they are at the frame's end from the first step on, it is ahead of that by what is left of its way with them.
+// (w is SomaFluidShape.usf's: how much of it there is to be seen.)
+RWStructuredBuffer<float4> CarriedOn;
+// How much of that way is left when this step begins, and when it ends (step s of n: 1 - s / n and 1 - (s + 1) / n).
+float LeftFrom;
+float LeftTo;
+// What it touches: which way that faces, w: how far off it is; how that goes, w: which solid it is (as bits); which part of it.
+RWStructuredBuffer<float4> TouchFaces;
+RWStructuredBuffer<float4> TouchGoing;
+RWStructuredBuffer<uint> TouchPart;
+
+// ---- What a step works with, per particle
+
+// Its speed with gravity's step added; w: how bare it lies.
+RWStructuredBuffer<float4> WasGoing;
+// Its speed as evened out so far; w: what its neighbours' share in that is measured by.
+RWStructuredBuffer<float4> Evened;
+// Conjugate gradients (Chronopoulos and Gear's order of them, with one sum over all particles to a round): what is
+// left to mend over the particle's own weight, w: that weight; what the equations make of that; the way it is being
+// mended; and what the equations make of the way.
+RWStructuredBuffer<float4> LeftOver;
+RWStructuredBuffer<float4> LeftDoes;
+RWStructuredBuffer<float4> WayNow;
+RWStructuredBuffer<float4> WayDoes;
+// Which lie near it (MOST_NEAR to a particle, laid out as NearAt has them), and how many; and up to which lot its pairs are kept,
+// where there were more than that (all, LOTS, where not).
+RWStructuredBuffer<uint> Near;
+RWStructuredBuffer<uint> NearNum;
+RWStructuredBuffer<float> NearReach;
+// Which of the ways out of it (WaysOut, a bit for each) one of those stands in that lie round it, where there are more than are kept; nothing where not.
+RWStructuredBuffer<uint> NearWays;
+// Where it goes in this step, as each pass finds it and as it leaves it.
+RWStructuredBuffer<float4> NextFrom;
+RWStructuredBuffer<float4> NextTo;
+// x: how hard what is crowded there pushes (less than nothing; more than that says that it is set); y: how crowded it is.
+RWStructuredBuffer<float2> Crowding;
+
+FSomaFluidStuffHere StuffOf(float4 GoesAs)
+{
+	return Stuffs[KindIn(asuint(GoesAs.w))];
+}
+
+// How hard the coldest is to shear (FSomaFluidSolver::Coldest).
+#define COLDEST 1000.f
+
+/** How hard a particle is to shear: as its liquid is (Own), and the colder it is the harder. FSomaFluidSolver::ThickOf. */
+float ThickOf(float4 GoesAs, float Own)
+{
+	const uint Coldness = ColdnessIn(asuint(GoesAs.w));
+	return Coldness == 0 ? Own : Own * pow(max(COLDEST / max(Own, 1.e-6f), 1.f), float(Coldness) / 255.f);
+}
+
+bool Touches(uint i)
+{
+	return asuint(TouchGoing[i].w) != NOTHING;
+}
+
+bool InPipe(uint i)
+{
+	return AtNow[i].w < 0.f;
+}
+
+// What lies near a particle is gone through so many at a time: first their numbers are read, then all that is wanted of
+// them, and only then is anything worked out (see AT_ONCE). From the First on; past the last, the last once more, which is
+// left out of the sums.
+#define NEAR_AT_ONCE 4
+#define EACH_OF_NEAR(n) [unroll] for (uint n = 0; n < NEAR_AT_ONCE; ++n)
+
+// ---- The grid: how many particles are in each bucket, where each bucket's begin, and the particles by bucket
+
+RWStructuredBuffer<float4> Where;
+RWStructuredBuffer<uint> BucketCount;
+RWStructuredBuffer<uint> BucketStart;
+RWStructuredBuffer<uint2> BucketSlot;
+RWStructuredBuffer<uint> BucketList;
+RWStructuredBuffer<float4> BucketAt;
+// How many groups the passes that go as they are told work on: three numbers each, a fourth between them left out. And where
+// in it that is said of those that have more round them than is kept: of NearMost, and after it of NearBoth; and after
+// that of those that meet others on their way (WalkMeets).
+RWBuffer<uint> RoundArgs;
+uint CrammedAt;
+
+// A few particles have far more to do in a pass than all others (where a jet strikes: some dozens of tens of thousands),
+// and with a thread to each the whole chip waits for those. So the pass only writes them down, and another has a group of
+// threads for each of them, which go through what lies round it side by side. The list is in BucketSlot, which the buckets
+// are done with as soon as they are filled; y says which list it is, as what is left of others may come after it. The
+// groups are asked for by rows, for a dispatch may have no more than 65,535 one way.
+#define GROUPS_A_ROW 64u
+#define LIST_CRAMMED 0xFFFFFFFFu
+#define LIST_MEETS 0xFFFFFFFEu
+
+void NoneListed(uint At)
+{
+	RoundArgs[At] = GROUPS_A_ROW;
+	RoundArgs[At + 1] = 0;
+	RoundArgs[At + 2] = 1;
+	RoundArgs[At + 3] = 0;
+}
+
+void Lists(uint At, uint List, uint i)
+{
+	uint Nth;
+	InterlockedAdd(RoundArgs[At + 3], 1, Nth);
+	BucketSlot[Nth] = uint2(i, List);
+	InterlockedMax(RoundArgs[At + 1], Nth / GROUPS_A_ROW + 1);
+}
+
+/** Which particle a group has: nothing, if the list ends before it. */
+uint Listed(uint List, uint3 g)
+{
+	const uint Nth = g.y * GROUPS_A_ROW + g.x;
+	const uint2 Is = Nth < Count ? BucketSlot[Nth] : 0;
+	return Is.y == List ? Is.x : NOTHING;
+}
+
+// The cells round a particle, one after the other: where each one's bucket begins, and how many are in it.
+groupshared uint2 RoundIn[27];
+
+int3 CellRound(uint r)
+{
+	return int3(int(r % 3) - 1, int(r / 3 % 3) - 1, int(r / 9) - 1);
+}
+
+/** Read by the group's threads together: there once they have waited for each other. */
+void ReadsRound(uint t, int3 Middle)
+{
+	if (t < 27)
+	{
+		const uint Bucket = BucketOf(Middle + CellRound(t));
+		RoundIn[t] = uint2(BucketStart[Bucket], BucketCount[Bucket]);
+	}
+}
+
+/** The first of a cell's that is this thread's, with so many in the cells before: of all that are in the 27, as if they were one list, each thread has every so manieth (Threads). */
+uint FirstOf(uint t, uint Before, uint Threads)
+{
+	return (t + Threads - Before % Threads) % Threads;
+}
+
+[numthreads(256, 1, 1)]
+void BucketClearCS(uint b : SV_DispatchThreadID)
+{
+	if (b <= BucketMask)
+	{
+		BucketCount[b] = 0;
+	}
+	if (b == 0)
+	{
+		NoneListed(CrammedAt);
+		RoundArgs[CrammedAt + 4] = 0;
+		RoundArgs[CrammedAt + 5] = 1;
+		RoundArgs[CrammedAt + 6] = 1;
+	}
+}
+
+[numthreads(64, 1, 1)]
+void BucketCountCS(uint i : SV_DispatchThreadID)
+{
+	if (i >= Count)
+	{
+		return;
+	}
+	const uint Bucket = BucketOf(CellAt(Where[i].xyz));
+	uint Slot = 0;
+	InterlockedAdd(BucketCount[Bucket], 1, Slot);
+	BucketSlot[i] = uint2(Bucket, Slot);
+}
+
+[numthreads(64, 1, 1)]
+void BucketFillCS(uint i : SV_DispatchThreadID)
+{
+	if (i >= Count)
+	{
+		return;
+	}
+	const uint2 Goes = BucketSlot[i];
+	BucketList[BucketStart[Goes.x] + Goes.y] = i;
+}
+
+/** Those of a bucket by their numbers: the slots are handed out in no fixed order, and sums taken in another order come out otherwise in their last digit. */
+[numthreads(64, 1, 1)]
+void BucketRankCS(uint i : SV_DispatchThreadID)
+{
+	if (i >= Count)
+	{
+		return;
+	}
+	const uint Bucket = BucketSlot[i].x, Begins = BucketStart[Bucket], Has = BucketCount[Bucket];
+	uint Before = 0;
+	for (uint k = 0; k < Has; ++k)
+	{
+		Before += BucketList[Begins + k] < i ? 1 : 0;
+	}
+	BucketAt[Begins + Before] = float4(Where[i].xyz, asfloat(i));
+}
+
+// ---- Sums of what comes before, 1024 at a time: ScanSum sums each 1024, ScanTop runs over at most 1024 of those,
+// ScanDown runs over each 1024 again from where it begins
+
+RWStructuredBuffer<uint> ScanIn;
+RWStructuredBuffer<uint> ScanSums;
+RWStructuredBuffer<uint> ScanStarts;
+RWStructuredBuffer<uint> ScanOut;
+uint ScanCount;
+
+groupshared uint Run[256];
+
+/** Run[k] becomes the sum of Run[0] to Run[k]. */
+void RunUp(uint k)
+{
+	for (uint Half = 1; Half < 256; Half <<= 1)
+	{
+		GroupMemoryBarrierWithGroupSync();
+		if (k & Half)
+		{
+			Run[k] += Run[(k & ~(Half - 1)) - 1];
+		}
+	}
+	GroupMemoryBarrierWithGroupSync();
+}
+
+/** The four counts that are a thread's, and their sum. */
+uint4 OwnFour(uint i, out uint Sum)
+{
+	uint4 Own;
+	Own.x = i * 4 < ScanCount ? ScanIn[i * 4] : 0;
+	Own.y = i * 4 + 1 < ScanCount ? ScanIn[i * 4 + 1] : 0;
+	Own.z = i * 4 + 2 < ScanCount ? ScanIn[i * 4 + 2] : 0;
+	Own.w = i * 4 + 3 < ScanCount ? ScanIn[i * 4 + 3] : 0;
+	Sum = Own.x + Own.y + Own.z + Own.w;
+	return Own;
+}
+
+/** What comes before each of a thread's four, written out: Before is what comes before the first. */
+void PutFour(uint i, uint4 Own, uint Before)
+{
+	if (i * 4 < ScanCount)
+	{
+		ScanOut[i * 4] = Before;
+	}
+	if (i * 4 + 1 < ScanCount)
+	{
+		ScanOut[i * 4 + 1] = Before + Own.x;
+	}
+	if (i * 4 + 2 < ScanCount)
+	{
+		ScanOut[i * 4 + 2] = Before + Own.x + Own.y;
+	}
+	if (i * 4 + 3 < ScanCount)
+	{
+		ScanOut[i * 4 + 3] = Before + Own.x + Own.y + Own.z;
+	}
+}
+
+[numthreads(256, 1, 1)]
+void ScanSumCS(uint i : SV_DispatchThreadID, uint k : SV_GroupIndex, uint g : SV_GroupID)
+{
+	uint Sum;
+	OwnFour(i, Sum);
+	Run[k] = Sum;
+	RunUp(k);
+	if (k == 255)
+	{
+		ScanSums[g] = Run[255];
+	}
+}
+
+[numthreads(256, 1, 1)]
+void ScanTopCS(uint i : SV_DispatchThreadID, uint k : SV_GroupIndex)
+{
+	uint Sum;
+	const uint4 Own = OwnFour(i, Sum);
+	Run[k] = Sum;
+	RunUp(k);
+	PutFour(i, Own, Run[k] - Sum);
+}
+
+[numthreads(256, 1, 1)]
+void ScanDownCS(uint i : SV_DispatchThreadID, uint k : SV_GroupIndex, uint g : SV_GroupID)
+{
+	uint Sum;
+	const uint4 Own = OwnFour(i, Sum);
+	Run[k] = Sum;
+	RunUp(k);
+	PutFour(i, Own, ScanStarts[g] + Run[k] - Sum);
+}
+
+/** Where in BucketAt what is in nine cells is: a layer of three by three of them. */
+FNineRuns CellRuns(int3 Middle)
+{
+	uint Begins[9], Has[9];
+	[unroll] for (uint r = 0; r < 9; ++r)
+	{
+		const uint Bucket = BucketOf(Middle + int3(int(r % 3) - 1, int(r / 3) - 1, 0));
+		Begins[r] = BucketStart[Bucket];
+		Has[r] = BucketCount[Bucket];
+	}
+	return NineRuns(Begins, Has);
+}
+
+// ---- Which lie near each
+
+// The ways out from a particle, spread evenly all round (FSomaFluidWays): the x of all 32, then the y, then the z.
+float4 WaysOut[24];
+// How many lots the pairs of a particle fall to that has more round it than is kept (LotOf).
+#define LOTS 128
+
+[numthreads(64, 1, 1)]
+void NearCS(uint i : SV_DispatchThreadID)
+{
+	if (i >= Count)
+	{
+		return;
+	}
+	const float3 P = Where[i].xyz;
+	const int3 Here = CellAt(P);
+	uint Num = 0;
+	for (int z = -1; z <= 1; ++z)
+	{
+		const int3 Middle = Here + int3(0, 0, z);
+		const FNineRuns Runs = CellRuns(Middle);
+		for (uint First = 0; First < Runs.Num; First += AT_ONCE)
+		{
+			float4 Other[AT_ONCE];
+			uint In[AT_ONCE], n;
+			[unroll] for (n = 0; n < AT_ONCE; ++n)
+			{
+				Other[n] = BucketAt[InRuns(Runs, min(First + n, Runs.Num - 1), In[n])];
+			}
+			[unroll] for (n = 0; n < AT_ONCE; ++n)
+			{
+				const float3 Off = P - Other[n].xyz;
+				// (two cells can share a bucket: a particle is taken with its own cell only)
+				if (First + n < Runs.Num && dot(Off, Off) < Far * Far && asuint(Other[n].w) != i && all(CellAt(Other[n].xyz) == Middle + int3(int(In[n] % 3) - 1, int(In[n] / 3) - 1, 0)))
+				{
+					if (Num < MOST_NEAR)
+					{
+						Near[NearAt(i, Num)] = asuint(Other[n].w);
+					}
+					++Num;
+				}
+			}
+		}
+	}
+	NearNum[i] = min(Num, MOST_NEAR);
+	NearReach[i] = float(LOTS);
+	NearWays[i] = 0;
+	// (more than is kept, which is seldom: NearMost and NearBoth see to that, and are not asked for otherwise)
+	if (Num > MOST_NEAR)
+	{
+		Lists(CrammedAt, LIST_CRAMMED, i);
+		RoundArgs[CrammedAt + 4] = (Count + 63) / 64;
+	}
+}
+
+// Of more than MOST_NEAR those are kept that have the least of LotOf, as many whole lots of them as there is room for, in the order of their
+// numbers: see FindNeighbours. (One thread to a particle had all of the chip wait for the forty there were where a jet struck: 1.4 ms a step.
+// So each has a group of threads for itself, which go through what is in the cells round it side by side.)
+#define CRAMMED_THREADS 64
+
+/** Of two that lie in reach of each other, how late the pair is kept where one of them has more round it than are: SomaFluidLot. */
+uint LotOf(uint One, uint Other, float FarSquared)
+{
+	uint Mixed = (min(One, Other) * 0x9E3779B1u) ^ (max(One, Other) * 0x85EBCA77u + 0x27D4EB2Fu);
+	Mixed ^= Mixed >> 15;
+	Mixed *= 0x2C1B3C6Du;
+	Mixed ^= Mixed >> 12;
+	Mixed *= 0x297A2D39u;
+	Mixed ^= Mixed >> 15;
+	const float Drawn = (float(Mixed >> 9) + 0.5f) / 8388608.f, Late = Drawn / max(CountsAt(FarSquared), 1.e-6f);
+	return uint(clamp(int(asuint(Late) >> 20) - ((127 - 10) << 3), 0, LOTS - 1));
+}
+
+groupshared uint LotHas[LOTS];
+groupshared uint LotUnder;
+groupshared uint WaysShut;
+groupshared uint FoundNum;
+groupshared uint FoundIs[MOST_NEAR];
+
+[numthreads(CRAMMED_THREADS, 1, 1)]
+void NearMostCS(uint3 g : SV_GroupID, uint t : SV_GroupIndex)
+{
+	const uint i = Listed(LIST_CRAMMED, g);
+	if (i == NOTHING)
+	{
+		return;
+	}
+	const float3 P = Where[i].xyz;
+	const int3 Here = CellAt(P);
+	uint r, Before, Ways = 0;
+	if (t == 0)
+	{
+		FoundNum = 0;
+		WaysShut = 0;
+	}
+	LotHas[t] = 0;
+	LotHas[t + CRAMMED_THREADS] = 0;
+	ReadsRound(t, Here);
+	GroupMemoryBarrierWithGroupSync();
+	for (r = 0, Before = 0; r < 27; ++r)
+	{
+		const uint Begins = RoundIn[r].x, Has = RoundIn[r].y;
+		const int3 Cell = Here + CellRound(r);
+		for (uint n = FirstOf(t, Before, CRAMMED_THREADS); n < Has; n += CRAMMED_THREADS)
+		{
+			// (two cells can share a bucket: a particle is taken with its own cell only)
+			const float4 Other = BucketAt[Begins + n];
+			const float3 Off = P - Other.xyz;
+			const float Squared = dot(Off, Off);
+			if (asuint(Other.w) == i || Squared >= Far * Far || any(CellAt(Other.xyz) != Cell))
+			{
+				continue;
+			}
+			const uint Lot = LotOf(i, asuint(Other.w), Squared * Per * Per);
+			InterlockedAdd(LotHas[Lot], 1);
+			// (whether a crowded one lies at the surface is asked of all of them, not only of those it keeps)
+			const float Length = sqrt(Squared);
+			if (Length * Per <= 0.9f && Length > 1.e-4f)
+			{
+				const float3 Way = -Off / Length;
+				[unroll] for (uint w = 0; w < 8; ++w)
+				{
+					const bool4 bIn = Way.x * WaysOut[w] + Way.y * WaysOut[w + 8] + Way.z * WaysOut[w + 16] >= 0.819f;
+					Ways |= dot(select(bIn, uint4(1, 2, 4, 8), uint4(0, 0, 0, 0)), uint4(1, 1, 1, 1)) << (4 * w);
+				}
+			}
+		}
+		Before += Has;
+	}
+	if (Ways != 0)
+	{
+		InterlockedOr(WaysShut, Ways);
+	}
+	GroupMemoryBarrierWithGroupSync();
+	if (t == 0)
+	{
+		uint Under = 0, Kept = 0;
+		while (Under < LOTS && Kept + LotHas[Under] <= MOST_NEAR)
+		{
+			Kept += LotHas[Under];
+			++Under;
+		}
+		LotUnder = Under;
+	}
+	GroupMemoryBarrierWithGroupSync();
+	for (r = 0, Before = 0; r < 27; ++r)
+	{
+		const uint Begins = RoundIn[r].x, Has = RoundIn[r].y;
+		const int3 Cell = Here + CellRound(r);
+		for (uint n = FirstOf(t, Before, CRAMMED_THREADS); n < Has; n += CRAMMED_THREADS)
+		{
+			// (two cells can share a bucket: a particle is taken with its own cell only)
+			const float4 Other = BucketAt[Begins + n];
+			const float3 Off = P - Other.xyz;
+			const float Squared = dot(Off, Off);
+			if (asuint(Other.w) == i || Squared >= Far * Far || any(CellAt(Other.xyz) != Cell))
+			{
+				continue;
+			}
+			const uint Lot = LotOf(i, asuint(Other.w), Squared * Per * Per);
+			if (Lot < LotUnder)
+			{
+				uint To;
+				InterlockedAdd(FoundNum, 1, To);
+				if (To < MOST_NEAR)
+				{
+					FoundIs[To] = asuint(Other.w);
+				}
+			}
+		}
+		Before += Has;
+	}
+	GroupMemoryBarrierWithGroupSync();
+	const uint Num = min(FoundNum, MOST_NEAR);
+	if (t < Num)
+	{
+		const uint j = FoundIs[t];
+		uint Lower = 0;
+		for (uint n = 0; n < Num; ++n)
+		{
+			Lower += FoundIs[n] < j ? 1 : 0;
+		}
+		Near[NearAt(i, Lower)] = j;
+	}
+	if (t == 0)
+	{
+		NearNum[i] = Num;
+		NearReach[i] = float(LotUnder);
+		NearWays[i] = WaysShut;
+	}
+}
+
+/** Two are next to each other for both or for neither: a pair that one of them has no room for is not among the other's. */
+[numthreads(64, 1, 1)]
+void NearBothCS(uint i : SV_DispatchThreadID)
+{
+	if (i >= Count)
+	{
+		return;
+	}
+	const float3 P = Where[i].xyz;
+	const uint Has = NearNum[i];
+	uint Kept = 0;
+	for (uint n = 0; n < Has; ++n)
+	{
+		const uint j = Near[NearAt(i, n)];
+		const float Room = NearReach[j];
+		const float3 Off = P - Where[j].xyz;
+		if (Room >= float(LOTS) || float(LotOf(i, j, dot(Off, Off) * Per * Per)) < Room)
+		{
+			if (Kept != n)
+			{
+				Near[NearAt(i, Kept)] = j;
+			}
+			++Kept;
+		}
+	}
+	if (Kept != Has)
+	{
+		NearNum[i] = Kept;
+	}
+}
+
+// ---- Sets of equations solved by conjugate gradients, the pressure's and those of how hard the liquid is to shear. A round
+// is two passes: one says what the equations make of what is left to mend, with its sums over each patch of particles (Press,
+// Hold); the other adds those up over all particles, has from them how far to go and how much of the last way to keep, and
+// goes (PressGoes, HoldGoes). Every round there may be is asked for beforehand; how many patches each works on is what the
+// round before it says, and that is none once enough has been mended.
+// A patch is so many particles that come one after the other, and lie next to each other. One in which nowhere more than
+// Rests is left to mend rests for the remaining rounds: most of a liquid is done with after a few (FSomaFluidSolver::LetsRest).
+
+#define PATCH 128
+// Per patch a round works on, over its particles: the sum of what is left times itself, over the weights; times what the equations
+// make of it; the most that is left of any particle, squared; and which patch that is. There is room for two rounds in it: this
+// one's from PatchesAt on, and from NextPatchesAt on it says which patches the next one works on. (The first of a set of equations: on all, in their order.)
+RWStructuredBuffer<float4> Partial;
+uint PatchesAt;
+uint NextPatchesAt;
+float Rests;
+// Per round, those of a frame's steps one after the other: the first of those sums, how far it goes, less how many
+// patches the next one works on (more than nothing: it is one too many, enough was mended before it), how much of the last way it keeps.
+// And after each, in a place of its own: how long its way is, squared, against what is left alone; and which it is of those that go on in steady steps (0: none).
+RWStructuredBuffer<float4> Rounds;
+// (how many groups the next round's two passes work on is in RoundArgs)
+uint RoundAt;
+uint ArgsAt;
+uint bFirstRound;
+float Enough;
+float LeastDoes;
+
+uint PatchOf(uint g)
+{
+	return bFirstRound != 0 ? g : uint(Partial[PatchesAt + g].w);
+}
+
+/** The shares of two as one: their sums, and the most that is left of either. */
+float3 SharesOf(float3 A, float3 B)
+{
+	return float3(A.xy + B.xy, max(A.z, B.z));
+}
+
+groupshared float3 Shares[PATCH];
+groupshared float3 Eighths[PATCH / 8];
+
+/** A patch's shares added up, into its place: eight by eight, and then what comes of that. (By halves the group waited for itself eight times.) */
+void SumShares(uint k, uint g, uint Patch, float3 Share)
+{
+	Shares[k] = Share;
+	GroupMemoryBarrierWithGroupSync();
+	if (k < PATCH / 8)
+	{
+		float3 Sum = Shares[8 * k];
+		[unroll] for (uint n = 1; n < 8; ++n)
+		{
+			Sum = SharesOf(Sum, Shares[8 * k + n]);
+		}
+		Eighths[k] = Sum;
+	}
+	GroupMemoryBarrierWithGroupSync();
+	if (k == 0)
+	{
+		float3 Sum = Eighths[0];
+		[unroll] for (uint n = 1; n < PATCH / 8; ++n)
+		{
+			Sum = SharesOf(Sum, Eighths[n]);
+		}
+		Partial[PatchesAt + g] = float4(Sum, float(Patch));
+	}
+}
+
+/** How many patches this round works on; and how many of them each thread of a group of 64 looks at: up to 32. */
+uint NumPatches()
+{
+	return bFirstRound != 0 ? (Count + PATCH - 1) / PATCH : uint(max(-Rounds[2 * RoundAt - 2].z, 0.f));
+}
+
+uint PatchesEach()
+{
+	return (NumPatches() + 63) / 64;
+}
+
+groupshared float3 Tops[64];
+groupshared float3 TopEighths[8];
+groupshared uint Stays[64];
+
+/** The patches' sums added up, always in the same order: each thread of a group of 64 has them all when this is done. And which of the patches go on after this round, a bit each (Stays). */
+float3 SumOfAll(uint k)
+{
+	const uint Num = NumPatches(), Each = PatchesEach();
+	float3 Sum = 0.f;
+	uint Stay = 0;
+	uint n;
+	for (n = 0; n < Each && k * Each + n < Num; ++n)
+	{
+		const float3 One = Partial[PatchesAt + k * Each + n].xyz;
+		Sum = SharesOf(Sum, One);
+		Stay |= One.z > Rests ? 1u << n : 0u;
+	}
+	Tops[k] = Sum;
+	Stays[k] = Stay;
+	GroupMemoryBarrierWithGroupSync();
+	if (k < 8)
+	{
+		Sum = Tops[8 * k];
+		[unroll] for (n = 1; n < 8; ++n)
+		{
+			Sum = SharesOf(Sum, Tops[8 * k + n]);
+		}
+		TopEighths[k] = Sum;
+	}
+	GroupMemoryBarrierWithGroupSync();
+	Sum = TopEighths[0];
+	[unroll] for (n = 1; n < 8; ++n)
+	{
+		Sum = SharesOf(Sum, TopEighths[n]);
+	}
+	return Sum;
+}
+
+/**
+ * What a round does, from the sums and the round before. Only what is a number goes on: anything else would be in every particle a round later.
+ * Way: how long the round's way is, and which it is of those in steady steps, once there is something that no pressure answers (FSomaFluidSolver::Evens).
+ */
+float4 RoundOf(float3 All, out float2 Way)
+{
+	const float4 Last = bFirstRound != 0 ? float4(1.f, 1.f, 0.f, 0.f) : Rounds[2 * RoundAt - 2];
+	const float2 LastWay = bFirstRound != 0 ? 0.f : Rounds[2 * RoundAt - 1].xy;
+	float Keeps = bFirstRound != 0 ? 0.f : All.x / Last.x;
+	const float Under = All.y - Keeps * All.x / Last.y;
+	float Go = All.x / max(Under, 1.e-20f);
+	Way.x = 1.f + Keeps * LastWay.x;
+	Way.y = LastWay.y > 0.f || (LeastDoes > 0.f && Under < LeastDoes * Way.x * All.x) ? LastWay.y + 1.f : 0.f;
+	if (Way.y > 0.f)
+	{
+		const float Went = 0.995f * Last.y;
+		Keeps = Way.y < 1.5f ? 0.f : (Way.y < 2.5f ? 0.5f : 0.25f) * Went * Went;
+		Go = 1.f / (1.005f - Keeps / Last.y);
+	}
+	const bool bGoes = IsNumber(All.x) && IsNumber(Under) && IsNumber(Go) && All.z > Enough && All.x > 1.e-20f && (Under > 1.e-20f || Way.y > 0.f);
+	return bGoes ? float4(All.x, Go, 0.f, Keeps) : float4(0.f, 0.f, 1.f, 0.f);
+}
+
+/** Writes a round down and, if it goes, says which patches the next works on and asks for it. By all the threads of one group, after SumOfAll. */
+void Tells(uint k, float4 Round, float2 Way)
+{
+	uint Before = 0, All = 0;
+	for (uint n = 0; n < 64; ++n)
+	{
+		const uint Stay = countbits(Stays[n]);
+		Before += n < k ? Stay : 0;
+		All += Stay;
+	}
+	if (Round.z <= 0.f)
+	{
+		for (uint Left = Stays[k]; Left != 0; Left &= Left - 1)
+		{
+			const uint g = k * PatchesEach() + firstbitlow(Left);
+			Partial[NextPatchesAt + Before] = float4(0.f, 0.f, 0.f, float(PatchOf(g)));
+			++Before;
+		}
+	}
+	if (k == 0)
+	{
+		Rounds[2 * RoundAt] = float4(Round.xy, Round.z > 0.f ? Round.z : -float(All), Round.w);
+		Rounds[2 * RoundAt + 1] = float4(Way, 0.f, 0.f);
+		if (Round.z <= 0.f)
+		{
+			RoundArgs[ArgsAt] = All;
+			RoundArgs[ArgsAt + 1] = 1;
+			RoundArgs[ArgsAt + 2] = 1;
+			RoundArgs[ArgsAt + 4] = 2 * All;
+			RoundArgs[ArgsAt + 5] = 1;
+			RoundArgs[ArgsAt + 6] = 1;
+		}
+	}
+}
+
+/** Which particle a thread of a round's second pass takes on (two groups of 64 to a patch); and whether its patch rests after this. */
+uint GoesAt(uint k, uint g, out bool bRests)
+{
+	const float4 Sums = Partial[PatchesAt + (g >> 1)];
+	bRests = !(Sums.z > Rests);
+	return uint(Sums.w) * PATCH + (g & 1) * 64 + k;
+}
+
+/** Adds the sums up once and tells: a pass between the two where there are many particles. (With few, every group of the second adds them up for itself, which is less than another pass between.) */
+[numthreads(64, 1, 1)]
+void SumCS(uint k : SV_GroupIndex)
+{
+	float2 Way;
+	const float4 Round = RoundOf(SumOfAll(k), Way);
+	Tells(k, Round, Way);
+}
+
+// ---- What is solid
+
+#include "SomaFluidSolids.ush"
+
+// ---- The step, pass by pass. In order:
+// SetOut (gravity, how bare each lies, the pressure's equations); Strands, where any has some; PressAsk, rounds of Press and PressGoes, PressDoes, for
+// the weight of the liquid; HoldSet and rounds of Hold and HoldGoes (its surface tension and how hard it is to shear);
+// the pressure again, for the speeds as they are then; Walk and Look; Crowded, Part, Spread and Went.
+// Where somebody is to be told what the liquid pushes them with, rounds of Leans, and Pushes.
+
+// What else it touches, in a corner or a slit: two places a particle, as TouchFaces and TouchGoing.
+RWStructuredBuffer<float4> AlsoFaces;
+RWStructuredBuffer<float4> AlsoGoing;
+// How much of what lies behind each of the solids round it counts, at the beginning of the step (WallsOf); w: how much of
+// how bare it lies is of a level surface's kind (FSomaFluidSolver::BaredFlat).
+RWStructuredBuffer<float4> WallShares;
+// The pressure at each over a step, as the last step left it and as it is worked out (x: for the weight, y: for the evened
+// speeds); and how hard it drove each in the last step, two places a particle, in the same order (w: what that pressure has
+// been of late, FSomaFluidSolver::PressedLately).
+RWStructuredBuffer<float2> PressHas;
+RWStructuredBuffer<float4> PressDrive;
+// Its equations (how much each neighbour's counts goes by how far off it is: PressWith), six places a particle. 0: which way more
+// lies round it, w: what is wanting of its volume. 1: what its own does to it through its open sides, w: how open it is.
+// 2 and 3: what turns that into a change of speed (xx, yy, zz, xy; xz, yz), then what its own counts for, and, from the
+// last of 3 on, for each solid round it: how much flows through that side, how much of that is straight, and how fast
+// the gap to it is drawn shut (PressWall).
+RWStructuredBuffer<float4> PressSet;
+// Conjugate gradients for it: what is left to mend over what its own counts for; x: that, y: the way, z: what the
+// equations make of the way; and what they make of what is left.
+RWStructuredBuffer<float> PressLeft;
+RWStructuredBuffer<float4> PressWays;
+RWStructuredBuffer<float> PressMakes;
+// And for how hard the liquid is to shear: what is left to mend, each turned round for itself (LeftOver has it as it is,
+// w: the weight of its own speed, and less than nothing for what is still in a pipe); and what turns it, two places a particle.
+RWStructuredBuffer<float4> Mended;
+RWStructuredBuffer<float4> HoldBack;
+// Which lie near each and what each of those counts for, laid out as Near is. The rounds go over these lists dozens of times
+// a step, and most of a round is waiting for what it reads: so what holds of a pair for the whole step is worked out once,
+// is read with which one it is, and leaves a single number (or a speed) to be read of the neighbour itself. All of it as
+// sixteen bits have it, which is what the rounds begin by too.
+// PressWith: in its lower 18 bits which it is (there is no room for more particles than that in the sums either: PatchesEach);
+// in the 14 above them how much its pressure counts for, which is more than nothing and goes without a sign and the last bit.
+// HoldWith: how hard the two are to shear along the line between them, as that line, as long as the root of it (x, y, z);
+// and how hard they hold each other whichever way they go.
+RWStructuredBuffer<uint> PressWith;
+RWStructuredBuffer<uint2> HoldWith;
+// Where it has moved to, before what is crowded is parted; w: whether there may be another solid there.
+RWStructuredBuffer<float4> MovedTo;
+
+// Which of the two times a step: more than nothing, for the weight.
+uint bWeight;
+
+#define WHOLE 11.f
+#define OPEN_SIDE 1.985f
+#define OPEN_ROUND 9.26f
+#define STRIP_FLAT 0.326f
+#define SLIT_GIVES 0.05f
+#define MOST_WALLS 3
+
+/** How much of what a particle feels is faced by a flat solid so far off (as a share of how far it feels): x: through it, y: how much lies there, z: how much of it straight at the solid. FSomaFluidWall. */
+float3 WallAt(float Off)
+{
+	const float Cubed = 1.f / (0.6f * 0.6f * 0.6f), Pi = 3.14159265358979f;
+	const float X = clamp(Off, 1.e-4f, 1.f), X2 = X * X, X3 = X2 * X, X7 = X3 * X3 * X;
+	return float3(Pi * Cubed * (4.f / 21.f - 0.8f * X2 + 2.f / 3.f * X3 - 2.f / 35.f * X7),
+		2.f * Pi * Cubed * (4.f / 21.f - X / 3.f + X3 / 6.f - X7 / 42.f),
+		2.f * Pi / 3.f * Cubed * (4.f / 21.f - X3 / 12.f + X3 * log(X) - 3.f / 28.f * X7));
+}
+
+/** The solids round a particle: which way each faces, w: how far off it is; and how much of what lies behind each counts (nothing: there is none, or none within reach). FSomaFluidSolver::WallsOf. */
+struct FWalls
+{
+	float4 Faces[MOST_WALLS];
+	float3 Counts;
+};
+
+FWalls WallsOf(uint i)
+{
+	FWalls Walls;
+	Walls.Faces[0] = TouchFaces[i];
+	Walls.Faces[1] = AlsoFaces[2 * i];
+	Walls.Faces[2] = AlsoFaces[2 * i + 1];
+	Walls.Counts = Walls.Faces[0].w < Far ? float3(1.f, Walls.Faces[1].w < Far ? 1.f : 0.f, Walls.Faces[2].w < Far ? 1.f : 0.f) : 0.f;
+	if (Walls.Counts.y + Walls.Counts.z > 0.f)
+	{
+		float3 Off, Of;
+		uint n;
+		[unroll] for (n = 0; n < MOST_WALLS; ++n)
+		{
+			Off[n] = max(Walls.Faces[n].w, 0.f) * Per;
+			Of[n] = WallAt(Off[n]).y / WHOLE;
+		}
+		const float3 There = Walls.Counts;
+		[unroll] for (n = 0; n < MOST_WALLS; ++n)
+		{
+			const uint A = n == 2 ? 1 : 0, B = n == 0 ? 1 : 2;
+			if (There[A] > 0.f && There[B] > 0.f)
+			{
+				const float Turns = clamp(dot(Walls.Faces[A].xyz, Walls.Faces[B].xyz), -1.f, 1.f);
+				const float Shared = max((0.5f + (Turns + Turns * Turns * Turns / 6.f) / 3.14159265358979f) * (1.f - 0.5f * (Off[A] + Off[B])), 0.f);
+				Walls.Counts[A] -= Shared * Of[B];
+				Walls.Counts[B] -= Shared * Of[A];
+			}
+		}
+	}
+	return Walls;
+}
+
+/** The share two particles have in how hard the liquid between them holds together: by their own shares and the square of how far apart they are. */
+float SharesAt(float Shares_, float Squared)
+{
+	return min(0.5f * Shares_ * SidesAt(Squared * Per * Per), 3.f * Dt / Squared);
+}
+
+/** How hard two of the liquid's particles hold each other along the line between them, over the square of how far apart they are: by how thick their liquids are and their shares in how hard those are to shear. */
+float HoldsAlong(float Mine, float Theirs, float Shares_, float Squared)
+{
+	const float Both = 2.f * Mine * Theirs / max(Mine + Theirs, 1.e-9f);
+	return Both * SharesAt(Shares_, Squared) / Squared;
+}
+
+float3 WallGoes(uint i, uint w)
+{
+	return w == 0 ? TouchGoing[i].xyz : AlsoGoing[2 * i + w - 1].xyz;
+}
+
+/** What PressWith has of four of a particle's neighbours, from the n-th on (n at most MOST_NEAR - 4): which they are, and how much the pressure of each counts for. */
+uint4 FourNear(uint i, uint n)
+{
+	const uint At = NearAt(i, n), To = NearAt(i, n + 1) - At;
+	return uint4(PressWith[At], PressWith[At + To], PressWith[At + 2 * To], PressWith[At + 3 * To]);
+}
+
+uint4 WhichNear(uint4 Four)
+{
+	return Four & 0x3ffff;
+}
+
+float4 CountsNear(uint4 Four)
+{
+	return f16tof32((Four >> 18) << 1);
+}
+
+/** Numbers as sixteen bits have them, rounded by hand and just as the processor does it (SomaFluidShort). Each chip may round f32tof16 in its own way; and a compiler may take what goes there and back again for what it was, and then what is set up here and what the rounds read are not the same numbers. */
+float4 ShortOf(float4 Is)
+{
+	return asfloat((asuint(Is) + 0x1000) & 0xffffe000);
+}
+
+// ---- What acts on it from outside
+
+#include "SomaFluidPull.ush"
+
+// ---- The strands of what springs back
+
+#include "SomaFluidStrands.ush"
+
+[numthreads(64, 1, 1)]
+void SetOutCS(uint i : SV_DispatchThreadID)
+{
+	if (i >= Count)
+	{
+		return;
+	}
+	const float Own = Spacing;
+	const float4 At = AtNow[i];
+	const uint What = asuint(Going[i].w);
+	// (its speed is given in a pipe, and where it is frozen solid)
+	const bool bPipe = At.w < 0.f, bGiven = bPipe || SetIn(What);
+	const FWalls Walls = WallsOf(i);
+	float Sum = 0.f, Lies = 0.f, Spans = 0.f;
+	float3 Round = 0.f, Straight = 0.f, Cross = 0.f, Long = 0.f, LongCross = 0.f, Between = 0.f;
+	float4 Shut[8];
+	const uint Ways = NearWays[i];
+	uint n;
+	[unroll] for (n = 0; n < 8; ++n)
+	{
+		Shut[n] = float4((Ways >> (4 * n)) & 1, (Ways >> (4 * n + 1)) & 1, (Ways >> (4 * n + 2)) & 1, (Ways >> (4 * n + 3)) & 1);
+	}
+	const uint Has = NearNum[i];
+	for (uint k = 0; k < Has; ++k)
+	{
+		const uint Place = NearAt(i, k), j = Near[Place];
+		const float4 Other = AtNow[j];
+		const float3 Off = Other.xyz - At.xyz;
+		const float Length = max(length(Off), 1.e-4f), Q = Length * Per, With = SidesAt(Q * Q);
+		// (how much its pressure counts for. What is still in a pipe goes as it is sent whatever the pressure, and that is the air's there: nothing. And through what is set nothing goes, so there it says nothing: as at a wall)
+		const bool bSet = SetIn(asuint(Going[j].w));
+		const uint Short = f32tof16(ShortOf(With / max(Length, 0.5f * Own)).x) >> 1;
+		const float Over = f16tof32(Short << 1);
+		PressWith[Place] = (bSet || Other.w < 0.f ? 0 : Short << 18) | j;
+		const float3 Way = Off / Length;
+		Sum += bSet ? 0.f : Over;
+		Lies += With;
+		Round += Way * With;
+		Spans += With * Length;
+		Straight += Way * Way * With;
+		Cross += Way.xxy * Way.yzz * With;
+		Long += Off * Off * With;
+		LongCross += Off.xxy * Off.yzz * With;
+		const float Near01 = saturate((1.f - Q) * 10.f);
+		[unroll] for (n = 0; n < 8; ++n)
+		{
+			const float4 Along = Way.x * WaysOut[n] + Way.y * WaysOut[n + 8] + Way.z * WaysOut[n + 16];
+			Shut[n] = max(Shut[n], saturate((Along - 0.574f) * 4.08f) * Near01);
+		}
+		Between = max(Between, saturate((-float3(dot(Way, Walls.Faces[0].xyz), dot(Way, Walls.Faces[1].xyz), dot(Way, Walls.Faces[2].xyz)) - 0.574f) * 4.08f));
+	}
+	// How bare it lies.
+	float Flat, Bared, Rises;
+	uint w;
+	{
+		float Covers = Lies;
+		float3 Leans = Round;
+		[unroll] for (w = 0; w < MOST_WALLS; ++w)
+		{
+			if (Walls.Counts[w] > 0.f)
+			{
+				const float Truly = max(Walls.Faces[w].w, 0.f) * Per;
+				const float3 Wall = WallAt(Truly <= 0.3f ? Truly : 0.3f + (Truly - 0.3f) * Eased(0.6f, 0.85f, Truly));
+				Covers += Wall.y * Walls.Counts[w];
+				Leans -= Walls.Faces[w].xyz * (Wall.x * Walls.Counts[w]);
+			}
+		}
+		const float Side = length(Leans);
+		Flat = STRIP_FLAT * Side / OPEN_SIDE;
+		Bared = min(Flat + saturate((WHOLE - Covers - 2.f * Side) / OPEN_ROUND), 1.f);
+		// (and how fast the last step left it going out that way)
+		Rises = Side > 1.e-3f ? -dot(Going[i].xyz, Leans) / Side : 0.f;
+	}
+	WallShares[i] = float4(Walls.Counts, Flat);
+	// Gravity; and what its share in how hard the liquid is to shear is measured by.
+	const float3 Speed = bGiven ? Going[i].xyz + Gravity * (bPipe ? max(At.w + Dt, 0.f) : 0.f) : ActsOn(At.xyz, Going[i].xyz, KindIn(What));
+	const float Moment = max(Long.x + Long.y + Long.z, 1.e-9f), Lined = (dot(Long, Long) + 2.f * dot(LongCross, LongCross)) / (Moment * Moment);
+	WasGoing[i] = float4(Speed, Bared);
+	Evened[i] = float4(bGiven ? Speed : Speed + AtMost(Sheared[i].xyz, Lays), 6.f * Dt / (Moment * clamp(1.2f * Lined - 0.2f, 0.2f, 1.f)));
+	// The pressure's equations.
+	if (bGiven)
+	{
+		[unroll] for (n = 0; n < 6; ++n)
+		{
+			PressSet[6 * i + n] = float4(0.f, 0.f, n == 3 ? 1.f : 0.f, 0.f);
+		}
+		PressHas[i] = 0.f;
+		PressDrive[2 * i] = 0.f;
+		PressDrive[2 * i + 1] = 0.f;
+		return;
+	}
+	{
+		// (begun from where the pressure is going: FSomaFluidSolver::PressSets)
+		const float2 Is = PressHas[i] * PressLonger, Late = float2(PressDrive[2 * i].w, PressDrive[2 * i + 1].w) * PressLonger, Lately = Late + (Is - Late) * (1.f / 3.f);
+		const float Most = 0.5f * Own * length(Gravity) * Dt;
+		PressHas[i] = Is + clamp(0.5f * (Is - Lately), -Most, Most);
+		PressDrive[2 * i].w = Lately.x;
+		PressDrive[2 * i + 1].w = Lately.y;
+	}
+	float3 Air = WHOLE / 3.f - Straight, AirCross = -Cross, Through = 0.f, Plain = 0.f, Shuts = 0.f, Nearby = 0.f;
+	const float Mends = 0.2f / Dt, Loose = saturate((1.05f - Crowding[i].y) * 5.f);
+	[unroll] for (w = 0; w < MOST_WALLS; ++w)
+	{
+		if (Walls.Counts[w] > 0.f)
+		{
+			const float3 Faces = Walls.Faces[w].xyz;
+			// (what a solid has swallowed is taken to lie at its surface: FSomaFluidSolver::PressSets)
+			const float Part = Walls.Counts[w], Truly = max(Walls.Faces[w].w, 0.f) * Per;
+			const float Taken = Truly <= 0.3f ? Truly : 0.3f + (Truly - 0.3f) * max(Between[w], Eased(0.6f, 0.85f, Truly));
+			const float3 Wall = WallAt(Taken) * Part;
+			const float Level = 0.5f * (Wall.y - Wall.z);
+			Shuts[w] = (Truly - Taken) * Far * Mends * Loose;
+			Nearby[w] = Part * saturate(2.f - 2.f * Taken);
+			Through[w] = Wall.x;
+			Plain[w] = Wall.z;
+			Lies += Wall.y;
+			Round -= Faces * Wall.x;
+			Straight += Faces * Faces * Wall.z;
+			Cross += Faces.xxy * Faces.yzz * Wall.z;
+			Air += Faces * Faces * (Level - Wall.z) - Level;
+			AirCross += Faces.xxy * Faces.yzz * (Level - Wall.z);
+			[unroll] for (n = 0; n < 8; ++n)
+			{
+				const float4 Into = -(Faces.x * WaysOut[n] + Faces.y * WaysOut[n + 8] + Faces.z * WaysOut[n + 16]);
+				Shut[n] = max(Shut[n], saturate((Into - Taken) * 6.67f));
+			}
+		}
+	}
+	float Leaves = 32.f;
+	[unroll] for (n = 0; n < 8; ++n)
+	{
+		Leaves -= dot(Shut[n], 1.f);
+	}
+	// (how far two of them that face each other shut it in, and what such a slit gives: see PressSets)
+	const float3 Facing = -float3(dot(Walls.Faces[0].xyz, Walls.Faces[1].xyz) * Nearby.x * Nearby.y, dot(Walls.Faces[0].xyz, Walls.Faces[2].xyz) * Nearby.x * Nearby.z, dot(Walls.Faces[1].xyz, Walls.Faces[2].xyz) * Nearby.y * Nearby.z);
+	const float Gives = SLIT_GIVES * WHOLE * max(max(Facing.x, Facing.y), max(Facing.z, 0.f));
+	// (what the air has of its sides is never less than nothing: see PressSets)
+	Air += max(Lies - WHOLE, 0.f) / 3.f;
+	if (bStrands != 0)
+	{
+		StrandsNow[2 * i] = float4(0.f, 0.f, 0.f, LooseAt(Lies, Leaves));
+	}
+	const float Wants = WHOLE - Lies, Side = length(Round), Open = Eased(0.02f, 0.1f, Leaves / 32.f), Free = Eased(0.5f * Own, 0.9f * Own, Walls.Faces[0].w);
+	// (how far from its middle the air begins: where the surface will be at the step's end)
+	const float AirFrom = 0.5f * Own + clamp(Rises * Dt, -0.02f * Own, 0.02f * Own);
+	const float Weighs = max(Sum + Open * (Side + 0.8f * Free * max(Wants - 2.f * Side, 0.f)) / AirFrom, 0.02f * WHOLE / Own) + Gives / Own;
+	float3 AirDoes = 0.f;
+	if (Open > 0.f)
+	{
+		AirDoes = SymTimes(Air, AirCross, Round) * (Open / (AirFrom * max(max(Side, 0.5f * Free * Wants), 1.e-3f)));
+		Straight += Air * Open;
+		Cross += AirCross * Open;
+	}
+	Straight += Gives;
+	SymTurned(Straight, Cross, 1.e-3f);
+	PressSet[6 * i] = float4(Round * (1.f - Open), (1.f - Open) * clamp(Wants / WHOLE, -0.4f, 0.4f) * Mends * Spans / 6.f);
+	PressSet[6 * i + 1] = float4(AirDoes, Open);
+	PressSet[6 * i + 2] = float4(Straight, Cross.x);
+	PressSet[6 * i + 3] = float4(Cross.yz, Weighs, Through.x);
+	PressSet[6 * i + 4] = float4(Through.yz, Plain.xy);
+	PressSet[6 * i + 5] = float4(Plain.z, Shuts);
+}
+
+float PressOf(uint i)
+{
+	return bWeight != 0 ? PressHas[i].x : PressHas[i].y;
+}
+
+float3 SpeedOf(uint i)
+{
+	return bWeight != 0 ? WasGoing[i].xyz : Evened[i].xyz;
+}
+
+/** What is asked of the pressure, by how the speeds are, less what the last step's already does. */
+[numthreads(64, 1, 1)]
+void PressAskCS(uint i : SV_DispatchThreadID)
+{
+	if (i >= Count)
+	{
+		return;
+	}
+	if (bWeight == 0)
+	{
+		// (what the evening out did, before the pressure is worked out again: kept for the next step to begin from)
+		Sheared[i] = float4(Evened[i].xyz - WasGoing[i].xyz, Sheared[i].w);
+	}
+	const float4 At = AtNow[i];
+	if (At.w < 0.f || SetIn(asuint(Going[i].w)))
+	{
+		PressLeft[i] = 0.f;
+		PressWays[i] = float4(-1.f, 0.f, 0.f, 0.f);
+		return;
+	}
+	const float4 Leans = PressSet[6 * i];
+	const float3 Mine = SpeedOf(i);
+	float Leaves = bWeight != 0 ? 0.f : Leans.w, Has = 0.f;
+	const uint Num = NearNum[i];
+	for (uint First = 0; First < Num; First += NEAR_AT_ONCE)
+	{
+		uint j[NEAR_AT_ONCE];
+		float4 Other[NEAR_AT_ONCE];
+		float3 Speeds[NEAR_AT_ONCE];
+		float Presses[NEAR_AT_ONCE], Way[NEAR_AT_ONCE];
+		const uint4 Four = FourNear(i, First);
+		const float4 Over = CountsNear(Four);
+		EACH_OF_NEAR(a)
+		{
+			j[a] = First + a < Num ? WhichNear(Four)[a] : i;
+		}
+		EACH_OF_NEAR(b)
+		{
+			Other[b] = AtNow[j[b]];
+			Speeds[b] = SpeedOf(j[b]);
+			Presses[b] = PressOf(j[b]);
+			// (halfway to another it goes as the two do on average; at what is set, as that does)
+			Way[b] = SetIn(asuint(Going[j[b]].w)) ? 1.f : 0.5f;
+		}
+		EACH_OF_NEAR(k)
+		{
+			if (First + k < Num)
+			{
+				const float3 Off = Other[k].xyz - At.xyz;
+				const float Length = max(length(Off), 1.e-4f), Q = Length * Per;
+				Leaves += Way[k] * SidesAt(Q * Q) / Length * dot(Speeds[k] - Mine, Off);
+				Has += Presses[k] * Over[k];
+			}
+		}
+	}
+	const float4 Three = PressSet[6 * i + 3], Four = PressSet[6 * i + 4], Five = PressSet[6 * i + 5];
+	const float3 Through = float3(Three.w, Four.xy), Shuts = bWeight != 0 ? 0.f : Five.yzw, Counts = WallShares[i].xyz;
+	[unroll] for (uint w = 0; w < MOST_WALLS; ++w)
+	{
+		if (Counts[w] > 0.f)
+		{
+			const float3 Faces = w == 0 ? TouchFaces[i].xyz : AlsoFaces[2 * i + w - 1].xyz;
+			Leaves += Through[w] * (dot(Mine - WallGoes(i, w), Faces) + Shuts[w]);
+		}
+	}
+	const float Weighs = Three.z;
+	const float Left = dot(PressDrive[2 * i + (bWeight != 0 ? 0 : 1)].xyz, Leans.xyz) * Dt - Leaves - (PressOf(i) * Weighs - Has);
+	PressLeft[i] = Left / Weighs;
+	PressWays[i] = float4(Weighs, 0.f, 0.f, 0.f);
+}
+
+[numthreads(PATCH, 1, 1)]
+void PressCS(uint k : SV_GroupIndex, uint g : SV_GroupID)
+{
+	const uint Patch = PatchOf(g), i = Patch * PATCH + k;
+	float3 Share = 0.f;
+	if (i < Count)
+	{
+		// (less than nothing: in a pipe, and with nothing to mend)
+		const float Mine = PressLeft[i], Weighs = PressWays[i].x, Left = Mine * Weighs;
+		const uint Has = Weighs < 0.f ? 0 : NearNum[i];
+		float Sum = Left;
+		// (which the next ones are is asked for together with what is wanted of the last: else each turn waits twice)
+		uint4 Next = FourNear(i, 0);
+		for (uint First = 0; First < Has; First += 4)
+		{
+			const uint4 Four = select(First + uint4(0, 1, 2, 3) < Has, Next, i), j = WhichNear(Four);
+			const float4 Theirs = float4(PressLeft[j.x], PressLeft[j.y], PressLeft[j.z], PressLeft[j.w]);
+			Next = FourNear(i, min(First + 4, MOST_NEAR - 4));
+			Sum -= dot(Theirs, CountsNear(Four));
+		}
+		PressMakes[i] = Sum;
+		Share = float3(Left * Mine, Sum * Mine, abs(Left));
+	}
+	SumShares(k, g, Patch, Share);
+}
+
+void PressBy(uint k, uint g, float4 Round)
+{
+	bool bRests;
+	const uint i = GoesAt(k, g, bRests);
+	if (i >= Count || Round.z > 0.f)
+	{
+		return;
+	}
+	const float4 Ways = PressWays[i];
+	const float Way = PressLeft[i] + Ways.y * Round.w, Makes = PressMakes[i] + Ways.z * Round.w;
+	PressWays[i] = float4(Ways.x, Way, Makes, 0.f);
+	PressHas[i] += bWeight != 0 ? float2(Way * Round.y, 0.f) : float2(0.f, Way * Round.y);
+	PressLeft[i] = bRests ? 0.f : PressLeft[i] - Makes * (Round.y / Ways.x);
+}
+
+[numthreads(64, 1, 1)]
+void PressGoesCS(uint k : SV_GroupIndex, uint g : SV_GroupID)
+{
+	float2 Way;
+	const float4 Round = RoundOf(SumOfAll(k), Way);
+	if (g == 0)
+	{
+		Tells(k, Round, Way);
+	}
+	PressBy(k, g, Round);
+}
+
+[numthreads(64, 1, 1)]
+void PressToldCS(uint k : SV_GroupIndex, uint g : SV_GroupID)
+{
+	PressBy(k, g, Rounds[2 * RoundAt]);
+}
+
+/** What the pressure does to each one's speed. */
+[numthreads(64, 1, 1)]
+void PressDoesCS(uint i : SV_DispatchThreadID)
+{
+	if (i >= Count)
+	{
+		return;
+	}
+	const float4 At = AtNow[i];
+	const uint Which = 2 * i + (bWeight != 0 ? 0 : 1);
+	if (At.w < 0.f || SetIn(asuint(Going[i].w)))
+	{
+		PressDrive[Which] = 0.f;
+		return;
+	}
+	const float Mine = PressOf(i);
+	const float3 Speed = SpeedOf(i);
+	float3 Does = PressSet[6 * i + 1].xyz * -Mine;
+	const uint Has = NearNum[i];
+	for (uint First = 0; First < Has; First += NEAR_AT_ONCE)
+	{
+		uint j[NEAR_AT_ONCE];
+		float3 Other[NEAR_AT_ONCE], Speeds[NEAR_AT_ONCE];
+		float Presses[NEAR_AT_ONCE];
+		bool bSet[NEAR_AT_ONCE];
+		EACH_OF_NEAR(a)
+		{
+			j[a] = Near[NearAt(i, min(First + a, Has - 1))];
+		}
+		EACH_OF_NEAR(b)
+		{
+			Other[b] = AtNow[j[b]].xyz;
+			Presses[b] = PressOf(j[b]);
+			Speeds[b] = SpeedOf(j[b]);
+			bSet[b] = SetIn(asuint(Going[j[b]].w));
+		}
+		EACH_OF_NEAR(k)
+		{
+			if (First + k < Has)
+			{
+				const float3 Off = Other[k] - At.xyz;
+				const float Length = max(length(Off), 1.e-4f), Q = Length * Per, With = SidesAt(Q * Q);
+				// (at what is set as at a wall: whatever the pressure is, it goes no further into that)
+				Does -= Off * (bSet[k] ? With * dot(Speed - Speeds[k], Off) / (Length * Length) : With * (Presses[k] - Mine) / (Length * max(Length, 0.5f * Spacing)));
+			}
+		}
+	}
+	const float4 Two = PressSet[6 * i + 2], Three = PressSet[6 * i + 3], Four = PressSet[6 * i + 4], Five = PressSet[6 * i + 5];
+	const float3 Plain = float3(Four.zw, Five.x), Shuts = bWeight != 0 ? 0.f : Five.yzw, Counts = WallShares[i].xyz;
+	[unroll] for (uint w = 0; w < MOST_WALLS; ++w)
+	{
+		if (Counts[w] > 0.f)
+		{
+			const float3 Faces = w == 0 ? TouchFaces[i].xyz : AlsoFaces[2 * i + w - 1].xyz;
+			Does -= Faces * (Plain[w] * (dot(Speed - WallGoes(i, w), Faces) + Shuts[w]));
+		}
+	}
+	const float3 Shift = SymTimes(Two.xyz, float3(Two.w, Three.xy), Does);
+	PressDrive[Which].xyz = Shift / Dt;
+	// (and no faster than any of it goes, whatever the pressure says)
+	if (bWeight != 0)
+	{
+		Evened[i] += float4(Shift, 0.f);
+		WasGoing[i].xyz = AtMost(WasGoing[i].xyz + Shift, TopSpeed);
+	}
+	else
+	{
+		Evened[i].xyz = AtMost(Evened[i].xyz + Shift, TopSpeed);
+	}
+}
+
+/** The surface tension, how hard the liquid is to shear, and what of a solid holds it: one set of equations for all the speeds at the step's end. */
+[numthreads(64, 1, 1)]
+void HoldSetCS(uint i : SV_DispatchThreadID)
+{
+	if (i >= Count)
+	{
+		return;
+	}
+	const float Own = Spacing, Mass = Own * Own * Own, Strip = 109.f * Dt * sqrt(3.14159265358979f);
+	const float4 At = AtNow[i], Was = WasGoing[i], Begins = Evened[i], Shares_ = WallShares[i];
+	const uint Has = NearNum[i];
+	WayNow[i] = 0.f;
+	WayDoes[i] = 0.f;
+	if (At.w < 0.f || SetIn(asuint(Going[i].w)))
+	{
+		// (its speed is given: those round it are evened out against that, and it is not)
+		LeftOver[i] = float4(0.f, 0.f, 0.f, -1.f);
+		Mended[i] = 0.f;
+		HoldBack[2 * i] = float4(1.f, 1.f, 1.f, 0.f);
+		HoldBack[2 * i + 1] = 0.f;
+		return;
+	}
+	const FSomaFluidStuffHere Stuff = StuffOf(Going[i]);
+	const float Hard = ThickOf(Going[i], Stuff.Viscosity);
+	const float Bare = Was.w, Flat = Shares_.w;
+	const bool bOn = TouchFaces[i].w < 0.95f * Own;
+	float3 Pulls = 0.f, Straight = 0.f, Cross = 0.f, Differs = 0.f;
+	float Weight = 1.f, Held = 0.f;
+	// (what its strands pull it with, by how far they are drawn; and what of how hard they hold is only that all that lies round it turns)
+	float3 Drawn = 0.f, Turning = 0.f;
+	for (uint k = 0; k < Has; ++k)
+	{
+		const uint Place = NearAt(i, k), j = Near[Place];
+		const float3 Off = AtNow[j].xyz - At.xyz;
+		const float4 Theirs = Evened[j];
+		const float4 TheirGoes = Going[j];
+		const FSomaFluidStuffHere TheirStuff = StuffOf(TheirGoes);
+		const float Raw = dot(Off, Off);
+		float Across = 0.f;
+		if (Bare > 0.f && Raw < 1.96f * Own * Own && Raw > 1.e-10f)
+		{
+			const float TheirBare = WasGoing[j].w, Joins = Eased(0.f, 0.25f, min(Bare, TheirBare));
+			if (Joins > 0.f && !(bOn && TouchFaces[j].w < 0.95f * Own))
+			{
+				const float Length = sqrt(Raw), Eases = 1.f - Eased(1.15f * Own, 1.4f * Own, Length), TheirFlat = WallShares[j].w;
+				const float HalfRound = sqrt(Mass / max(Length, 0.5f * Own));
+				const float Wide = Joins * (0.5f * (Flat + TheirFlat) * Length + max(Bare - Flat, TheirBare - TheirFlat) * HalfRound);
+				const float Draws = 0.5f * (Stuff.Coheres + TheirStuff.Coheres) * Wide * Eases / Mass;
+				Pulls += Off * (Draws / Length);
+				Across = Draws * Strip * Dt / max(Length, 0.5f * Own);
+			}
+		}
+		const float Squared = max(Raw, 1.e-6f);
+		// (x: along the line between the two, over its length squared; y: every way)
+		float2 Both = float2(HoldsAlong(Hard, ThickOf(TheirGoes, TheirStuff.Viscosity), Begins.w + Theirs.w, Squared), Across + 0.03f / RestCrowd * CountsAt(Squared * Per * Per));
+		if (bStrands != 0)
+		{
+			Both += StrandsBetween(i, j, Off, Squared, SharesAt(Begins.w + Theirs.w, Squared), Drawn, Turning);
+		}
+		// (what the rounds go by is what they begin by: as sixteen bits have it)
+		const float4 Holds = ShortOf(clamp(float4(Off * sqrt(Both.x), Both.y), -65504.f, 65504.f));
+		const uint4 Short = f32tof16(Holds);
+		HoldWith[Place] = Short.xz | (Short.yw << 16);
+		const float3 Line = Holds.xyz, Apart = Begins.xyz - Theirs.xyz;
+		const float Every = Holds.w;
+		Weight += Every;
+		Straight += Line * Line;
+		Cross += Line.xxy * Line.yzz;
+		Differs += Line * dot(Apart, Line) + Apart * Every;
+	}
+	float3 Asked = Was.xyz;
+	const float Thick = clamp(Sheared[i].w, 0.158f * Own, Own);
+	[unroll] for (uint w = 0; w < MOST_WALLS; ++w)
+	{
+		if (Shares_[w] > 0.f)
+		{
+			const float4 Faces = w == 0 ? TouchFaces[i] : AlsoFaces[2 * i + w - 1];
+			const float Grips = saturate((1.25f * Own - Faces.w) / (0.6f * Own));
+			float With = Hard * 3.f * Dt / (Thick * Thick) * Grips;
+			if (bStrands != 0)
+			{
+				With += StrandsAtSolid(i, Stuff, Faces.xyz, Thick, Grips, Drawn);
+			}
+			Asked += WallGoes(i, w) * With;
+			Held += With;
+			const float Length = max(Faces.w, 0.f) + 0.5f * Own;
+			if (Bare > 0.f && Length < 1.4f * Own)
+			{
+				const float Eases = 1.f - Eased(1.15f * Own, 1.4f * Own, Length);
+				Pulls -= Faces.xyz * (Stuff.Coheres * min(2.f * Stuff.Clings, 1.f) * Bare * Eases * sqrt(Mass / max(Length, 0.5f * Own)) / Mass);
+			}
+		}
+	}
+	if (bStrands != 0)
+	{
+		Asked += Drawn * Dt - Turning * (StepWas > 0.f ? 2.f / StepWas : 0.f);
+	}
+	Weight += Held;
+	SymTurnedWith(Weight, Straight, Cross);
+	// (what is asked, less what the equations make of the speeds they begin from: by how those differ from one particle to
+	// the next, so that a large speed they all have does not cost it its last digits)
+	const float3 Left = Asked + Pulls * Strip - Begins.xyz * (1.f + Held) - Differs;
+	LeftOver[i] = float4(Left, Weight);
+	Mended[i] = float4(SymTimes(Straight, Cross, Left), 0.f);
+	HoldBack[2 * i] = float4(Straight, Cross.x);
+	HoldBack[2 * i + 1] = float4(Cross.yz, 0.f, 0.f);
+}
+
+[numthreads(PATCH, 1, 1)]
+void HoldCS(uint k : SV_GroupIndex, uint g : SV_GroupID)
+{
+	const uint Patch = PatchOf(g), i = Patch * PATCH + k;
+	float3 Share = 0.f;
+	if (i < Count)
+	{
+		const float4 Left = LeftOver[i];
+		const float3 Mine = Mended[i].xyz;
+		const uint Has = Left.w < 0.f ? 0 : NearNum[i];
+		float3 Sum = Mine * Left.w;
+		// (which the next ones are, and what holds it to them, is asked for together with the last ones' speeds)
+		uint4 Next = FourNear(i, 0);
+		uint2 With[NEAR_AT_ONCE];
+		EACH_OF_NEAR(a)
+		{
+			With[a] = HoldWith[NearAt(i, a)];
+		}
+		for (uint First = 0; First < Has; First += NEAR_AT_ONCE)
+		{
+			const bool4 bThere = First + uint4(0, 1, 2, 3) < Has;
+			const uint4 j = select(bThere, WhichNear(Next), i);
+			const uint Then = min(First + NEAR_AT_ONCE, MOST_NEAR - NEAR_AT_ONCE);
+			float3 Theirs[NEAR_AT_ONCE];
+			uint2 Short[NEAR_AT_ONCE];
+			EACH_OF_NEAR(b)
+			{
+				Theirs[b] = Mended[j[b]].xyz;
+				Short[b] = bThere[b] ? With[b] : 0;
+			}
+			Next = FourNear(i, Then);
+			EACH_OF_NEAR(c)
+			{
+				With[c] = HoldWith[NearAt(i, Then + c)];
+			}
+			EACH_OF_NEAR(n)
+			{
+				const float4 Holds = f16tof32(uint4(Short[n].x & 0xffff, Short[n].x >> 16, Short[n].y & 0xffff, Short[n].y >> 16));
+				Sum += Holds.xyz * dot(Mine - Theirs[n], Holds.xyz) - Theirs[n] * Holds.w;
+			}
+		}
+		LeftDoes[i] = float4(Sum, 0.f);
+		Share = float3(dot(Left.xyz, Mine), dot(Sum, Mine), dot(Left.xyz, Left.xyz));
+	}
+	SumShares(k, g, Patch, Share);
+}
+
+void HoldBy(uint k, uint g, float4 Round)
+{
+	bool bRests;
+	const uint i = GoesAt(k, g, bRests);
+	if (i >= Count || Round.z > 0.f)
+	{
+		return;
+	}
+	const float3 Way = Mended[i].xyz + WayNow[i].xyz * Round.w, Does = LeftDoes[i].xyz + WayDoes[i].xyz * Round.w;
+	const float4 Was = LeftOver[i], Back = HoldBack[2 * i], More = HoldBack[2 * i + 1];
+	const float3 Left = Was.xyz - Does * Round.y;
+	WayNow[i] = float4(Way, 0.f);
+	WayDoes[i] = float4(Does, 0.f);
+	Evened[i] += float4(Way * Round.y, 0.f);
+	LeftOver[i] = float4(Left, Was.w);
+	Mended[i] = float4(bRests ? 0.f : SymTimes(Back.xyz, float3(Back.w, More.xy), Left), 0.f);
+}
+
+[numthreads(64, 1, 1)]
+void HoldGoesCS(uint k : SV_GroupIndex, uint g : SV_GroupID)
+{
+	float2 Way;
+	const float4 Round = RoundOf(SumOfAll(k), Way);
+	if (g == 0)
+	{
+		Tells(k, Round, Way);
+	}
+	HoldBy(k, g, Round);
+}
+
+[numthreads(64, 1, 1)]
+void HoldToldCS(uint k : SV_GroupIndex, uint g : SV_GroupID)
+{
+	HoldBy(k, g, Rounds[2 * RoundAt]);
+}
+
+// How far what is in each block of two by two by two cells goes over the step, in 1024ths of a centimetre: two places a block, the least of it along each
+// axis and then the most (nothing in it: the least is more than the most). Each block has its own: the first that nobody had, from where its number points to
+// on, and by steps that are its own too; the w of the first says whose it is (0: nobody's). (While several shared a place, and were twice as wide, more than
+// half of what falls in a stream looked round it for others: on its way past a dozen of them one was nearly always somebody else's as well, and what falls
+// faster further down goes unevenly over seven centimetres.)
+RWStructuredBuffer<int4> WaysRound;
+uint WaysMask;
+#define WAYS_FINE 1024.f
+#define WAYS_NONE 0x7fffffff
+// (there are twice as many places as particles at the least: one block in four thousand million finds none in so many tries)
+#define WAYS_TRIES 32
+
+struct FWaysPlace
+{
+	uint At;
+	uint Step;
+	int Whose;
+};
+
+FWaysPlace WaysOf(int3 Block)
+{
+	uint H = (uint(Block.x) * 73856093u) ^ (uint(Block.y) * 19349663u) ^ (uint(Block.z) * 83492791u);
+	H ^= H >> 15;
+	H *= 0x846ca68bu;
+	H ^= H >> 13;
+	uint W = (uint(Block.x) * 0x9E3779B1u) ^ (uint(Block.y) * 0x85EBCA77u) ^ (uint(Block.z) * 0xC2B2AE3Du);
+	W ^= W >> 16;
+	W *= 0x7FEB352Du;
+	W ^= W >> 15;
+	FWaysPlace Is;
+	Is.At = H & WaysMask;
+	Is.Step = (W >> 7) | 1;
+	Is.Whose = int(W & 0x3fffffffu) + 1;
+	return Is;
+}
+
+[numthreads(64, 1, 1)]
+void WaysClearCS(uint n : SV_DispatchThreadID)
+{
+	if (n == 0)
+	{
+		NoneListed(CrammedAt + 8);
+	}
+	if (n > WaysMask)
+	{
+		return;
+	}
+	WaysRound[2 * n] = int4(WAYS_NONE, WAYS_NONE, WAYS_NONE, 0);
+	WaysRound[2 * n + 1] = int4(-WAYS_NONE, -WAYS_NONE, -WAYS_NONE, 0);
+}
+
+/** How far one goes over the step, not told what is solid: by itself, and with what it lies on. */
+float3 GoesOn(uint j)
+{
+	return (Evened[j].xyz - Carried[j].xyz) * Dt + CarriedOn[j].xyz * (LeftFrom - LeftTo);
+}
+
+[numthreads(64, 1, 1)]
+void WaysRoundCS(uint k : SV_DispatchThreadID)
+{
+	if (k >= Count)
+	{
+		return;
+	}
+	const float4 One = BucketAt[k];
+	const float3 Theirs = clamp(GoesOn(asuint(One.w)) * WAYS_FINE, -1.e8f, 1.e8f);
+	const int3 Least = int3(floor(Theirs)), Most = int3(ceil(Theirs));
+	FWaysPlace Place = WaysOf(CellAt(One.xyz) >> 1);
+	for (uint n = 0; n < WAYS_TRIES; ++n)
+	{
+		int Has = WaysRound[2 * Place.At].w;
+		if (Has == 0)
+		{
+			InterlockedCompareExchange(WaysRound[2 * Place.At].w, 0, Place.Whose, Has);
+		}
+		if (Has == 0 || Has == Place.Whose)
+		{
+			break;
+		}
+		Place.At = (Place.At + Place.Step) & WaysMask;
+	}
+	InterlockedMin(WaysRound[2 * Place.At].x, Least.x);
+	InterlockedMin(WaysRound[2 * Place.At].y, Least.y);
+	InterlockedMin(WaysRound[2 * Place.At].z, Least.z);
+	InterlockedMax(WaysRound[2 * Place.At + 1].x, Most.x);
+	InterlockedMax(WaysRound[2 * Place.At + 1].y, Most.y);
+	InterlockedMax(WaysRound[2 * Place.At + 1].z, Most.z);
+}
+
+/** Whether anything round a place may be met at all: nothing is that goes along with what comes there to within a quarter of a particle's width over the step (MeetsOn). A stream that falls all together asks no more than this. */
+bool MayMeet(float3 About, float3 Way)
+{
+	const int3 Middle = CellAt(About), From = (Middle - 1) >> 1, To = (Middle + 1) >> 1;
+	const float Along = 0.249f * Spacing;
+	// (two by two by two blocks: all their first places read together, and a further one only where that is another's)
+	FWaysPlace Place[8];
+	int4 Least[8], Most[8];
+	uint n;
+	[unroll] for (n = 0; n < 8; ++n)
+	{
+		Place[n] = WaysOf(int3((n & 1) != 0 ? To.x : From.x, (n & 2) != 0 ? To.y : From.y, (n & 4) != 0 ? To.z : From.z));
+	}
+	[unroll] for (n = 0; n < 8; ++n)
+	{
+		Least[n] = WaysRound[2 * Place[n].At];
+		Most[n] = WaysRound[2 * Place[n].At + 1];
+	}
+	bool bMay = false;
+	[unroll] for (n = 0; n < 8; ++n)
+	{
+		for (uint Tried = 1; Tried < WAYS_TRIES && Least[n].w != Place[n].Whose && Least[n].w != 0; ++Tried)
+		{
+			Place[n].At = (Place[n].At + Place[n].Step) & WaysMask;
+			Least[n] = WaysRound[2 * Place[n].At];
+			Most[n] = WaysRound[2 * Place[n].At + 1];
+		}
+		const float3 Apart = max(abs(Way - float3(Least[n].xyz) / WAYS_FINE), abs(Way - float3(Most[n].xyz) / WAYS_FINE));
+		bMay = bMay || (Least[n].w == Place[n].Whose && dot(Apart, Apart) > Along * Along);
+	}
+	return bMay;
+}
+
+// (as many threads as the chip has go side by side: in a spray thousands may meet others, and with 64 to each those took half as long again)
+#define WALK_THREADS 32
+groupshared uint MetWhen;
+groupshared uint MetOrder;
+groupshared uint MetIs;
+
+// A last hair of a way, in shares of a particle's width, goes with the bit before it: left out, it was missing from every step of whatever went a little more
+// than a whole number of widths in each, which braked that to just that number.
+#define WAY_HAIR 0.01f
+
+/** How far into the step a bit of a straight way ends that begins so far into it: no longer than a particle is wide (Walks). */
+float EndsAt(uint Hop, float Since, float Long)
+{
+	const float Rests = Long * (1.f - Since);
+	return Hop >= 23 || Rests <= (1.f + WAY_HAIR) * Spacing ? 1.f : Since + (1.f - Since) * (Spacing / Rests);
+}
+
+/**
+ * The first of the others that one meets on its way from a place it is at so far into the step (0 to 1), as long as it goes straight on, each taken to go on
+ * as it goes: how far into the step the two are as far apart as particles lie that touch (past 1: none). Not one it is next to already, nor one it only
+ * passes. For each bit of the way, from Hop on, those count that were round its end as the step began. (All as it is itself: Ahead of where it is, and
+ * without what it is taken along With.) All threads of a group ask for the same one together: each has one of the 27 cells round the end of a bit, another
+ * at each, leaves out what was round the end of the bit before, and all are told the same. (Asked bit by bit, with all of them waiting for each other five
+ * times at each, one that went a dozen bits had the chip wait for a hundred reads one after the other.)
+ */
+float MeetsOn(uint t, uint i, float3 From, float3 Way, float Since, uint Hop, float3 Ahead, float3 With, out uint Met)
+{
+	const float Own = Spacing, Touching = 0.85f * Own, Long = length(Way);
+	// (what was found before has been read by all of them)
+	GroupMemoryBarrierWithGroupSync();
+	if (t == 0)
+	{
+		MetWhen = asuint(2.f);
+		MetOrder = NOTHING;
+		MetIs = NOTHING;
+	}
+	GroupMemoryBarrierWithGroupSync();
+	float First = 2.f, Begins = Since;
+	uint Order = NOTHING, Is = NOTHING;
+	int3 Last = 0;
+	for (uint k = Hop; k < 24 && Begins < 1.f && t < 27; ++k)
+	{
+		if (k > Hop && Long * (1.f - Begins) < WAY_HAIR * Own)
+		{
+			break;
+		}
+		const float Ends = EndsAt(k, Begins, Long);
+		const int3 Middle = CellAt(From + Way * (Ends - Since) - Ahead), Cell = Middle + CellRound((t + 9 * k) % 27);
+		if (k == Hop || any(abs(Cell - Last) > 1))
+		{
+			const uint Bucket = BucketOf(Cell), Starts = BucketStart[Bucket], Has = BucketCount[Bucket];
+			for (uint n = 0; n < Has; n += AT_ONCE)
+			{
+				float4 Other[AT_ONCE];
+				float3 Goes[AT_ONCE];
+				uint m;
+				[unroll] for (m = 0; m < AT_ONCE; ++m)
+				{
+					Other[m] = BucketAt[Starts + min(n + m, Has - 1)];
+				}
+				[unroll] for (m = 0; m < AT_ONCE; ++m)
+				{
+					Goes[m] = GoesOn(asuint(Other[m].w)) - With;
+				}
+				[unroll] for (m = 0; m < AT_ONCE; ++m)
+				{
+					const uint j = asuint(Other[m].w);
+					// (what is in another cell only shares a bucket with this one)
+					if (n + m >= Has || j == i || any(CellAt(Other[m].xyz) != Cell))
+					{
+						continue;
+					}
+					const float3 Off = From - (Other[m].xyz + Ahead) - Goes[m] * Since, Gains = Way - Goes[m];
+					const float Closes = -dot(Off, Gains), Fast = dot(Gains, Gains), Root = Closes * Closes - Fast * (dot(Off, Off) - Touching * Touching);
+					// (from as far off as that only about when, for two that just touch in passing)
+					if (Fast < 1.e-8f || Root <= -1.e-4f * Closes * Closes)
+					{
+						continue;
+					}
+					const float About = Since + (Closes - sqrt(max(Root, 0.f))) / Fast;
+					if (About < Since - 1.e-3f || About > min(First, 1.f) + 1.e-3f)
+					{
+						continue;
+					}
+					// (in which bit of the way that is, and from where that begins, to the last figure as the processor has it: of two that it meets at the same time the one is taken that comes out sooner by a hair)
+					uint Bit = Hop + min(uint(max((About - Since) * Long / Own - 2.f * WAY_HAIR, 0.f)), 23 - Hop);
+					float3 Stands = From;
+					float Then = Since;
+					for (uint b = Hop; b < Bit; ++b)
+					{
+						const float Next = EndsAt(b, Then, Long);
+						Stands += Way * (Next - Then);
+						Then = Next;
+					}
+					float When = 2.f;
+					int3 In = 2;
+					for (uint Tried = 0; Tried < 2 && When > 1.f && Bit < 24 && Then < 1.f; ++Tried, ++Bit)
+					{
+						const float3 By = Stands - (Other[m].xyz + Ahead) - Goes[m] * Then;
+						const float Next = EndsAt(Bit, Then, Long), Parted = dot(By, By), Nears = -dot(By, Gains), Left = Nears * Nears - Fast * (Parted - Touching * Touching);
+						const float Is = Then + (Nears - sqrt(max(Left, 0.f))) / Fast;
+						Stands += Way * (Next - Then);
+						if (Parted > Touching * Touching && Nears >= 0.25f * Own * sqrt(Parted) && Left > 0.f && Is <= Next)
+						{
+							When = Is;
+							In = Cell - CellAt(Stands - Ahead);
+						}
+						Then = Next;
+					}
+					// (and whether it was round the end of that bit)
+					if (When > min(First, 1.f) || any(abs(In) > 1))
+					{
+						continue;
+					}
+					const uint Comes = uint(In.x + 1 + 3 * (In.y + 1) + 9 * (In.z + 1)) * 65536 + min(n + m, 65535);
+					if (When < First || (When == First && Comes < Order))
+					{
+						First = When;
+						Order = Comes;
+						Is = j;
+					}
+				}
+			}
+		}
+		Last = Middle;
+		Begins = Ends;
+	}
+	// (the first of what each of them has found; of two at the same time the one that comes first in the cells. None of these is less than nothing, and such numbers are in the same order as their bits)
+	InterlockedMin(MetWhen, asuint(First));
+	GroupMemoryBarrierWithGroupSync();
+	if (asuint(First) == MetWhen)
+	{
+		InterlockedMin(MetOrder, Order);
+	}
+	GroupMemoryBarrierWithGroupSync();
+	if (Order != NOTHING && asuint(First) == MetWhen && Order == MetOrder)
+	{
+		MetIs = Is;
+	}
+	GroupMemoryBarrierWithGroupSync();
+	Met = MetIs;
+	return asfloat(MetWhen);
+}
+
+/**
+ * Each goes its way, in bits no longer than it is wide: out of what is solid as soon as it comes to it and on along that, and on with the first of the others it
+ * meets. Gone by one thread as long as there is nothing it may meet; false as soon as there is, and nothing has been written: a group of threads then goes it
+ * from the beginning (bTogether), all of them the same way, and one of them writes. (A jet that strikes at 570 cm/s has each of some dozens go ten such bits and
+ * look round it at each. The other 26,000 were done in a twentieth of the time that took.)
+ */
+bool Walks(uint i, const bool bTogether, uint t)
+{
+	const float Own = Spacing, Stand = 0.45f * Own;
+	const float4 At = AtNow[i];
+	const float3 Speed = Evened[i].xyz;
+	if (At.w < 0.f)
+	{
+		// (straight on, with nothing in its way; and by as much as it falls once it is out)
+		const float Out = max(At.w + Dt, 0.f);
+		const FTouch None = NoTouch();
+		const float3 Goes = At.xyz + Speed * Dt - Gravity * (Out * (Dt - Out));
+		NextTo[i] = float4(Goes, 0.f);
+		MovedTo[i] = float4(Goes, 0.f);
+		TouchFaces[i] = float4(None.Faces, None.Distance);
+		TouchGoing[i] = float4(None.Going, asfloat(None.Solid));
+		TouchPart[i] = None.Element;
+		return true;
+	}
+	const FSomaFluidStuffHere Stuff = StuffOf(Going[i]);
+	// (what is set stays where it is, whatever comes at it. Only what is solid next to it is looked for: it is drawn by that)
+	const bool bSet = SetIn(asuint(Going[i].w));
+	const float3 Rides = Carried[i].xyz, Move = (Speed - Rides) * Dt, Ahead = CarriedOn[i].xyz * LeftFrom, With = CarriedOn[i].xyz * (LeftFrom - LeftTo);
+	const float Stiff = 3.f * ThickOf(Going[i], Stuff.Viscosity) * Dt / (Own * Own);
+	FTouch Touch = NoTouch();
+	float3 Here = At.xyz + Ahead, Way = Move, Kept = 0.f;
+	float Since = 0.f;
+	bool bMeets = dot(Move, Move) > 0.25f * Own * Own, bAsked = false;
+	float First = 2.f;
+	uint Meets = NOTHING;
+	for (uint Hop = 0; Hop < 24 && Since < 1.f; ++Hop)
+	{
+		const float Rests = length(Way) * (1.f - Since);
+		if (Hop > 0 && Rests < WAY_HAIR * Own)
+		{
+			break;
+		}
+		float Until = Hop == 23 || Rests <= (1.f + WAY_HAIR) * Own ? 1.f : Since + (1.f - Since) * (Own / Rests);
+		float3 To = Here + Way * (Until - Since);
+		uint Met = NOTHING;
+		if (bMeets && !bTogether && MayMeet(To - Ahead, Way + With))
+		{
+			return false;
+		}
+		if (bMeets && bTogether)
+		{
+			// (asked once for all of the way, as long as that goes straight on)
+			if (!bAsked)
+			{
+				First = MeetsOn(t, i, Here, Way, Since, Hop, Ahead, With, Meets);
+				bAsked = true;
+			}
+			if (First <= Until)
+			{
+				Met = Meets;
+				Until = max(First, Since);
+				To = Here + Way * (Until - Since);
+			}
+		}
+		Touch = NearestSolid(To, Here);
+		if (Touch.Solid != NOTHING && Touch.Distance < Stand && !bSet)
+		{
+			const float Out = Stand - Touch.Distance, Into = min(dot(Way - (Touch.Going - Rides) * Dt, Touch.Faces), 0.f);
+			To += Touch.Faces * Out;
+			Touch.Distance = Stand;
+			Way -= Touch.Faces * Into;
+			// (what runs along it goes straight on)
+			bAsked = bAsked && Out - Into < 1.e-4f * Own;
+		}
+		Here = To;
+		Since = Until;
+		if (Met != NOTHING)
+		{
+			// (it goes on with the one it has met, no nearer to it, and past it as far as the liquid lets it. How fast it
+			// is is none of this: that it keeps.)
+			const float3 Theirs = GoesOn(Met) - With, Apart = Here - (AtNow[Met].xyz + Ahead) - Theirs * Since;
+			const float ApartSquared = dot(Apart, Apart);
+			const float3 Between = ApartSquared > 1.e-12f ? Apart / sqrt(ApartSquared) : float3(0.f, 0.f, 1.f);
+			float3 Past = Way - Theirs;
+			Past = (Past - Between * min(dot(Past, Between), 0.f)) / (1.f + Stiff);
+			Kept = (Way - Theirs - Past) * (1.f - Since);
+			Way = Theirs + Past;
+			bMeets = false;
+		}
+	}
+	const float4 Had = TouchFaces[i], HadGoing = TouchGoing[i];
+	if (Had.w < Far && Touch.Solid != NOTHING && !bSet)
+	{
+		// (what runs along a bent solid keeps to it, as far as the suction under it holds)
+		const float To = max(Had.w + dot(Speed - HadGoing.xyz, Had.xyz) * Dt, Stand);
+		if (Touch.Distance > To)
+		{
+			const float Thick = max(Sheared[i].w, 0.158f * Own), Bends = min(Touch.Distance - To, 2.f * 109.f * Stuff.Coheres * (Dt / Thick) * (Dt / Thick));
+			Here -= Touch.Faces * Bends;
+			Touch.Distance -= Bends;
+		}
+	}
+	if (t == 0)
+	{
+		const float3 Ends = Here - CarriedOn[i].xyz * LeftTo;
+		NextTo[i] = float4(Ends, 0.f);
+		MovedTo[i] = float4(Ends + Kept, Touch.Solid != NOTHING && Touch.bMore ? 1.f : 0.f);
+		TouchFaces[i] = float4(Touch.Faces, Touch.Distance);
+		TouchGoing[i] = float4(Touch.Going, asfloat(Touch.Solid));
+		TouchPart[i] = Touch.Element;
+	}
+	return true;
+}
+
+[numthreads(64, 1, 1)]
+void WalkCS(uint i : SV_DispatchThreadID)
+{
+	if (i < Count && !Walks(i, false, 0))
+	{
+		Lists(CrammedAt + 8, LIST_MEETS, i);
+	}
+}
+
+[numthreads(WALK_THREADS, 1, 1)]
+void WalkMeetsCS(uint3 g : SV_GroupID, uint t : SV_GroupIndex)
+{
+	const uint i = Listed(LIST_MEETS, g);
+	if (i != NOTHING)
+	{
+		Walks(i, true, t);
+	}
+}
+
+/** What else is solid round it, where there may be more than one: FSomaFluidSolver::LooksRound. */
+[numthreads(64, 1, 1)]
+void LookCS(uint i : SV_DispatchThreadID)
+{
+	if (i >= Count)
+	{
+		return;
+	}
+	FTouch One = NoTouch(), Two = NoTouch();
+	if (MovedTo[i].w > 0.f)
+	{
+		const float3 P = NextFrom[i].xyz + CarriedOn[i].xyz * LeftTo;
+		const float4 Had = TouchFaces[i];
+		One = AnotherSolid(P, Had, Had, 1);
+		if (One.Solid != NOTHING)
+		{
+			Two = AnotherSolid(P, Had, float4(One.Faces, One.Distance), 2);
+		}
+	}
+	AlsoFaces[2 * i] = float4(One.Faces, One.Distance);
+	AlsoFaces[2 * i + 1] = float4(Two.Faces, Two.Distance);
+	AlsoGoing[2 * i] = float4(One.Going, asfloat(One.Solid));
+	AlsoGoing[2 * i + 1] = float4(Two.Going, asfloat(Two.Solid));
+}
+
+/** How crowded each lies where it has come to, and how hard that pushes. */
+[numthreads(64, 1, 1)]
+void CrowdedCS(uint i : SV_DispatchThreadID)
+{
+	if (i >= Count)
+	{
+		return;
+	}
+	if (InPipe(i))
+	{
+		Crowding[i] = float2(0.f, 1.f);
+		return;
+	}
+	const float Steep = 9.143f * Per / RestCrowd;
+	const float3 P = NextFrom[i].xyz;
+	float Crowd = 1.f, Squares = 0.f;
+	float3 Sum = 0.f;
+	const uint Has = NearNum[i];
+	for (uint First = 0; First < Has; First += NEAR_AT_ONCE)
+	{
+		uint j[NEAR_AT_ONCE];
+		float3 Other[NEAR_AT_ONCE];
+		EACH_OF_NEAR(a)
+		{
+			j[a] = Near[NearAt(i, min(First + a, Has - 1))];
+		}
+		EACH_OF_NEAR(b)
+		{
+			Other[b] = NextFrom[j[b]].xyz;
+		}
+		EACH_OF_NEAR(k)
+		{
+			if (First + k < Has)
+			{
+				const float3 Off = P - Other[k];
+				const float Squared = dot(Off, Off);
+				Crowd += CountsAt(Squared * Per * Per);
+				if (Squared > 1.e-10f)
+				{
+					const float Length = sqrt(Squared), Lies = max(1.f - Length * Per, 0.f), Slope = Steep * Lies * Lies;
+					Sum += Off * (Slope / Length);
+					Squares += Slope * Slope;
+				}
+			}
+		}
+	}
+	const FWalls Walls = WallsOf(i);
+	[unroll] for (uint w = 0; w < MOST_WALLS; ++w)
+	{
+		if (Walls.Counts[w] > 0.f)
+		{
+			Crowd += 0.5f * (RestCrowd - 1.f) * Walls.Counts[w] * pow(max(1.f - max(Walls.Faces[w].w, 0.f) * Per, 0.f), 2.5f);
+		}
+	}
+	const float Is = Crowd / RestCrowd, Too = Is - 1.f;
+	// (what is set doesn't give way, and says so by more than nothing: whoever is crowded against it makes room for both)
+	Crowding[i] = float2(SetIn(asuint(Going[i].w)) ? 1.f : Too > 0.f ? -Too / (Squares + dot(Sum, Sum) + 0.6f * Steep * Steep) : 0.f, Is);
+}
+
+/** Moves one by so much, and out of all the solids it touches; how far off each is then is kept with them. FSomaFluidSolver::KeepsOut. */
+void KeepsOut(uint i, float3 By)
+{
+	if (Crowding[i].x > 0.f)
+	{
+		// (it is set: it stays, also where something solid has come into it)
+		NextTo[i] = NextFrom[i];
+		return;
+	}
+	const float Stand = 0.45f * Spacing;
+	const float4 One = TouchFaces[i], Two = AlsoFaces[2 * i], Three = AlsoFaces[2 * i + 1];
+	const bool bOne = One.w < 1.e8f, bTwo = Two.w < 1.e8f, bThree = Three.w < 1.e8f;
+	float3 Goes = By;
+	for (uint Times = bOne && (bTwo || bThree) ? 3 : 1; Times > 0; --Times)
+	{
+		Goes += bOne ? One.xyz * max(Stand - (One.w + dot(Goes, One.xyz)), 0.f) : 0.f;
+		Goes += bTwo ? Two.xyz * max(Stand - (Two.w + dot(Goes, Two.xyz)), 0.f) : 0.f;
+		Goes += bThree ? Three.xyz * max(Stand - (Three.w + dot(Goes, Three.xyz)), 0.f) : 0.f;
+	}
+	NextTo[i] = float4(NextFrom[i].xyz + Goes, 0.f);
+	if (bOne)
+	{
+		TouchFaces[i] = float4(One.xyz, One.w + dot(Goes, One.xyz));
+	}
+	if (bTwo)
+	{
+		AlsoFaces[2 * i] = float4(Two.xyz, Two.w + dot(Goes, Two.xyz));
+	}
+	if (bThree)
+	{
+		AlsoFaces[2 * i + 1] = float4(Three.xyz, Three.w + dot(Goes, Three.xyz));
+	}
+}
+
+/** What is crowded is parted. */
+[numthreads(64, 1, 1)]
+void PartCS(uint i : SV_DispatchThreadID)
+{
+	if (i >= Count)
+	{
+		return;
+	}
+	const float Own = Spacing, Steep = 9.143f * Per / RestCrowd, ApartAt = 1.f / CountsAt(0.09f);
+	const float3 P = NextFrom[i].xyz;
+	float3 Moves = 0.f;
+	const float Pushes = Crowding[i].x;
+	if (!InPipe(i) && Pushes <= 0.f)
+	{
+		const uint Has = NearNum[i];
+		for (uint First = 0; First < Has; First += NEAR_AT_ONCE)
+		{
+			uint j[NEAR_AT_ONCE];
+			float3 Other[NEAR_AT_ONCE];
+			float Push[NEAR_AT_ONCE];
+			EACH_OF_NEAR(a)
+			{
+				j[a] = Near[NearAt(i, min(First + a, Has - 1))];
+			}
+			EACH_OF_NEAR(b)
+			{
+				Other[b] = NextFrom[j[b]].xyz;
+				Push[b] = Crowding[j[b]].x;
+			}
+			EACH_OF_NEAR(k)
+			{
+				const float3 Off = P - Other[k];
+				const float Squared = dot(Off, Off);
+				if (First + k < Has && Squared > 1.e-10f)
+				{
+					const float Length = sqrt(Squared), Lies = max(1.f - Length * Per, 0.f), Slope = Steep * Lies * Lies;
+					float Close = CountsAt(Squared * Per * Per) * ApartAt;
+					Close *= Close;
+					Moves -= Off * (Slope / Length * (Pushes + (Push[k] > 0.f ? Pushes : Push[k]) - 0.05f / (Steep * Steep) * Close * Close));
+				}
+			}
+		}
+		Moves = AtMost(Moves, 0.5f * Own);
+	}
+	KeepsOut(i, Moves);
+}
+
+/** Where the liquid is drawn out its particles are spread evenly again: FSomaFluidSolver::Spreads. */
+[numthreads(64, 1, 1)]
+void SpreadCS(uint i : SV_DispatchThreadID)
+{
+	if (i >= Count)
+	{
+		return;
+	}
+	float3 Goes = 0.f;
+	if (!InPipe(i) && Crowding[i].x <= 0.f)
+	{
+		const float Own = Spacing, Whole = 3.14159265358979f / 30.f * (Far / Own) * (Far / Own) * (Far / Own);
+		const float3 P = NextFrom[i].xyz, Mine = Evened[i].xyz;
+		float3 Pushes = 0.f, Round = 0.f;
+		float Draws = 0.f, Spans = 1.e-9f;
+		const uint Has = NearNum[i];
+		for (uint First = 0; First < Has; First += NEAR_AT_ONCE)
+		{
+			uint j[NEAR_AT_ONCE];
+			float3 Other[NEAR_AT_ONCE], Speeds[NEAR_AT_ONCE];
+			EACH_OF_NEAR(a)
+			{
+				j[a] = Near[NearAt(i, min(First + a, Has - 1))];
+			}
+			EACH_OF_NEAR(b)
+			{
+				Other[b] = NextFrom[j[b]].xyz;
+				Speeds[b] = Evened[j[b]].xyz;
+			}
+			EACH_OF_NEAR(k)
+			{
+				const float3 Off = Other[k] - P;
+				const float Squared = dot(Off, Off), Length = max(sqrt(Squared), 1.e-4f), Q = Length * Per;
+				if (First + k < Has && Q < 1.f)
+				{
+					const float3 Way = Off / Length;
+					const float Counts = CountsAt(Q * Q), Drawn = dot(Speeds[k] - Mine, Way);
+					Pushes -= Way * ((1.f - Q) * (1.f - Q));
+					Round += Way * SidesAt(Q * Q);
+					Draws += Counts * Drawn * Drawn;
+					Spans += Counts * Squared;
+				}
+			}
+		}
+		const FWalls Walls = WallsOf(i);
+		[unroll] for (uint w = 0; w < MOST_WALLS; ++w)
+		{
+			if (Walls.Counts[w] > 0.f)
+			{
+				const float X = saturate(Walls.Faces[w].w * Per), X2 = X * X;
+				Pushes += Walls.Faces[w].xyz * (30.f * Whole * Walls.Counts[w] * (1.f / 30.f - X2 / 3.f + X2 * X * 2.f / 3.f - X2 * X2 * 0.5f + X2 * X2 * X * 2.f / 15.f));
+				Round -= Walls.Faces[w].xyz * (WallAt(X).x * Walls.Counts[w]);
+			}
+		}
+		Goes = Pushes * (6.f * sqrt(5.f * Draws / Spans) * Dt * Own / Whole);
+		const float Side = length(Round);
+		if (Side > 1.e-3f)
+		{
+			Goes -= Round * (dot(Goes, Round) * PressSet[6 * i + 1].w / (Side * Side));
+		}
+		Goes = AtMost(Goes, 0.1f * Own);
+	}
+	KeepsOut(i, Goes);
+}
+
+// ---- What a body is pushed with
+
+#include "SomaFluidPush.ush"
+
+/** How each has moved is its speed. */
+[numthreads(64, 1, 1)]
+void WentCS(uint i : SV_DispatchThreadID)
+{
+	if (i >= Count)
+	{
+		return;
+	}
+	const float Own = Spacing, Stand = 0.45f * Own;
+	const float4 At = AtNow[i], Rides = Carried[i];
+	const uint What = asuint(Going[i].w), Kind = KindIn(What);
+	const bool bSet = SetIn(What);
+	if (At.w < 0.f || bSet)
+	{
+		if (NumPushed != 0)
+		{
+			// (what is still in a pipe has lost nothing to anybody, nor has what is set)
+			Lost[2 * i] = Lost[2 * i + 1] = 0.f;
+		}
+		Going[i] = float4(Evened[i].xyz, asfloat(What));
+		// (what is set lies still for as long as it is so)
+		Carried[i] = float4(Rides.xyz, bSet ? Rides.w + Dt : 0.f);
+		if (bStrands != 0)
+		{
+			// (as fast as it comes out; and it has no hold on what is out already. What is set holds nothing by its strands)
+			Ran[i] = float4((NextFrom[i].xyz - At.xyz) / Dt, Stuffs[Kind].Springs > 0.f && !bSet ? Strands[3 * i + 1].z : 0.f);
+		}
+		AtNow[i] = float4(NextFrom[i].xyz, At.w + Dt);
+		return;
+	}
+	const FWalls Walls = WallsOf(i);
+	const float4 Faces = Walls.Faces[0];
+	const float3 Solid = TouchGoing[i].xyz, From = At.xyz + CarriedOn[i].xyz * (LeftFrom - LeftTo);
+	const bool bTouches = Touches(i);
+	float3 Ends = From + AtMost(NextFrom[i].xyz - From, TopSpeed * Dt), Speed = (MovedTo[i].xyz - From) / Dt + Rides.xyz;
+	if (bTouches && Faces.w <= Stand + 0.15f * Own)
+	{
+		const FSomaFluidStuffHere Stuff = Stuffs[Kind];
+		const float3 Past = Speed - Solid;
+		float Away = dot(Past, Faces.xyz);
+		float3 Along = Past - Faces.xyz * Away;
+		const float Pace = length(Along), Has = float(NearNum[i]);
+		if (Pace > 1.e-4f)
+		{
+			const float Lone = saturate(1.f - (Has - 2.f) / 6.f), Shallow = 1.f / (1.f + Has);
+			const float Kept = max(Pace / (1.f + (Stuff.Drags * Shallow * Shallow + Rubs * (0.3f + 0.7f * Shallow) * Pace) * Dt) - Stuff.Pins * Lone * Dt, 0.f);
+			Ends -= Along * ((1.f - Kept / Pace) * Dt);
+			Along *= Kept / Pace;
+		}
+		const float Came = dot(Evened[i].xyz - Solid, Faces.xyz);
+		Away = clamp(Away, 0.f, max(Came, 0.f) + (1.f - Stuff.Stays) * (0.25f * max(-Came, 0.f) + 30.f));
+		Speed = Solid + Along + Faces.xyz * Away;
+		// (nor into any of the others it lies on)
+		[unroll] for (uint w = 1; w < MOST_WALLS; ++w)
+		{
+			if (Walls.Counts[w] > 0.f && Walls.Faces[w].w <= Stand + 0.15f * Own)
+			{
+				Speed -= Walls.Faces[w].xyz * min(dot(Speed - WallGoes(i, w), Walls.Faces[w].xyz), 0.f);
+			}
+		}
+	}
+	if (NumPushed != 0)
+	{
+		Loses(i, At.xyz, Ends - At.xyz, Ends, Speed);
+	}
+	const float3 Slides = Speed - Solid;
+	const bool bLies = bTouches && Faces.w <= 0.95f * Own && dot(Slides, Slides) < 4.f;
+	Going[i] = float4(Speed, asfloat(What));
+	Carried[i] = float4(Rides.xyz, bLies ? Rides.w + Dt : 0.f);
+	if (bStrands != 0)
+	{
+		const float3 Went = (Ends - At.xyz) / Dt;
+		Ran[i] = float4(Went, StrandsSlide(i, Stuffs[Kind], Went, Walls, Sheared[i].w));
+	}
+	AtNow[i] = float4(Ends, At.w + Dt);
+}

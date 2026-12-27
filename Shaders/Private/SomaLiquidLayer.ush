@@ -1,0 +1,57 @@
+// A layer of liquid on a mesh, as deep at each place as a map over the mesh's pattern says (M_SomaLiquidLayer, ESomaLiquidSurface::Layer).
+#pragma once
+
+/**
+ * How deep it is at a place of the pattern (x, cm), and by how much that goes up along and across the whole of the pattern (yz, cm). From the sixteen places of the map round it, by cubics that go over
+ * into each other evenly, how it slopes too: a map with a place every two centimetres shows no corners and no grid in what it glistens with.
+ * Size: how many places the map has. The first lies at 0 of the pattern, and the last at 1.
+ */
+float3 SomaLiquidLayerAt(Texture2D Map, float2 Size, float2 Pattern)
+{
+	const float2 Last = max(Size - 1.0, 1.0);
+	const float2 P = saturate(Pattern) * Last;
+	const float2 I = floor(P);
+	const float2 F = P - I, G = 1.0 - F;
+	const float2 W[4] = { G * G * G / 6.0, (4.0 + F * F * (3.0 * F - 6.0)) / 6.0, (4.0 + G * G * (3.0 * G - 6.0)) / 6.0, F * F * F / 6.0 };
+	const float2 D[4] = { -0.5 * G * G, F * (1.5 * F - 2.0), G * (2.0 - 1.5 * G), 0.5 * F * F };
+	float3 Sum = 0.0;
+	for (int b = 0; b < 4; ++b)
+	{
+		for (int a = 0; a < 4; ++a)
+		{
+			const int2 At = int2(clamp(I + float2(a - 1, b - 1), 0.0, Last));
+			const float Is = Map.Load(int3(At, 0)).r;
+			Sum += Is * float3(W[a].x * W[b].y, D[a].x * W[b].y, W[a].x * D[b].y);
+		}
+	}
+	return float3(Sum.x, Sum.yz * Last);
+}
+
+/**
+ * How far its skin stands over what it lies on where it is so deep (x, cm), and how fast that goes up with how deep it is (y). A liquid does not thin out to nothing at its edge: it ends there in a round
+ * rim, as a drop does, and that is what catches the light. Edge: there is none of it to be seen where it is less deep than that. Round: how much of a rim it has (cm).
+ */
+float2 SomaLiquidLayerRise(float Deep, float Edge, float Round)
+{
+	const float In = max(Deep - Edge, 0.0);
+	const float Up = sqrt(In * (In + 2.0 * Round));
+	return float2(Up, (In + Round) / max(Up, 0.02));
+}
+
+/**
+ * Which way its skin faces at a point of the picture. Seen: SomaLiquidLayerAt there; Faces: the way the mesh faces; At: where the point is, and Pattern: where in the pattern, both of which are asked how they
+ * go on from one point of the picture to the next.
+ */
+float3 SomaLiquidLayerFaces(float3 Seen, float Edge, float Round, float3 Faces, float3 At, float2 Pattern)
+{
+	const float3 N = normalize(Faces);
+	const float2 Slopes = Seen.yz * SomaLiquidLayerRise(Seen.x, Edge, Round).y;
+	const float3 Ax = DDX(At), Ay = DDY(At);
+	const float2 Ux = DDX(Pattern), Uy = DDY(Pattern);
+	const float3 Rx = cross(Ay, N), Ry = cross(N, Ax);
+	const float Area = dot(Ax, Rx);
+	float3 Up = (dot(Slopes, Ux) * Rx + dot(Slopes, Uy) * Ry) * ((Area < 0.0 ? -1.0 : 1.0) / max(abs(Area), 1.e-8));
+	// (no steeper than some seventy degrees: past that there is no more of it to be seen than its outline)
+	Up *= min(1.0, 2.7 / max(length(Up), 0.001));
+	return normalize(N - Up);
+}

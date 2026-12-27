@@ -1,0 +1,126 @@
+/**
+ * The light that a pool glows with, where that lies deep in it and is seen through its surface (M_SomaLiquidPool; SomaLiquidLooksCommandlet.cpp) and in the drops that fly before that (M_SomaLiquidLoose), and the small ripples that run over a pool all the time, however still it lies.
+ *
+ * Those are seven waves, each with a way and a length of its own, and each as fast as its length has it (the longer the faster). So they cross ever anew, and no moment of them is like another. They are worked out for the points of the picture
+ * alone: the game knows nothing of them, and they cost it nothing.
+ *
+ * Light that comes through such a surface is bent by it: drawn together where that bulges, as by a lens, and spread where it is hollow. A little way on the light of all those lenses has run together to bright lines, in a net, with
+ * dark fields between them, as on the floor of a pool in the sun. How bright it is at a place is one over how much larger a small piece of the surface has become there.
+ */
+#pragma once
+
+/** So far behind the surface such a net is looked at (cm), so steep one of the small ripples is at the most, and so much brighter than through a flat surface it gets anywhere. */
+static const float SomaRippleFar = 18.0;
+static const float SomaRippleSteep = 0.045;
+static const float SomaRippleMost = 6.0;
+
+/** How much light water bends as it goes in (one over 1.33); so far slantwise it goes on in it at the most (of 1); so much of the light in its depth is that of the liquid itself, before whatever is in it; and the net down there is that of so many times as many ripples as run over the surface, so many times as far apart, and shoved about by so much of that, for on the floor of a pool no two meshes of it are alike. */
+static const float SomaDepthBends = 0.752;
+static const float SomaDepthLeast = 0.25;
+static const float SomaDepthOwn = 0.12;
+static const float SomaDepthNet = 8.0;
+static const float SomaDepthNetWide = 1.7;
+static const float SomaDepthNetWinds = 0.45;
+/** So large does that light look in a drop before the pool, against how large it is seen through the surface: a drop has it from all of that surface at once, whichever way each piece of that bends it. */
+static const float SomaDropSees = 1.5;
+
+/**
+ * Where: the pool's texture coordinates (m); When: s; Much: how much of the small ripples there is (0: none); Wide: how far apart they are (cm). Gives how steep they are there, along each of the two texture coordinates, and how bright the light is
+ * that has come through them (1: as through a flat surface).
+ */
+float3 SomaRipplesAt(float2 Where, float When, float Much, float Wide)
+{
+	static const float2 Ways[7] = { float2(0.939, 0.343), float2(0.121, 0.993), float2(-0.882, 0.472), float2(-0.918, -0.397), float2(0.038, -0.999), float2(0.806, -0.592), float2(0.582, 0.813) };
+	static const float Long[7] = { 1.0, 1.31, 0.83, 1.13, 0.71, 0.94, 1.57 };
+	float2 Slopes = 0.0;
+	float3 Bends = 0.0;
+	BRANCH
+	if (Much > 0.0)
+	{
+		UNROLL
+		for (int n = 0; n < 7; ++n)
+		{
+			const float K = 6.2831853 / (max(Wide, 1.0) * Long[n]);
+			float S, C;
+			sincos(100.0 * K * dot(Ways[n], Where) - 9.0 * sqrt(K) * When + 1.7 * float(n), S, C);
+			Slopes += C * Ways[n];
+			Bends -= S * K * float3(Ways[n] * Ways[n], Ways[n].x * Ways[n].y);
+		}
+		Slopes *= SomaRippleSteep * Much;
+		Bends *= SomaRippleSteep * Much * SomaRippleFar;
+	}
+	const float Larger = abs((1.0 + Bends.x) * (1.0 + Bends.y) - Bends.z * Bends.z);
+	return float3(Slopes, 1.0 / max(Larger, 1.0 / SomaRippleMost));
+}
+
+/**
+ * What is seen at a place on a pool's surface of a light that lies deep in it: as in a pool at night with its lamps on. It is brightest in the middle and dark toward the pool's walls, with a net of bright lines on it, and it is seen as the surface bends it there: every wave and
+ * hollow shifts and stretches it, and whoever is in the pool stands dark before it.
+ *
+ * Here, Faces, Looks: the place, which way the surface faces there and the way to the eye, in the pool's own space (cm; X: out of it, Y: aside, Z: up; the last two 1 long). Opens: half of how wide its opening is, and how high it is (cm). Deep: so far behind its level the
+ * light lies (cm). Behind: so far behind the surface something is seen there (cm). Bulge: how far the surface bulges there (what its two bends come to, 1/cm; less than 0: it is hollow). When, Much, Wide: as for the ripples, whose slopes there are Slopes.
+ *
+ * Gives how bright that is (1: in the middle, through a flat surface), and how much further the light has come through the liquid than straight out of it (0: no further; 1: twice as far).
+ */
+float2 SomaDepthAt(float3 Here, float3 Faces, float3 Looks, float2 Opens, float Deep, float Behind, float Bulge, float When, float Much, float Wide, float2 Slopes)
+{
+	const float3 Goes = -normalize(Looks);
+	// (what faces away from the eye is seen as if it faced it)
+	float3 N = normalize(normalize(Faces) - float3(0.0, Slopes));
+	N = dot(N, Goes) > 0.0 ? -N : N;
+	const float Straight = clamp(-dot(N, Goes), 0.02, 1.0);
+	const float3 In = Goes * SomaDepthBends + N * (SomaDepthBends * Straight - sqrt(1.0 - SomaDepthBends * SomaDepthBends * (1.0 - Straight * Straight)));
+	const float Far = max(Deep + Here.x, 2.0) / max(-In.x, SomaDepthLeast);
+	const float3 At = Here + In * Far;
+	const float2 Off = abs(float2(At.y / max(Opens.x, 1.0), 2.0 * At.z / max(Opens.y, 1.0) - 1.0));
+	const float2 Edge = 1.0 - smoothstep(0.65, 1.35, Off);
+	const float2 Winds = sin(float2(0.047 * At.z + 0.021 * At.y + 0.29 * When, 0.039 * At.y - 0.027 * At.z - 0.23 * When)) + 0.6 * sin(float2(0.083 * At.y - 0.052 * At.z - 0.37 * When, 0.071 * At.z + 0.064 * At.y + 0.31 * When));
+	const float Lit = exp(-1.2 * dot(Off, Off)) * Edge.x * Edge.y * SomaRipplesAt(0.01 * (At.yz + SomaDepthNetWinds * SomaDepthNetWide * Wide * Winds), 0.8 * When + 3.0, SomaDepthNet * Much, SomaDepthNetWide * Wide).z;
+	const float Open = saturate(Behind / Far);
+	// (and what bulges draws the light together, by a little: rings of a millimetre, which shift next to nothing, are seen by that)
+	const float Own = 3.5 * SomaRippleFar * Bulge;
+	return float2((Lit * Open * Open * (3.0 - 2.0 * Open) + SomaDepthOwn * Open) * exp(0.3 * Own / sqrt(1.0 + Own * Own)), Far / max(Deep, 1.0) - 1.0);
+}
+
+/**
+ * Which way one looks on who looks into liquid in the air, out of it on its other side. Faces, Looks: which way its skin faces, and the way to the eye (both 1 long); Round: how round its skin is there (0: a sheet, and one looks straight on; 1: a drop, which is a lens, small and very strong: through its middle one looks
+ * straight on, and toward its rim further and further aside, up to some eighty degrees).
+ */
+float3 SomaThroughDrop(float3 Faces, float3 Looks, float Round)
+{
+	const float3 Goes = -Looks;
+	const float Straight = clamp(-dot(Faces, Goes), 0.02, 1.0), Within = sqrt(1.0 - SomaDepthBends * SomaDepthBends * (1.0 - Straight * Straight));
+	// (into it, through it, and out on its other side)
+	const float3 In = SomaDepthBends * Goes + (SomaDepthBends * Straight - Within) * Faces, Leaves = normalize(lerp(-Faces, Faces + 2.0 * Within * In, Round));
+	const float Comes = saturate(dot(In, Leaves)), On = sqrt(max(1.0 - (1.0 - Comes * Comes) / (SomaDepthBends * SomaDepthBends), 0.0));
+	return normalize((In - (Comes - SomaDepthBends * On) * Leaves) / SomaDepthBends);
+}
+
+/**
+ * What loose liquid shows of that light which has been struck out of such a pool and flies before it. A drop is a lens, small and very strong: through its middle one sees what is behind it, and toward its rim what lies further and further aside, up to some eighty degrees. So before the pool it is bright
+ * with a dark rim, and seen from the side it has a bright sickle where it is turned away from the pool. Where many have run together to a sheet one looks straight on through that, and sees the pool in it as in a pane of glass, the more the more slantwise.
+ *
+ * At: the place, from the middle of the opening's sill (cm, in the world); Out, Up: the pool's own ways out of it and up there; Faces, Looks: which way the liquid's skin faces, and the way to the eye (all four 1 long); Opens, Deep: as above (0: the light lies in the surface itself); Round: how round its skin is there (0: a sheet; 1: a drop);
+ * Behind: so far behind the skin something is seen (cm). Gives how bright that is (1: as in the middle of the pool).
+ */
+float SomaDropShows(float3 At, float3 Out, float3 Up, float3 Faces, float3 Looks, float2 Opens, float Deep, float Round, float Behind)
+{
+	const float3 Goes = -normalize(Looks), N = normalize(Faces);
+	const float Straight = clamp(-dot(N, Goes), 0.02, 1.0);
+	const float3 Through = SomaThroughDrop(N, -Goes, Round), Back = Goes + 2.0 * Straight * N, Aside = cross(Up, Out);
+	const float3 Here = float3(dot(At, Out), dot(At, Aside), dot(At, Up));
+	float Lit[2];
+	UNROLL
+	for (int n = 0; n < 2; ++n)
+	{
+		// (on to the pool's surface, as if that lay flat, and through it to what is lit behind it)
+		const float3 To = n == 0 ? Through : Back, Way = float3(dot(To, Out), dot(To, Aside), dot(To, Up));
+		const float2 There = Here.yz + Way.yz * (max(Here.x, 0.0) / max(-Way.x, 0.02)), Off = abs(float2(There.x / max(Opens.x, 1.0), 2.0 * There.y / max(Opens.y, 1.0) - 1.0));
+		const float Longer = 1.0 / sqrt(1.0 - SomaDepthBends * SomaDepthBends * (1.0 - Way.x * Way.x));
+		const float2 Ground = There + Way.yz * (SomaDepthBends * Deep * Longer), Lies = abs(float2(Ground.x / max(Opens.x, 1.0), 2.0 * Ground.y / max(Opens.y, 1.0) - 1.0)) / SomaDropSees, Edge = 1.0 - smoothstep(0.65, 1.35, Lies);
+		Lit[n] = (exp(-1.2 * dot(Lies, Lies) - 0.9 * (Longer - 1.0)) * Edge.x * Edge.y + SomaDepthOwn) * (1.0 - smoothstep(0.85, 1.1, max(Off.x, Off.y))) * step(Way.x, -0.02);
+	}
+	// (Whoever stands close behind it is before that light, but for what is seen of it round them.)
+	const float Passes = saturate(Behind / 70.0), Turns = saturate(5.0 * (1.0 - dot(Through, Goes))), Mirrors = 0.02 + 0.98 * pow(1.0 - Straight, 5.0);
+	return lerp(Lit[0] * lerp(Passes * Passes, 1.0, Turns), Lit[1], Mirrors);
+}

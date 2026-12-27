@@ -1,0 +1,20 @@
+{
+	"FileVersion": 3,
+	"Version": 1,
+	"VersionName": "0.1",
+	"FriendlyName": "Soma Liquid",
+	"Description": "Liquid that runs, clings and drips, on the graphics chip: loose liquid, pools to wade in, spouts and orbs, wet skin and things. A plugin of its own: it needs no other but the engine's.",
+	"Category": "Animation",
+	"CanContainContent": true,
+	"IsBetaVersion": false,
+	"IsExperimentalVersion": true,
+	"Installed": false,
+	"Modules": [
+		{ "Name": "SomaLiquidShaders", "Type": "Runtime", "LoadingPhase": "PostConfigInit" },
+		{ "Name": "SomaLiquid", "Type": "Runtime", "LoadingPhase": "PreDefault" },
+		{ "Name": "SomaLiquidEditor", "Type": "Editor", "LoadingPhase": "Default" }
+	],
+	"Plugins": [
+		{ "Name": "ProceduralMeshComponent", "Enabled": true }
+	]
+}

@@ -1,0 +1,256 @@
+// Liquids that spring back (FSomaFluidStuff::Springs): the long strands in them, on the graphics chip. FSomaFluidSolver::StrandsGo and StrandsSlide,
+// and what the strands add to Shears. What each part does and why is said in SomaFluidSolver.cpp. SomaFluidStep.usf takes this in
+// before SetOutCS: it goes by the step's own buffers and by WallsOf.
+
+// Whether any of the liquid has strands that hold, or that may take hold again. Without any the passes leave all of this out, and its buffers are not there.
+uint bStrands;
+// How hard gaps are drawn shut where the liquid lies loosely (FSomaFluidSolver::StrandsShut).
+float StrandsShut;
+
+// ---- What is kept from step to step, per particle
+
+// How fast it really went in the last step, whatever moved it (cm/s): where it ended less where it began, over the step (WentCS); w: how much of its strands held at the step's end.
+RWStructuredBuffer<float4> Ran;
+// Its strands, three places a particle. 0: xx, yy, zz, xy of how far they are drawn out, less what that is at rest; 1: xz, yz, z: how much of them holds; 2: how far it has strayed (cm).
+RWStructuredBuffer<float4> Strands;
+
+// ---- What a step works with
+
+// Two places a particle. 0: how stiff its strands are, how much of their pull is taken off every way alike, the least they are drawn out by one way, w: how loosely the others lie
+// round it, for how open it lies (SetOutCS), and from StrandsCS on how many times as hard as they pull the air shuts a gap beside it; 1: half of how far what lies round it has turned.
+RWStructuredBuffer<float4> StrandsNow;
+
+#define STRANDS_GRIP 1.7320508f
+#define TAUT_AT_MOST 5.f
+#define STRAYED_FOR 0.2f
+
+/** How loosely the others lie round a particle, for how open it lies: how much of what would be there is wanting. (For SetOutCS, once the solids are in.) */
+float LooseAt(float Lies, float Leaves)
+{
+	const float Outs = Leaves / 32.f;
+	return 1.f - Lies / (WHOLE * (1.f + Outs * (1.27f * Outs - 1.85f)));
+}
+
+/** SomaFluidLeast. */
+float SymLeast(float3 Straight, float3 Cross)
+{
+	const float Mean = (Straight.x + Straight.y + Straight.z) / 3.f;
+	const float3 Past = Straight - Mean;
+	const float Squares = (dot(Past, Past) + 2.f * dot(Cross, Cross)) / 6.f;
+	if (Squares < 1.e-12f)
+	{
+		return Mean;
+	}
+	const float Root = sqrt(Squares);
+	const float Det = Past.x * (Past.y * Past.z - Cross.z * Cross.z) - Cross.x * (Cross.x * Past.z - Cross.z * Cross.y) + Cross.y * (Cross.x * Cross.z - Past.y * Cross.y);
+	const float U = sqrt(clamp(0.5f - 0.25f * Det / (Squares * Root), 0.f, 1.f));
+	return Mean - Root * (1.f + U * (1.1538f + U * (-0.2137f + U * (0.0775f + U * -0.0177f))));
+}
+
+/** SomaFluidDraws: F C F', F by its columns. */
+void SymDraws(inout float3 Straight, inout float3 Cross, float3 X, float3 Y, float3 Z)
+{
+	const float3 A = X * Straight.x + Y * Cross.x + Z * Cross.y, B = X * Cross.x + Y * Straight.y + Z * Cross.z, D = X * Cross.y + Y * Cross.z + Z * Straight.z;
+	Straight = A * X + B * Y + D * Z;
+	Cross = A.xxy * X.yzz + B.xxy * Y.yzz + D.xxy * Z.yzz;
+}
+
+/** SomaFluidTurnsBack. */
+void SymTurnsBack(float3 Straight, float3 Cross, out float3 Back, out float3 BackCross)
+{
+	const float More = 0.02f * (Straight.x + Straight.y + Straight.z) + 1.e-9f;
+	const float3 S = Straight + More;
+	const float A = S.y * S.z - Cross.z * Cross.z, B = Cross.y * Cross.z - Cross.x * S.z, D = Cross.x * Cross.z - Cross.y * S.y, Over = 1.f / (S.x * A + Cross.x * B + Cross.y * D);
+	const float3 K = float3(A, S.x * S.z - Cross.y * Cross.y, S.x * S.y - Cross.x * Cross.x) * Over, J = float3(B, D, Cross.x * Cross.y - S.x * Cross.z) * Over;
+	Back = K + More * float3(K.x * K.x + J.x * J.x + J.y * J.y, J.x * J.x + K.y * K.y + J.z * J.z, J.y * J.y + J.z * J.z + K.z * K.z);
+	BackCross = J + More * float3(K.x * J.x + J.x * K.y + J.y * J.z, K.x * J.y + J.x * J.z + J.y * K.z, J.x * J.y + K.y * J.z + J.z * K.z);
+}
+
+/** What a turn (Half: half its tangent, along its axis) adds to a way. */
+float3 TurnAdds(float3 Half, float3 V)
+{
+	const float3 Across = cross(Half, V);
+	return (Across + cross(Half, Across)) * (2.f / (1.f + dot(Half, Half)));
+}
+
+/** How many times as hard as at first strands pull that are drawn out so far (the sum of the three ways, less what it is at rest), and as soon let go. */
+float TautAt(FSomaFluidStuffHere Stuff, float Sum)
+{
+	return Stuff.Stretches > 0.f ? 1.f / max(1.f - max(Sum, 0.f) / (Stuff.Stretches * Stuff.Stretches), 1.f / TAUT_AT_MOST) : 1.f;
+}
+
+/** How the way the liquid has gone in the last step has turned its strands and drawn them out; how many have let go, torn and knit since: FSomaFluidSolver::StrandsGo. (What the others hold is read from Ran, which no particle writes here.) */
+[numthreads(64, 1, 1)]
+void StrandsCS(uint i : SV_DispatchThreadID)
+{
+	if (i >= Count)
+	{
+		return;
+	}
+	const float4 At = AtNow[i], Went = Going[i];
+	const FSomaFluidStuffHere Stuff = StuffOf(Went);
+	const float4 One = Strands[3 * i], Two = Strands[3 * i + 1];
+	if (Stuff.Springs <= 0.f || At.w < 0.f || SetIn(asuint(Went.w)))
+	{
+		StrandsNow[2 * i] = 0.f;
+		StrandsNow[2 * i + 1] = 0.f;
+		// (nothing has drawn them out yet)
+		Strands[3 * i] = 0.f;
+		Strands[3 * i + 1] = float4(0.f, 0.f, Two.zw);
+		Strands[3 * i + 2] = 0.f;
+		return;
+	}
+	const float Slack = StrandsNow[2 * i].w;
+	float3 Straight = 1.f + One.xyz, Cross = float3(One.w, Two.xy), Strayed = Strands[3 * i + 2].xyz, Half = 0.f;
+	float Holds = Two.z;
+	if (Holds > 0.f)
+	{
+		const float3 Mine = Ran[i].xyz;
+		float3 Lay = 0.f, LayCross = 0.f, WentX = 0.f, WentY = 0.f, WentZ = 0.f, AllOff = 0.f, AllPast = 0.f;
+		float All = 0.f;
+		const uint Has = NearNum[i];
+		for (uint First = 0; First < Has; First += NEAR_AT_ONCE)
+		{
+			uint j[NEAR_AT_ONCE];
+			float4 Other[NEAR_AT_ONCE], Theirs[NEAR_AT_ONCE];
+			EACH_OF_NEAR(a)
+			{
+				j[a] = Near[NearAt(i, min(First + a, Has - 1))];
+			}
+			EACH_OF_NEAR(b)
+			{
+				Other[b] = AtNow[j[b]];
+				Theirs[b] = Ran[j[b]];
+			}
+			EACH_OF_NEAR(k)
+			{
+				// (only what holds strands, and is out of the pipe it came from: of what is set WentCS says that it holds none)
+				if (First + k < Has && Theirs[k].w > 0.f && Other[k].w >= 0.f)
+				{
+					const float3 Past = (Theirs[k].xyz - Mine) * StepWas, Off = Other[k].xyz - At.xyz - Past;
+					const float By = SidesAt(dot(Off, Off) * Per * Per);
+					Lay += By * Off * Off;
+					LayCross += By * Off.xxy * Off.yzz;
+					WentX += Off * (Past.x * By);
+					WentY += Off * (Past.y * By);
+					WentZ += Off * (Past.z * By);
+					All += By;
+					AllOff += Off * By;
+					AllPast += Past * By;
+				}
+			}
+		}
+		const float Sum = Lay.x + Lay.y + Lay.z;
+		if (Sum > 1.e-9f)
+		{
+			const float Over = 1.f / Sum;
+			const float3 R = (Lay.yxx + Lay.zzy) * Over + 1.e-4f, Q = -LayCross * Over;
+			const float A = R.y * R.z - Q.z * Q.z, B = Q.y * Q.z - Q.x * R.z, D = Q.x * Q.z - Q.y * R.y, By = 1.f / max(R.x * A + Q.x * B + Q.y * D, 1.e-12f);
+			const float3 Back = float3(A, R.x * R.z - Q.y * Q.y, R.x * R.y - Q.x * Q.x) * By, BackCross = float3(B, D, Q.x * Q.y - R.x * Q.z) * By;
+			Half = SymTimes(Back, BackCross, float3(WentZ.y - WentY.z, WentX.z - WentZ.x, WentY.x - WentX.y)) * (0.5f * Over);
+			// (where the turn takes each of the three ways, less where that was)
+			const float3 TX = TurnAdds(Half, float3(1.f, 0.f, 0.f)), TY = TurnAdds(Half, float3(0.f, 1.f, 0.f)), TZ = TurnAdds(Half, float3(0.f, 0.f, 1.f));
+			const float3 LX = float3(Lay.x, LayCross.x, LayCross.y), LY = float3(LayCross.x, Lay.y, LayCross.z), LZ = float3(LayCross.y, LayCross.z, Lay.z);
+			float3 K, J;
+			SymTurnsBack(Lay, LayCross, K, J);
+			float3 FX = SymTimes(K, J, WentX - (LX * TX.x + LY * TY.x + LZ * TZ.x)) + float3(TX.x + 1.f, TY.x, TZ.x);
+			float3 FY = SymTimes(K, J, WentY - (LX * TX.y + LY * TY.y + LZ * TZ.y)) + float3(TX.y, TY.y + 1.f, TZ.y);
+			float3 FZ = SymTimes(K, J, WentZ - (LX * TX.z + LY * TY.z + LZ * TZ.z)) + float3(TX.z, TY.z, TZ.z + 1.f);
+			const float3 Goes = float3(dot(FX, AllOff), dot(FY, AllOff), dot(FZ, AllOff));
+			Strayed = (Strayed + TurnAdds(Half, Strayed) - (AllPast + AllOff - Goes) / All) / (1.f + StepWas * (1.f / STRAYED_FOR + 1.f / max(Stuff.Remembers, 1.e-4f)));
+			Strayed = AtMost(Strayed, 0.5f * Spacing);
+			// (and it keeps its volume)
+			const float Grows = clamp(dot(FX, cross(FY, FZ)) - 1.f, -0.5f, 0.5f), OverAll = 1.f / (K.x + K.y + K.z), Twice = 0.5f * Grows * Grows;
+			const float3 OX = SymTimes(K, J, FX) * OverAll, OY = SymTimes(K, J, FY) * OverAll, OZ = SymTimes(K, J, FZ) * OverAll;
+			FX += OX * (Twice - Grows) + SymTimes(K, J, OX) * (Twice * OverAll);
+			FY += OY * (Twice - Grows) + SymTimes(K, J, OY) * (Twice * OverAll);
+			FZ += OZ * (Twice - Grows) + SymTimes(K, J, OZ) * (Twice * OverAll);
+			SymDraws(Straight, Cross, float3(FX.x, FY.x, FZ.x), float3(FX.y, FY.y, FZ.y), float3(FX.z, FY.z, FZ.z));
+		}
+	}
+	if (Stuff.Tears > 1.f && Holds > 0.f)
+	{
+		const float Most = Stuff.Tears * Stuff.Tears + 2.f / Stuff.Tears;
+		Holds /= 1.f + StepWas / 0.002f * max((Straight.x + Straight.y + Straight.z) / Most - 1.f, 0.f);
+		Holds = Holds < 0.01f ? 0.f : Holds;
+	}
+	const float Whole = max(Straight.x + Straight.y + Straight.z - 3.f, 1.e-6f), Lets = TautAt(Stuff, Whole) / max(Stuff.Remembers, 1.e-4f);
+	const float Knit = Stuff.Knits > 0.f ? (1.f - Holds) * StepWas / (Stuff.Knits + StepWas) : 0.f, Now = Holds + Knit;
+	const float Longest = Stuff.Stretches > 0.f ? Stuff.Stretches : 15.f;
+	const float Keeps = (Now > 0.f ? Holds / Now : 0.f) / (1.f + StepWas * Lets) * min(4.f * Longest * Longest / Whole, 1.f);
+	Straight = (Straight - 1.f) * Keeps;
+	Cross *= Keeps;
+	const float Drawn = Straight.x + Straight.y + Straight.z, Least = SymLeast(Straight, Cross);
+	const float On = max(Drawn, 0.f) / (max(Drawn, 0.f) + 0.3f);
+	StrandsNow[2 * i] = float4(Stuff.Springs * Now * TautAt(Stuff, Drawn) / (1.f + Dt / max(Stuff.Remembers, 1.e-4f)), On * 0.2f * (2.f * Least + Drawn), Least,
+		On * StrandsShut * min(30.f * max(Slack - 0.1f, 0.f), 4.f));
+	// (half of how far the turn takes a thing sideways, by how far off that lies)
+	StrandsNow[2 * i + 1] = float4(Half / (1.f + dot(Half, Half)), 0.f);
+	Strands[3 * i] = float4(Straight, Cross.x);
+	Strands[3 * i + 1] = float4(Cross.yz, Now, 0.f);
+	Strands[3 * i + 2] = float4(Strayed, 0.f);
+}
+
+/** What the strands between two do, for HoldSetCS: what they pull the first with (cm/s2; the other the other way round), what of the hold below is only that all of it turns (cm/s, over half the last step). Gives what they add to how hard the two hold each other in this step, x: along the line between them (over its length squared, as HoldsAlong has it), y: every way. Shares: SharesAt. */
+float2 StrandsBetween(uint i, uint j, float3 Off, float Squared, float Shares, inout float3 Pulls, inout float3 Turning)
+{
+	const float4 Mine = StrandsNow[2 * i], Theirs = StrandsNow[2 * j];
+	float2 Holds = 0.f;
+	if (Mine.x > 0.f && Theirs.x > 0.f)
+	{
+		const float Ties = 2.f * Mine.x * Theirs.x / (Mine.x + Theirs.x) * Shares / Dt;
+		const float4 One = Strands[3 * i], Two = Strands[3 * i + 1], Other = Strands[3 * j], Another = Strands[3 * j + 1];
+		const float3 Sum = One.xyz + Other.xyz;
+		const float Drawn = 0.5f * dot(Off, SymTimes(Sum, float3(One.w + Other.w, Two.xy + Another.xy), Off)) / Squared;
+		const float Longer = max(1.f + Drawn, 0.2f), Shuts = 0.5f * (Mine.w + Theirs.w) * saturate((Squared / (Spacing * Spacing) - 0.81f) / 0.63f);
+		const float Draws = Drawn - 0.5f * (Mine.y + Theirs.y) + Shuts * (0.85f * Drawn + 0.075f * (Sum.x + Sum.y + Sum.z) - 0.65f * (Mine.z + Theirs.z));
+		Pulls += Off * (Ties * (0.5f * Draws + Longer * dot(Strands[3 * j + 2].xyz - Strands[3 * i + 2].xyz, Off) / Squared));
+		Holds = float2(Ties * Dt * Dt * Longer * (1.f + Shuts) / Squared, 0.5f * Ties * Dt * Dt * max(Draws, 0.f));
+		Turning += cross(StrandsNow[2 * i + 1].xyz + StrandsNow[2 * j + 1].xyz, Off) * (0.5f * Holds.y);
+	}
+	return Holds;
+}
+
+/** What they do at something solid, for HoldSetCS (Grips: how near that is, as for how hard the liquid is held there): adds to what they pull with, and gives what goes with how hard it holds. */
+float StrandsAtSolid(uint i, FSomaFluidStuffHere Stuff, float3 Faces, float Thick, float Grips, inout float3 Pulls)
+{
+	const float4 Mine = StrandsNow[2 * i];
+	if (Mine.x <= 0.f)
+	{
+		return 0.f;
+	}
+	const float4 One = Strands[3 * i], Two = Strands[3 * i + 1];
+	const float Holds = Grips * min(2.f * Stuff.Clings, 1.f), Goes = STRANDS_GRIP * Dt / Thick;
+	Pulls -= (SymTimes(One.xyz, float3(One.w, Two.xy), Faces) - Faces * Mine.z) * (STRANDS_GRIP * Mine.x / Thick * Holds);
+	return Mine.x * max(1.f + 0.5f * (One.x + One.y + One.z), 1.f) * Goes * Goes * Holds;
+}
+
+/** How they are drawn along what is solid, and from it, at a step's end, for WentCS (Went: how fast the particle went in it): FSomaFluidSolver::StrandsSlide. Gives how much of them holds, for the others to go by in the next step. */
+float StrandsSlide(uint i, FSomaFluidStuffHere Stuff, float3 Went, FWalls Walls, float Thickness)
+{
+	const float4 One = Strands[3 * i], Two = Strands[3 * i + 1];
+	if (Stuff.Springs <= 0.f)
+	{
+		return 0.f;
+	}
+	if (Two.z > 0.f)
+	{
+		const float Own = Spacing, Stand = 0.45f * Own, Thick = clamp(Thickness, 0.158f * Own, Own);
+		float3 Straight = 1.f + One.xyz, Cross = float3(One.w, Two.xy);
+		[unroll] for (uint w = 0; w < MOST_WALLS; ++w)
+		{
+			if (Walls.Counts[w] > 0.f)
+			{
+				const float4 Faces = Walls.Faces[w];
+				const float3 Past = (Went - WallGoes(i, w)) * Dt;
+				const float Away = dot(Past, Faces.xyz), Before = max(Faces.w - Away, Stand);
+				const float Grips = saturate((1.25f * Own - Before) / (0.6f * Own)) * min(2.f * Stuff.Clings, 1.f);
+				const float3 Goes = (Past + Faces.xyz * (max(Faces.w, Stand) - Before - Away)) * (STRANDS_GRIP * Grips / Thick);
+				SymDraws(Straight, Cross, float3(1.f, 0.f, 0.f) + Goes * Faces.x, float3(0.f, 1.f, 0.f) + Goes * Faces.y, float3(0.f, 0.f, 1.f) + Goes * Faces.z);
+			}
+		}
+		Strands[3 * i] = float4(Straight - 1.f, Cross.x);
+		Strands[3 * i + 1] = float4(Cross.yz, Two.zw);
+	}
+	return Two.z;
+}

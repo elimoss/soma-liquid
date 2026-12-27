@@ -1,0 +1,292 @@
+// The film that liquid leaves on what it has wetted, painted on the graphics chip into a map over the surface: at each
+// texel, how much of each of four liquids there is. A texel is painted by where its place on the surface is in the
+// world and what lies there, not by which mesh it is of: so where two meshes meet (a head and a body) what is painted
+// on the one goes on over the other. SomaWetMapGpu.cpp hands it what lies where, sorted; SomaWetMap.cpp says why.
+
+#include "/Engine/Public/Platform.ush"
+
+// The map's texels that lie on the surface (or next to its edge in the map, where the drawing reads across): which it
+// is (across, and down in the upper half), the first corner of its triangle, and its place in that (shares of the second
+// and the third corner, a half of the number each). In tiles of at most 64 that lie together: the first, how many, one
+// in the midst of them, and how far the others lie from that (cm, as bits).
+StructuredBuffer<uint> Texels;
+StructuredBuffer<uint4> Tiles;
+uint NumTiles;
+// The mesh: which vertex each corner of each triangle is, and where each vertex is now (three numbers each, cm).
+StructuredBuffer<uint> Corners;
+StructuredBuffer<float> Places;
+// Whether a triangle's corners run round the way out (1) or in (-1).
+float Side;
+// What wets it: the places under particles that lie on something (w: which liquid) and the way the surface faces
+// there (w: for how much it counts), by the buckets of a grid whose cells are as wide as a particle wets.
+StructuredBuffer<float4> FeetAt;
+StructuredBuffer<float4> FeetFaces;
+StructuredBuffer<uint> FeetStart;
+uint FeetMask;
+float Radius;
+// And a wide grid of bits: whether anything lies in a cell.
+StructuredBuffer<uint> WideBits;
+uint WideMask;
+float WideCell;
+// Which of the map's four each liquid is (four bits a liquid).
+uint2 ChannelOf;
+
+// Painted by how wet each vertex is: that, and which of the map's four it is wet with. Dried: how much less of each of
+// the four there is than there was (out of 255). Over all the tiles, so many groups in a row.
+StructuredBuffer<float> HowWet;
+uint Channel;
+uint4 Less;
+uint GroupsAcross;
+
+RWStructuredBuffer<uint> Active;
+RWBuffer<uint> ActiveArgs;
+StructuredBuffer<uint> ActiveRead;
+RWStructuredBuffer<uint> Kept;
+RWTexture2D<float4> Map;
+
+uint BucketOf(int3 Cell)
+{
+	return (uint(Cell.x) * 73856093u) ^ (uint(Cell.y) * 19349663u) ^ (uint(Cell.z) * 83492791u);
+}
+
+float3 PlaceOf(uint Corner)
+{
+	const uint v = 3 * Corners[Corner];
+	return float3(Places[v], Places[v + 1], Places[v + 2]);
+}
+
+float3 TexelAt(uint Texel, out float3 N)
+{
+	const uint First = Texels[3 * Texel + 1], Packed = Texels[3 * Texel + 2];
+	const float2 Shares = float2(Packed & 0xFFFFu, Packed >> 16) / 65535.f;
+	const float3 A = PlaceOf(First), B = PlaceOf(First + 1), C = PlaceOf(First + 2);
+	const float3 Raw = cross(B - A, C - A) * Side;
+	const float Squared = dot(Raw, Raw);
+	N = Squared > 1.e-16f ? Raw / sqrt(Squared) : float3(0.f, 0.f, 1.f);
+	return A + (B - A) * Shares.x + (C - A) * Shares.y;
+}
+
+/** The tiles that anything lies near. */
+[numthreads(64, 1, 1)]
+void WetTilesCS(uint t : SV_DispatchThreadID)
+{
+	if (t >= NumTiles)
+	{
+		return;
+	}
+	const uint4 Tile = Tiles[t];
+	float3 N;
+	const float3 P = TexelAt(Tile.z, N);
+	bool bNear = asfloat(Tile.w) + Radius > WideCell;
+	const int3 Here = int3(floor(P / WideCell));
+	for (int z = -1; z <= 1 && !bNear; ++z)
+	{
+		for (int y = -1; y <= 1 && !bNear; ++y)
+		{
+			for (int x = -1; x <= 1; ++x)
+			{
+				const uint Bit = BucketOf(Here + int3(x, y, z)) & WideMask;
+				if (WideBits[Bit >> 5] & (1u << (Bit & 31)))
+				{
+					bNear = true;
+				}
+			}
+		}
+	}
+	if (bNear)
+	{
+		uint To = 0;
+		InterlockedAdd(ActiveArgs[0], 1, To);
+		Active[To] = t;
+	}
+}
+
+float4 Opened(uint Packed)
+{
+	return float4(Packed & 255u, (Packed >> 8) & 255u, (Packed >> 16) & 255u, Packed >> 24) / 255.f;
+}
+
+void Keep(uint Texel, uint Had, float4 Now)
+{
+	const uint4 Bytes = uint4(round(saturate(Now) * 255.f));
+	const uint Packed = Bytes.x | (Bytes.y << 8) | (Bytes.z << 16) | (Bytes.w << 24);
+	if (Packed != Had)
+	{
+		Kept[Texel] = Packed;
+		const uint Where = Texels[3 * Texel];
+		Map[uint2(Where & 0xFFFFu, Where >> 16)] = Now;
+	}
+}
+
+/**
+ * Wets a texel with so much of each of the four, that cover so much of it in all. What has been wetted stays so. What
+ * comes over a place takes it over from what was there as far as it covers it, and leaves the rest: so the same liquid
+ * lying there for a hundred frames does what it does in one.
+ */
+void Wet(uint Texel, float4 Wets, float Covers)
+{
+	const uint Was = Kept[Texel];
+	const float4 Had = Opened(Was);
+	const float Holds = max(dot(Had, 1.f), Covers);
+	const float4 Now = max(min(Had, Holds - (Covers - Wets)), Wets);
+	Keep(Texel, Was, Now / max(dot(Now, 1.f), 1.f));
+}
+
+/** Which of the map's four a liquid is; 15: none. */
+uint ChannelFor(float Liquid)
+{
+	const uint Is = min(uint(Liquid + 0.5f), 15u);
+	return (Is < 8 ? ChannelOf.x >> (4 * Is) : ChannelOf.y >> (4 * (Is - 8))) & 15u;
+}
+
+/** What a thing that lies there covers of a place on the surface, as so much of each of the four. */
+float4 Covers(uint Foot, float3 P, float3 N)
+{
+	const float4 At = FeetAt[Foot], Faces = FeetFaces[Foot];
+	const float3 Off = P - At.xyz;
+	const float Far = dot(Off, Off) / (Radius * Radius);
+	// (what lies on the other side of a hand or an ear does not wet this one)
+	if (Far >= 1.f || dot(N, Faces.xyz) < 0.1f)
+	{
+		return 0.f;
+	}
+	const uint Channel = ChannelFor(At.w);
+	return (1.f - Far) * (1.f - Far) * (1.f - Far) * Faces.w * float4(Channel == 0, Channel == 1, Channel == 2, Channel == 3);
+}
+
+// What the threads of a group find out together about their tile: how far its furthest texel lies from the one in its midst (cm, as
+// bits: the greater the number the further); which things lie in reach of it, and which of the four they are. And how many cells
+// of the grid they look through for that at the most.
+#define MOST_IN_REACH 256
+#define MOST_CELLS 1024
+groupshared uint FurthestOut;
+groupshared uint InReach[MOST_IN_REACH];
+groupshared uint NumInReach;
+groupshared uint ChannelsInReach;
+
+/** Each tile: all its threads look for what lies in reach of it, a few cells of the grid each; and then each goes through that for its own texel. */
+[numthreads(64, 1, 1)]
+void WetPaintCS(uint3 Group : SV_GroupID, uint k : SV_GroupIndex)
+{
+	const uint4 Tile = Tiles[ActiveRead[Group.x]];
+	if (k == 0)
+	{
+		FurthestOut = 0;
+		NumInReach = 0;
+		ChannelsInReach = 0;
+	}
+	GroupMemoryBarrierWithGroupSync();
+	const uint Texel = Tile.x + min(k, Tile.y - 1);
+	float3 N, FacesThere;
+	const float3 P = TexelAt(Texel, N), Midst = TexelAt(Tile.z, FacesThere);
+	InterlockedMax(FurthestOut, asuint(length(P - Midst)));
+	GroupMemoryBarrierWithGroupSync();
+	// (as the skin is stretched now; and a little more, for what is lost in rounding)
+	const float Reach = 1.001f * (asfloat(FurthestOut) + Radius);
+	const int3 From = int3(floor((Midst - Reach) / Radius)), Across = int3(floor((Midst + Reach) / Radius)) - From + 1;
+	// (a tile that lies on two pieces of the mesh reaches from the one to the other: too far to look through)
+	const uint Cells = uint(Across.x * Across.y * Across.z);
+	const bool bLooks = Cells <= MOST_CELLS;
+	for (uint c = k; bLooks && c < Cells; c += 64)
+	{
+		const int3 Cell = From + int3(c % Across.x, c / Across.x % Across.y, c / (Across.x * Across.y));
+		const uint Bucket = BucketOf(Cell) & FeetMask, Ends = FeetStart[Bucket + 1];
+		for (uint f = FeetStart[Bucket]; f < Ends; ++f)
+		{
+			const float4 Foot = FeetAt[f];
+			const float3 Off = Midst - Foot.xyz;
+			// (two cells can share a bucket)
+			if (dot(Off, Off) < Reach * Reach && all(int3(floor(Foot.xyz / Radius)) == Cell))
+			{
+				uint At = 0;
+				InterlockedAdd(NumInReach, 1, At);
+				InterlockedOr(ChannelsInReach, 1u << ChannelFor(Foot.w));
+				if (At < MOST_IN_REACH)
+				{
+					InReach[At] = f;
+				}
+			}
+		}
+	}
+	GroupMemoryBarrierWithGroupSync();
+	const uint Channels = ChannelsInReach & 15u, Num = NumInReach;
+	if (k >= Tile.y || (bLooks && Channels == 0))
+	{
+		return;
+	}
+	// Where a liquid lies thick the map is as wet with it as can be after a frame or two: what goes on lying there changes nothing.
+	if (Channels != 0 && (Channels & (Channels - 1)) == 0 && ((Kept[Texel] >> (8 * firstbitlow(Channels))) & 255u) == 255u)
+	{
+		return;
+	}
+	float4 Cover = 0.f;
+	if (bLooks && Num <= MOST_IN_REACH)
+	{
+		for (uint n = 0; n < Num; ++n)
+		{
+			Cover += Covers(InReach[n], P, N);
+		}
+	}
+	else
+	{
+		const int3 Here = int3(floor(P / Radius));
+		for (uint n = 0; n < 27; ++n)
+		{
+			const int3 Cell = Here + int3(n % 3, n / 3 % 3, n / 9) - 1;
+			const uint Bucket = BucketOf(Cell) & FeetMask, Ends = FeetStart[Bucket + 1];
+			for (uint f = FeetStart[Bucket]; f < Ends; ++f)
+			{
+				if (all(int3(floor(FeetAt[f].xyz / Radius)) == Cell))
+				{
+					Cover += Covers(f, P, N);
+				}
+			}
+		}
+	}
+	// (one particle by itself wets about its own width; where they lie side by side the edge of them all is one line)
+	float4 Wets = saturate((Cover - 0.3f) / 0.6f);
+	Wets = Wets * Wets * (3.f - 2.f * Wets);
+	const float All = Wets.x + Wets.y + Wets.z + Wets.w;
+	if (All <= 0.f)
+	{
+		return;
+	}
+	Wet(Texel, Wets / max(All, 1.f), min(All, 1.f));
+}
+
+/** Wets the whole surface as wet as its vertices are said to be. */
+[numthreads(64, 1, 1)]
+void WetVerticesCS(uint3 Group : SV_GroupID, uint k : SV_GroupIndex)
+{
+	const uint t = Group.x + Group.y * GroupsAcross;
+	if (t >= NumTiles || k >= Tiles[t].y)
+	{
+		return;
+	}
+	const uint Texel = Tiles[t].x + k;
+	const uint First = Texels[3 * Texel + 1], Packed = Texels[3 * Texel + 2];
+	const float2 Shares = float2(Packed & 0xFFFFu, Packed >> 16) / 65535.f;
+	const float A = HowWet[Corners[First]], B = HowWet[Corners[First + 1]], C = HowWet[Corners[First + 2]];
+	const float Much = saturate(A + (B - A) * Shares.x + (C - A) * Shares.y);
+	if (Much > 0.f)
+	{
+		Wet(Texel, Much * float4(Channel == 0, Channel == 1, Channel == 2, Channel == 3), Much);
+	}
+}
+
+/** Dries it all by so much. */
+[numthreads(64, 1, 1)]
+void WetDryCS(uint3 Group : SV_GroupID, uint k : SV_GroupIndex)
+{
+	const uint t = Group.x + Group.y * GroupsAcross;
+	if (t >= NumTiles || k >= Tiles[t].y)
+	{
+		return;
+	}
+	const uint Texel = Tiles[t].x + k;
+	const uint Was = Kept[Texel];
+	if (Was != 0)
+	{
+		Keep(Texel, Was, max(Opened(Was) - Less / 255.f, 0.f));
+	}
+}

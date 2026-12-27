@@ -1,0 +1,61 @@
+/**
+ * Rime on a creature that is cold all through, as a layer over the whole of its mesh (M_SomaLiquidRime, SomaLiquidLooksCommandlet.cpp).
+ *
+ * It looks the same on whatever is under it, clear liquid, glue or metal, for that such a thing can't move is to be seen from across a room. The feathers of the frost on loose liquid (SomaLiquidFrost.ush) grow over it until they have met:
+ * white where they stand high, and thin between them, where what it is made of is seen through ice. They belong to the mesh as it is at rest, and go along with its limbs. Here they are read from a picture
+ * (T_SomaLiquidFeathers) that the same commandlet works out: a creature can fill the screen, and reckoned at each point of it they were the dearest thing there.
+ */
+#pragma once
+
+#include "/Plugin/SomaLiquid/Private/SomaLiquidFrost.ush"
+
+struct FSomaRime
+{
+	/** How much of what is under it it covers (0 to 1), how white it is there (0: ice; 1: frost), how rough, and how high it stands (0 to 1). */
+	float Covers;
+	float White;
+	float Rough;
+	float High;
+};
+
+/**
+ * SomaFrostFeathers (SomaLiquidFrost.ush), read from the picture of it: the large feathers in red (half of how late frost comes to a place) and green (how high it stands there), the small ones in blue and alpha. The points that they
+ * grow out of lie 12 and 4.5 cm apart, eight to a side of the picture.
+ */
+float2 SomaRimeFeathers(Texture2D Feathers, SamplerState Reads, float2 P)
+{
+	const float2 Large = Texture2DSampleBias(Feathers, Reads, P / (8.0 * 0.12), View.MaterialTextureMipBias).xy, Small = Texture2DSampleBias(Feathers, Reads, P / (8.0 * 0.045), View.MaterialTextureMipBias).zw;
+	return float2(min(1.6 * Large.x, 1.24 * Small.x + 0.3), max(Large.y, 0.75 * Small.y));
+}
+
+/** SomaFrostOn of the same: on whichever plane the skin faces most, and going over from one into the next. */
+float2 SomaRimeOn(Texture2D Feathers, SamplerState Reads, float3 P, float3 Faces)
+{
+	float3 Side = Faces * Faces;
+	Side *= Side;
+	Side = saturate(Side / max(Side.x + Side.y + Side.z, 1.e-4) - 0.12);
+	Side /= max(Side.x + Side.y + Side.z, 1.e-4);
+	return Side.x * SomaRimeFeathers(Feathers, Reads, P.yz) + Side.y * SomaRimeFeathers(Feathers, Reads, P.zx + 3.7) + Side.z * SomaRimeFeathers(Feathers, Reads, P.xy + 7.9);
+}
+
+/** Feathers: the picture of them. At: the place on the mesh at rest (cm). Faces: the way its skin faces there, at rest. Point: how large a point of the picture is there (cm). Cold: how cold it is (0 to 1; at 1 the feathers have met). */
+FSomaRime SomaRimeAt(Texture2D Feathers, SamplerState Reads, float3 At, float3 Faces, float Point, float Cold)
+{
+	const float3 P = At * 0.01;
+	Point = max(Point * 0.01, 1.e-5);
+	const float2 Its = SomaRimeOn(Feathers, Reads, P, Faces);
+	const float Grown = smoothstep(-0.07, 0.07, 1.12 * Cold - Its.x);
+
+	// How thick it lies: thickest on the feathers' own barbs, in drifts from some 5 to 30 cm wide, and on what is uppermost. Where a barb is no wider than a point of the picture the drifts are what is seen, or it would glitter as the eye goes past.
+	const float Barbs = lerp(smoothstep(0.45, 0.85, Its.y), 0.5, 0.7 * saturate((Point - 0.004) / 0.008));
+	const float Drifts = 0.6 * SomaFrostNoise(P * 9.0 + 1.0) + 0.4 * SomaFrostNoise(P * 21.0), Wide = SomaFrostNoise(P * 3.5 + 7.0);
+	const float Thick = smoothstep(0.05, 0.95, 0.20 + 0.62 * Barbs + 1.5 * (Drifts - 0.5) + 0.7 * (Wide - 0.5) + 0.22 * Faces.z);
+
+	// Between them it is a thin film of ice that hardly covers anything: in bright light an even white would look like plaster.
+	FSomaRime Is;
+	Is.High = Grown * Thick;
+	Is.White = 0.10 + 0.80 * Thick;
+	Is.Covers = Grown * (0.20 + 0.72 * Thick);
+	Is.Rough = lerp(0.20, 0.60, Is.White);
+	return Is;
+}

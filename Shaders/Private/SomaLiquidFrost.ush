@@ -1,0 +1,98 @@
+/**
+ * The frost on liquid that lies, runs or hangs loose and has got cold (USomaFluidComponent; read by its material, SomaLiquidLooksCommandlet.cpp).
+ *
+ * It is the frost of the ice on a pool (SomaLiquidIce.ush), on something that has a skin on every side: a column that a stream has built up, an icicle, a heap. So its feathers lie on whichever plane of the world the skin faces most, and
+ * go over from one into the next. On a liquid that is only cold they are all there is, and it goes dull under them. One that is set solid is clear ice between them, a little cloudy, with white where frost settles: on top of what stands
+ * out, along its outline, and where the cold ends. Nothing here moves with the liquid, which stands still or all but still where it is as cold as that.
+ */
+#pragma once
+
+#include "/Plugin/SomaLiquid/Private/SomaLiquidIce.ush"
+
+struct FSomaFrost
+{
+	/** How much of what is under it the frost covers (0 to 1), how white it is there (0: clear ice; 1: frost), and how rough. */
+	float Covers;
+	float White;
+	float Rough;
+};
+
+/** Noise in space, from 0 to 1: as SomaIceNoise is on a plane. */
+float SomaFrostNoise(float3 P)
+{
+	const int3 In = int3(floor(P));
+	float3 On = P - float3(In);
+	On = On * On * (3.0 - 2.0 * On);
+	float4 Sides = 0.0;
+	UNROLL
+	for (int n = 0; n < 4; ++n)
+	{
+		const int2 Cell = In.xy + int2(n & 1, n >> 1);
+		const float Low = SomaIceOne(SomaIceHash(Cell, uint(In.z) * 0x3f4e5a7du)), Top = SomaIceOne(SomaIceHash(Cell, uint(In.z + 1) * 0x3f4e5a7du));
+		Sides[n] = lerp(Low, Top, On.z);
+	}
+	return lerp(lerp(Sides.x, Sides.y, On.x), lerp(Sides.z, Sides.w, On.x), On.y);
+}
+
+/** Two sizes of feathers on one plane (P, m), as SomaIceFeathers says it: how late frost comes to a place, and how high it stands there. */
+float2 SomaFrostFeathers(float2 P, float Point)
+{
+	const float2 W = SomaIceWavers(P, 0.05, 0.005, 0.0);
+	const float2 Large = SomaIceFeathers(W, 0.12, 0.09, 0x51u, Point / 0.12), Small = SomaIceFeathers(W, 0.045, 0.16, 0x77u, Point / 0.045);
+	return float2(min(0.8 * Large.x, 0.62 * Small.x + 0.3), max(Large.y, 0.75 * Small.y));
+}
+
+/** The same on whichever plane the skin faces most, and going over from one into the next (P: m; Faces: the way it faces). */
+float2 SomaFrostOn(float3 P, float3 Faces, float Point)
+{
+	float3 Side = Faces * Faces;
+	Side *= Side;
+	Side /= max(Side.x + Side.y + Side.z, 1.e-4);
+	// (a plane that hardly counts is left out, and the others take its part)
+	Side = saturate(Side - 0.12);
+	Side /= max(Side.x + Side.y + Side.z, 1.e-4);
+	float2 Its = 0.0;
+	BRANCH
+	if (Side.x > 0.0)
+	{
+		Its += Side.x * SomaFrostFeathers(P.yz, Point);
+	}
+	BRANCH
+	if (Side.y > 0.0)
+	{
+		Its += Side.y * SomaFrostFeathers(P.zx + 3.7, Point);
+	}
+	BRANCH
+	if (Side.z > 0.0)
+	{
+		Its += Side.z * SomaFrostFeathers(P.xy + 7.9, Point);
+	}
+	return Its;
+}
+
+/**
+ * The frost at a place in the world (At, cm). Faces: the way the skin faces there; Eye: the way to the eye; Point: how large a point of the picture is there (cm); Cold: how cold the liquid is (1: as cold as can be); Set: how far it is
+ * set solid; Frosts: how much frost lies on that liquid (1: as on ice).
+ */
+FSomaFrost SomaFrostAt(float3 At, float3 Faces, float3 Eye, float Point, float Cold, float Set, float Frosts)
+{
+	const float3 P = At * 0.01;
+	Point = max(Point * 0.01, 1.e-5);
+	const float2 Its = SomaFrostOn(P, Faces, Point);
+	const float High = Its.y, Frost = smoothstep(-0.07, 0.07, 1.12 * Cold - Its.x);
+	const float Clouds = 0.6 * SomaFrostNoise(P * 21.0) + 0.4 * SomaFrostNoise(P * 47.0 + 5.0);
+	const float Grain = lerp(SomaFrostNoise(P * 330.0), 0.5, saturate(Point * 330.0 - 0.3));
+
+	// Where frost settles on what is solid: on top of it, and on what is seen aslant, where the light goes the longest way through it. And where the cold ends it is white too.
+	const float Settles = smoothstep(0.25, 0.85, Faces.z + 0.7 * (Clouds - 0.5) + 0.25 * (High - 0.4)) * (0.35 + 0.65 * smoothstep(0.3, 0.65, Clouds));
+	const float Aslant = 1.0 - saturate(abs(dot(Faces, Eye)));
+	const float Rime = 1.0 - smoothstep(0.50, 0.82, Cold + 0.26 * (High - 0.4) + 0.3 * (Clouds - 0.5));
+	const float White = saturate(max(max(0.8 * Settles, Rime), 0.75 * Aslant * Aslant + 0.45 * smoothstep(0.50, 0.75, Clouds) * High));
+
+	FSomaFrost Is;
+	const float Thin = Frost * (0.34 + 0.5 * High), Sheet = 0.16 + 0.12 * Clouds + 0.60 * White + 0.12 * High * (1.0 - White) - 0.08 * Grain;
+	Is.Covers = saturate(Frosts * lerp(Thin, max(Sheet, Thin * White), Set));
+	Is.White = saturate(lerp(1.0, White + 0.3 * High, Set));
+	Is.Rough = lerp(0.12, 0.60, Is.White);
+	return Is;
+}

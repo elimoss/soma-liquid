@@ -1,0 +1,213 @@
+/**
+ * What the ice on a pool looks like (USomaPoolIceComponent; read by its material, SomaLiquidLooksCommandlet.cpp).
+ *
+ * Frost comes as feathers that grow out of some points on the liquid, along their arms first and then between them. On a liquid that only gets thicker in the cold that is all: it lies there dull. Where one has set that
+ * gets solid it is the liquid's own surface still, gone hard: glossy, a little milky, and seen into. What is white on it is frost, and that lies on the crests of the waves that it set in, along its rim, and in feathers here
+ * and there. A few hairlines run through it. As it is about to give way there are more, along the edges of its floes, some before others, and they open into gaps; and then the floes come apart and melt from their edges
+ * inwards. The floes are those that the game reckons with (SomaFloeHash and FloeAt in SomaPoolIceComponent.cpp): what is a number for them here is the same number there.
+ */
+#pragma once
+
+/** How large a floe is, from middle to middle (m). */
+static const float SomaFloeSize = 0.27;
+
+uint SomaIceHash(int2 Cell, uint Salt)
+{
+	uint Hash = (uint(Cell.x) * 0x8da6b343u) ^ (uint(Cell.y) * 0xd8163841u) ^ Salt;
+	Hash ^= Hash >> 13;
+	Hash *= 0x5bd1e995u;
+	return Hash ^ (Hash >> 15);
+}
+
+/** Two numbers from 0 to 1 that are a hash's own, and one more. */
+float2 SomaIceTwo(uint Hash)
+{
+	return float2(Hash & 0xffffu, Hash >> 16) / 65535.0;
+}
+
+float SomaIceOne(uint Hash)
+{
+	return float((Hash * 0x9e3779b1u) >> 16) / 65535.0;
+}
+
+float SomaIceNoise(float2 P)
+{
+	const int2 In = int2(floor(P));
+	float2 On = P - float2(In);
+	On = On * On * (3.0 - 2.0 * On);
+	const float2 Low = float2(SomaIceTwo(SomaIceHash(In, 0x1234u)).x, SomaIceTwo(SomaIceHash(In + int2(1, 0), 0x1234u)).x);
+	const float2 Top = float2(SomaIceTwo(SomaIceHash(In + int2(0, 1), 0x1234u)).x, SomaIceTwo(SomaIceHash(In + int2(1, 1), 0x1234u)).x);
+	const float2 Both = lerp(Low, Top, On.y);
+	return lerp(Both.x, Both.y, On.x);
+}
+
+float SomaIceClouds(float2 P, int Finer)
+{
+	float Sum = 0.0, Part = 0.5, All = 0.0;
+	LOOP
+	for (int n = 0; n < Finer; ++n)
+	{
+		Sum += Part * SomaIceNoise(P);
+		All += Part;
+		Part *= 0.5;
+		P = 2.03 * P + float2(17.1, 9.2);
+	}
+	return Sum / All;
+}
+
+/** The place, pushed aside by as much as Much (m), now this way and now that within a stretch of Size (m): what would be straight wavers. */
+float2 SomaIceWavers(float2 P, float Size, float Much, float Other)
+{
+	return P + (2.0 * Much) * (float2(SomaIceNoise(P / Size + Other), SomaIceNoise(P / Size + Other + 37.3)) - 0.5);
+}
+
+/**
+ * Feathers of frost, five to a point and no two alike, whose points lie some Size (m) apart, with barbs so far apart (Barbs, as a part of that). Says how late frost comes to a place (0: where it begins; about 1.1: last) and
+ * how high it stands there (0 to 1). Blur: how much of a feather's width a point of the picture is.
+ */
+float2 SomaIceFeathers(float2 P, float Size, float Barbs, uint Salt, float Blur)
+{
+	const float2 A = P / Size;
+	const int2 In = int2(floor(A));
+	float Late = 9.0, High = 0.0;
+	LOOP
+	for (int n = 0; n < 9; ++n)
+	{
+		const int2 Cell = In + int2(n % 3 - 1, n / 3 - 1);
+		const uint Own = SomaIceHash(Cell, Salt);
+		const float2 Off = A - (float2(Cell) + 0.1 + 0.8 * SomaIceTwo(Own));
+		const float Far = length(Off);
+		BRANCH
+		if (Far < 1.4 && Far * 0.5 < Late)
+		{
+			const float Round = (atan2(Off.y, Off.x) / 6.2831853 + SomaIceOne(Own) + 1.0) * 5.0, Arm = floor(Round);
+			const float2 Its = SomaIceTwo(SomaIceHash(int2(int(Own & 0xffffu), int(Arm) % 5), Salt + 9u));
+			const float Long = 0.45 + 0.75 * Its.x, Angle = (Round - Arm - 0.5) * (6.2831853 / 5.0) + (Its.y - 0.5) * 0.5;
+			const float X = Far * cos(Angle), Side = Far * sin(Angle), Y = abs(Side);
+			const float S = (X - 0.7 * Y) / Barbs + (Side > 0.0 ? 0.5 : 0.0), Barb = floor(S);
+			const float Reach = max((0.34 + 0.3 * SomaIceTwo(SomaIceHash(int2(int(Barb) + 100 * int(Arm), int(Own & 0xffu)), Salt + 3u)).x) * (1.0 - X / (1.25 * Long)), 0.0) * saturate(3.0 * X);
+			const float Line = min(1.1 * Y, X > 0.0 && Y < Reach ? abs(S - Barb - 0.5) * Barbs * 0.82 : 1.0);
+			const float Here = Far / Long * 0.62 + 0.5 * smoothstep(0.0, 0.42 * Barbs + Blur, Line);
+			if (Here < Late)
+			{
+				Late = Here;
+				High = (1.0 - smoothstep(0.0, 0.4 * Barbs + Blur, Line)) * (1.0 - 0.5 * saturate(Far / Long));
+			}
+		}
+	}
+	return float2(Late, High);
+}
+
+/** The floe that a place is in. X: how far it is from its edge (m); Y: when that edge cracks (0 first, 1 last); Z: how far it is from the nearest edge that comes open as they part, for some stay joined (m); W: a number of its own. */
+float4 SomaIceFloes(float2 P)
+{
+	const float2 A = P / SomaFloeSize;
+	const int2 In = int2(floor(A));
+	float Nearest = 1.e9;
+	float2 Middle = 0.0;
+	uint Own = 0u;
+	LOOP
+	for (int n = 0; n < 9; ++n)
+	{
+		const int2 Cell = In + int2(n % 3 - 1, n / 3 - 1);
+		const uint Hash = SomaIceHash(Cell, 0u);
+		const float2 At = float2(Cell) + 0.12 + 0.76 * SomaIceTwo(Hash), Off = At - A;
+		const float Far = dot(Off, Off);
+		if (Far < Nearest)
+		{
+			Nearest = Far;
+			Middle = At;
+			Own = Hash;
+		}
+	}
+	float Edge = 1.e9, When = 0.0, Opens = 1.e9;
+	LOOP
+	for (int m = 0; m < 25; ++m)
+	{
+		const int2 Cell = In + int2(m % 5 - 2, m / 5 - 2);
+		const uint Hash = SomaIceHash(Cell, 0u);
+		const float2 To = float2(Cell) + 0.12 + 0.76 * SomaIceTwo(Hash) - Middle;
+		const float Far = length(To);
+		if (Far > 1.e-3)
+		{
+			const float Here = dot(Middle + 0.5 * To - A, To / Far);
+			const float Then = float(((Hash ^ Own) * 0x85ebca6bu) >> 16) / 65535.0;
+			if (Here < Edge)
+			{
+				Edge = Here;
+				When = Then;
+			}
+			Opens = min(Opens, Then < 0.76 ? Here : 1.e9);
+		}
+	}
+	return float4(Edge * SomaFloeSize, When, Opens * SomaFloeSize, SomaIceOne(Own));
+}
+
+/** How a number changes over the surface, from how it changes over the picture: per metre either way. */
+float2 SomaIceSlope(float Of, float2 Gx, float2 Gy)
+{
+	const float2 Changes = float2(DDX(Of), DDY(Of));
+	const float Whole = Gx.x * Gy.y - Gx.y * Gy.x;
+	return float2(Changes.x * Gy.y - Changes.y * Gx.y, Changes.y * Gx.x - Changes.x * Gy.x) / (abs(Whole) > 1.e-12 ? Whole : 1.e-12);
+}
+
+struct FSomaIce
+{
+	/** How much of what is under it the frost covers (0 to 1), how white it is there (0: clear ice; 1: frost), how rough, and whether it is there at all (above 0.5). */
+	float Covers;
+	float White;
+	float Rough;
+	float Is;
+	/** The way it faces, on the surface: x and y along that, z out of it. */
+	float3 Faces;
+};
+
+/**
+ * The ice at a place of the pool (P, m from its corner). Cold: how far it is frozen (1: as cold as can be); Cracks: how far it is cracked (1: it gives way); Melts: it has been solid, and melts (1). ToEye: the way to the
+ * eye, on the surface as Faces is. Sets: 1, its liquid gets solid; 0, only thicker. Frosts: how much frost lies on it (1: as on ice). Rises: how high the liquid stood there, over its level, as it set (cm).
+ */
+FSomaIce SomaIceAt(float2 P, float Cold, float Cracks, float Melts, float3 ToEye, float Sets, float Frosts, float Rises)
+{
+	const float2 Gx = DDX(P), Gy = DDY(P);
+	const float Point = max(max(length(Gx), length(Gy)), 1.e-5);
+	// (as soon as any of it has given way: at its rim it is to go with the rest, and not to stay behind as a seam of frost)
+	Melts = smoothstep(0.1, 0.3, Melts);
+	const float Left = saturate(Cold);
+	Cold = Melts > 0.5 ? 1.0 : Left;
+
+	const float2 W = SomaIceWavers(P, 0.13, 0.012, 0.0);
+	const float2 Large = SomaIceFeathers(W, 0.3, 0.07, 0x51u, Point / 0.3), Small = SomaIceFeathers(W, 0.105, 0.15, 0x77u, Point / 0.105);
+	const float Frost = smoothstep(-0.07, 0.07, 1.12 * Cold - min(0.8 * Large.x, 0.62 * Small.x + 0.3));
+	const float High = max(Large.y, 0.75 * Small.y), Hard = Sets * smoothstep(0.82, 1.0, Cold);
+	const float Clouds = SomaIceClouds(SomaIceWavers(P, 0.3, 0.05, 0.0) * 4.2 + 3.0, 4);
+	const float Grain = lerp(SomaIceClouds(P * 170.0, 2), 0.5, saturate(Point * 170.0 - 0.3));
+	// (the wind of a breath blows it out of the hollows, and it stays on the crests, more here and less there)
+	const float Crest = smoothstep(0.02, 0.45, Rises + 0.25 * (Clouds - 0.5) + 0.12 * (High - 0.4)) * (0.45 + 0.55 * smoothstep(0.25, 0.60, Clouds));
+	// (and along its rim, where the ice is thinnest, frost lies white and reaches inwards in feathers, further in one place than in another)
+	const float Rime = 1.0 - smoothstep(0.50, 0.82, Left + 0.26 * (High - 0.4) + 0.22 * (SomaIceNoise(P * 7.0 + 2.0) - 0.5));
+	const float White = saturate(max(max(Crest, Rime), 0.5 * smoothstep(0.60, 0.74, Clouds) * High));
+
+	const float4 Floe = SomaIceFloes(SomaIceWavers(SomaIceWavers(P, 0.21, 0.022, 3.0), 0.045, 0.0055, 5.0));
+	const float Goes = saturate((Cracks - 0.55 * Floe.y) / 0.45);
+	const float Wide = (0.0005 + 0.0075 * Goes * Goes) * (0.55 + 0.9 * SomaIceNoise(P * 21.0 + 4.0));
+	const float Few = 0.55 * smoothstep(0.52, 0.66, SomaIceNoise(P * 2.3 + 11.0));
+	const float Hairs = (1.0 - smoothstep(0.0008, 0.0032 + 0.7 * Point, Floe.x)) * max(saturate(4.0 * Goes), Few) * Hard;
+	const float Gaps = (1.0 - smoothstep(0.7 * Wide, Wide + Point, Floe.x)) * saturate(3.0 * Goes - 0.75) * (1.0 - Melts);
+
+	FSomaIce Ice;
+	const float Thin = Frost * (0.34 + 0.5 * High), Sheet = 0.09 + 0.09 * Clouds + 0.70 * White + 0.12 * High * (1.0 - White) - 0.08 * Grain;
+	Ice.Covers = saturate(max(Frosts * lerp(Thin, Sheet, Hard), 0.95 * Hairs)) * (1.0 - Gaps);
+	Ice.White = saturate(max(lerp(1.0, White + 0.3 * High, Hard), Hairs));
+
+	// Where it has given way: so far from its edge a floe has melted already, and what is left of it is thinner, clearer and wet.
+	const float Gone = 0.004 + (1.0 - Left) * (0.125 * (0.75 + 0.5 * Floe.w)) + (1.0 - Left) * 0.02 * (SomaIceNoise(P * 17.0) - 0.5);
+	const float Rim = Melts * (1.0 - smoothstep(0.0, 0.011 + Point, Floe.z - Gone));
+	Ice.Covers = saturate(Ice.Covers * lerp(1.0, 0.4 + 0.6 * Left, Melts) + 0.35 * Rim);
+	Ice.Is = lerp(Frost > 0.02 ? 1.0 : 0.0, Floe.z > Gone ? 1.0 : 0.0, Melts > 0.5 ? 1.0 : 0.0);
+	Ice.Rough = lerp(0.09, 0.58, Ice.White) * lerp(1.0, 0.4, Melts);
+
+	const float Stands = lerp(0.3, 1.0, Frosts) * High * 0.55 * (1.0 - 0.55 * Hard) + 0.35 * Clouds * Hard + 0.12 * Grain - 0.8 * Gaps;
+	const float2 Leans = 0.0026 * SomaIceSlope(Stands, Gx, Gy) + (1.1 * Rim) * SomaIceSlope(Floe.z, Gx, Gy);
+	Ice.Faces = normalize(float3(-clamp(Leans, -1.5, 1.5), 1.0));
+	return Ice;
+}

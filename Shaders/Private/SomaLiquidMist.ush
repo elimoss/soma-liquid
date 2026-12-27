@@ -1,0 +1,64 @@
+/**
+ * The mist between a clear liquid and what is seen through it.
+ *
+ * Unreal draws its water, which is how the liquids are shaded, before its fog, and lays that over it from whoever looks to the liquid's skin. What lies behind that skin it leaves without any: right for
+ * liquid that lies on something, and an animal of clear liquid, or a stream of it, was a dark patch in a misty room, with the stones behind it plain to see. (Its own setting for that,
+ * r.Water.SingleLayer.UnderwaterFogWhenCameraIsAboveWater, lays all the mist between whoever looks and what is behind on that too, and what is between them and the liquid is then there twice: a thin film
+ * on a misty floor was a pale sheet with it.) Here it is what there is between the two and no more: how much of what is behind comes through it, and the light that it throws towards whoever looks.
+ *
+ * Read by the liquids' materials (SomaLiquidLooksCommandlet.cpp).
+ */
+#pragma once
+
+// (The fog is known in the pass that draws the water. In all others there is none here.)
+#if PIXELSHADER && MATERIAL_SHADINGMODEL_SINGLELAYERWATER && SHADING_PATH_DEFERRED && defined(IS_BASE_PASS) && IS_MOBILE_BASE_PASS == 0
+	#define SOMA_LIQUID_MIST 1
+	// (the engine gives these their names further on, for the same functions)
+	#ifndef FogStruct
+		#define FogStruct OpaqueBasePass.Shared.Fog
+		#define SOMA_LIQUID_MIST_NAMED 1
+	#endif
+	#ifndef ReflectionStruct
+		#define ReflectionStruct OpaqueBasePass.Shared.Reflection
+		#define SOMA_LIQUID_MIST_NAMED_SKY 1
+	#endif
+	#include "/Engine/Private/HeightFogCommon.ush"
+	#ifdef SOMA_LIQUID_MIST_NAMED
+		#undef FogStruct
+		#undef SOMA_LIQUID_MIST_NAMED
+	#endif
+	#ifdef SOMA_LIQUID_MIST_NAMED_SKY
+		#undef ReflectionStruct
+		#undef SOMA_LIQUID_MIST_NAMED_SKY
+	#endif
+#else
+	#define SOMA_LIQUID_MIST 0
+#endif
+
+#if SOMA_LIQUID_MIST
+/** All the mist from whoever looks to so far along the way to a point of the picture: the light that it throws towards them (rgb), and how much comes through it (a). Way: to where the depth is one. */
+float4 SomaLiquidMistTo(FMaterialPixelParameters Parameters, float3 Way, float Depth)
+{
+	const float2 On = min((Parameters.SvPosition.xy - ResolvedView.ViewRectMin.xy) * View.VolumetricFogSVPosToVolumeUV, View.VolumetricFogUVMax);
+	return CombineVolumetricFog(CalculateHeightFog(Way * Depth), float3(On, ComputeNormalizedZSliceFromDepth(Depth)), 0, Depth);
+}
+#endif
+
+/** The mist between the liquid's skin, which is ToIt away (as depths are, cm), and what is seen through it there, BehindIt away: the light that it throws (rgb) and how much comes through it (a), both as they are at the skin. */
+float4 SomaLiquidMist(FMaterialPixelParameters Parameters, float ToIt, float BehindIt)
+{
+	float4 Is = float4(0.0, 0.0, 0.0, 1.0);
+#if SOMA_LIQUID_MIST
+	// (less than a hand's breadth of it is nothing to be seen)
+	const float Near = max(ToIt, 1.0), Far = min(BehindIt, 1000000.0);
+	BRANCH
+	if (Far - Near > 5.0)
+	{
+		const float3 Way = Parameters.WorldPosition_CamRelative / Near;
+		const float4 Here = SomaLiquidMistTo(Parameters, Way, Near), There = SomaLiquidMistTo(Parameters, Way, Far);
+		const float Comes = max(Here.a, 0.01);
+		Is = float4(max(There.rgb - Here.rgb, 0.0) / Comes, saturate(There.a / Comes));
+	}
+#endif
+	return Is;
+}

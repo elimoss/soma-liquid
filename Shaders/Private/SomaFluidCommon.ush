@@ -1,0 +1,202 @@
+// The loose liquid's step on the graphics chip: what all of its passes share.
+// The same step as FSomaFluidSolver::Substep in SomaFluidSolver.cpp, which says why each part is as it is: what is
+// written there about the liquid is not written again here. The two are to stay the same; soma.FluidGpuCheck runs
+// both from the same liquid and says how far apart they come out.
+#pragma once
+
+#include "/Engine/Public/Platform.ush"
+
+// As many of those near a particle as are kept (FSomaFluidSolver::MostNear).
+#define MOST_NEAR 40
+#define NOTHING 0xFFFFFFFFu
+
+// ---- What a step goes by
+
+// How many particles there are, and how many buckets their grid has, less one (a power of two, less one).
+uint Count;
+uint BucketMask;
+// How long the step is (s), and one over it.
+float Dt;
+// How far apart particles lie at rest, how far one feels another, and one over that (cm).
+float Spacing;
+float Far;
+float Per;
+// How much lies round a particle of the liquid at rest.
+float RestCrowd;
+float Rubs;
+float TopSpeed;
+float3 Gravity;
+// How much of what the last step's evening out did is laid on before this one's.
+float Lays;
+// How much longer the step is than the one that the pressures are from (1: just as long).
+float PressLonger;
+// How long the step before this one was, for the strands that are drawn out in it (s; nothing: there was none).
+float StepWas;
+
+// ---- Per liquid: how hard it is to shear, how hard it holds together, how hard it clings; its brakes on a solid
+
+struct FSomaFluidStuffHere
+{
+	float Viscosity;
+	float Coheres;
+	float Clings;
+	float Drags;
+	float Pins;
+	float Stays;
+	// (how far what lies thin on a solid is drawn as a film)
+	float Wets;
+	// (its strands: how stiff, for how long they remember, how far they are drawn until they are taut and until they break, how long they take to knit)
+	float Springs;
+	float Remembers;
+	float Stretches;
+	float Tears;
+	float Knits;
+};
+StructuredBuffer<FSomaFluidStuffHere> Stuffs;
+
+// What a particle is, in the bits of the fourth number of how it goes: which liquid (the lowest eight of them); how cold it is (the next eight, in 255ths: FSomaFluidSolver::ColdnessOf);
+// and whether it is frozen solid (the one after those: FSomaFluidSolver::IsSet). The game says so between the steps, and none of them changes it.
+
+uint KindIn(uint Is)
+{
+	return Is & 0xff;
+}
+
+uint ColdnessIn(uint Is)
+{
+	return (Is >> 8) & 0xff;
+}
+
+bool SetIn(uint Is)
+{
+	return (Is & 0x10000) != 0;
+}
+
+// ---- Small things
+
+/** How much a particle counts for at so far from another (the square of that, as a share of the reach): SomaFluidCounts. */
+float CountsAt(float FarSquared)
+{
+	const float K = max(1.f - FarSquared, 0.f);
+	return K * K * K;
+}
+
+/** How much what lies next to a particle at so far from it (the square of that, as a share of the reach) counts for as that side of it: SomaFluidSides. */
+float SidesAt(float FarSquared)
+{
+	return max(1.f - FarSquared * FarSquared, 0.f);
+}
+
+/** FMath::SmoothStep. */
+float Eased(float A, float B, float X)
+{
+	const float T = saturate((X - A) / (B - A));
+	return T * T * (3.f - 2.f * T);
+}
+
+/** No longer than so much. */
+float3 AtMost(float3 V, float Most)
+{
+	const float Squared = dot(V, V);
+	return Squared > Most * Most ? V * (Most / sqrt(Squared)) : V;
+}
+
+/** A symmetric 3 by 3, told as xx, yy, zz and xy, xz, yz, times a vector: SomaFluidTimes. */
+float3 SymTimes(float3 Straight, float3 Cross, float3 Of)
+{
+	return Straight * Of + float3(Cross.x * Of.y + Cross.y * Of.z, Cross.x * Of.x + Cross.z * Of.z, Cross.y * Of.x + Cross.z * Of.y);
+}
+
+/** And turned round. What next to nothing is left of (its determinant is less than Least) has no such: nothing. */
+void SymTurned(inout float3 Straight, inout float3 Cross, float Least)
+{
+	const float3 S = Straight, C = Cross;
+	const float3 Row = float3(S.y * S.z - C.z * C.z, C.y * C.z - C.x * S.z, C.x * C.z - C.y * S.y);
+	const float Det = S.x * Row.x + C.x * Row.y + C.y * Row.z, Over = Det >= Least ? 1.f / Det : 0.f;
+	Straight = float3(Row.x, S.x * S.z - C.y * C.y, S.x * S.y - C.x * C.x) * Over;
+	Cross = float3(Row.y, Row.z, C.x * C.y - S.x * C.z) * Over;
+}
+
+/**
+ * What holds a particle by so much whichever way (Own, more than nothing) and besides along lines (the sum of their squares), turned round. It goes by the powers
+ * of Own, none of which can be less than nothing: where the lines hold some thousand times as hard as the rest does, the determinant of the two in one
+ * has lost all its digits. (SomaFluidTurned)
+ */
+void SymTurnedWith(float Own, inout float3 Straight, inout float3 Cross)
+{
+	const float3 S = Straight, C = Cross;
+	const float3 Minor = max(float3(S.y * S.z - C.z * C.z, S.x * S.z - C.y * C.y, S.x * S.y - C.x * C.x), 0.f);
+	const float3 Mixed = float3(C.y * C.z - C.x * S.z, C.x * C.z - C.y * S.y, C.x * C.y - S.x * C.z);
+	const float Over = 1.f / (Own * (Own * (Own + S.x + S.y + S.z) + Minor.x + Minor.y + Minor.z) + max(S.x * Minor.x + C.x * Mixed.x + C.y * Mixed.y, 0.f));
+	Straight = (Minor + Own * (Own + float3(S.y + S.z, S.x + S.z, S.x + S.y))) * Over;
+	Cross = (Mixed - Own * C) * Over;
+}
+
+int3 CellAt(float3 P)
+{
+	return int3(floor(P * Per));
+}
+
+/** (Four by four by four cells side by side, and only such blocks scattered: what lies next to a particle is then next to it in memory as well.) */
+uint BucketOf(int3 Cell)
+{
+	const uint3 Block = uint3(Cell >> 2), In = uint3(Cell & 3);
+	const uint Goes = (Block.x * 73856093u) ^ (Block.y * 19349663u) ^ (Block.z * 83492791u);
+	return ((Goes << 6) | In.x | (In.y << 2) | (In.z << 4)) & BucketMask;
+}
+
+/** Where the n-th of what is kept per neighbour of a particle is: 32 particles side by side, which is as many as are worked on at a time. */
+uint NearAt(uint i, uint n)
+{
+	return ((i >> 5) * MOST_NEAR + n) * 32 + (i & 31);
+}
+
+// ---- Reads that need not wait for each other. What a search takes on the chip is less how much it reads than how often it
+// has to wait for what it has read before it knows what to read next: some hundreds of such waits one after the other in
+// one particle, and all of the pass takes as long as they do. So where nine runs of a list begin and end is read at once,
+// and then so many of what is in them at a time (AT_ONCE), as if they were one run.
+
+#define AT_ONCE 4
+
+struct FNineRuns
+{
+	// (how many come before each of them; and what has to be added to which of all of them it is to have where in the list it is)
+	uint Before[9];
+	uint From[9];
+	uint Num;
+};
+
+FNineRuns NineRuns(uint Begins[9], uint Has[9])
+{
+	FNineRuns Runs;
+	Runs.Num = 0;
+	[unroll] for (uint r = 0; r < 9; ++r)
+	{
+		Runs.Before[r] = Runs.Num;
+		Runs.From[r] = Begins[r] - Runs.Num;
+		Runs.Num += Has[r];
+	}
+	return Runs;
+}
+
+/** Where in the list the n-th of all of them is, and which of the nine runs it is in. */
+uint InRuns(FNineRuns Runs, uint n, out uint Which)
+{
+	uint From = Runs.From[0];
+	Which = 0;
+	[unroll] for (uint r = 1; r < 9; ++r)
+	{
+		if (n >= Runs.Before[r])
+		{
+			From = Runs.From[r];
+			Which = r;
+		}
+	}
+	return From + n;
+}
+
+/** Whether a number is one at all. (Told by its bits: the compiler takes isnan() for never true.) */
+bool IsNumber(float V)
+{
+	return (asuint(V) & 0x7F800000u) != 0x7F800000u;
+}
