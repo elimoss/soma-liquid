@@ -121,7 +121,11 @@ void USomaMeltComponent::BeginPlay()
 void USomaMeltComponent::EndPlay(const EEndPlayReason::Type Reason)
 {
 	PutBack();
-	Super::EndPlay(Reason);
+	if (HasBegunPlay())
+	{
+		// (or whoever heard that has taken all of it away meanwhile)
+		Super::EndPlay(Reason);
+	}
 }
 
 bool USomaMeltComponent::Measures(FTransform& OutWhere, FVector3f& OutHalf) const
@@ -263,7 +267,7 @@ bool USomaMeltComponent::Photographs(int32 Many)
 		PhotoRelief = Photos->Relief;
 		PhotoDeep = Photos->Deep;
 		PhotoRest = Photos->Rest;
-		PhotoSides = { Photos->Wide, Photos->Narrow, Photos->Tries[0], Photos->Tries[1], Photos->Tries[2] };
+		PhotoSides = { Photos->First[0], Photos->First[1], Photos->First[2], Photos->First[3], Photos->Tries[0], Photos->Tries[1], Photos->Tries[2] };
 	}
 	if (!Photos->Takes(Camera, Many))
 	{
@@ -806,6 +810,11 @@ void USomaMeltComponent::TickComponent(float DeltaTime, ELevelTick TickType, FAc
 	if (!bSwapped && (!FApp::CanEverRender() || Fluid->IsDrawn(Number) || Since > SomaMeltUnseen))
 	{
 		Swaps();
+		if (!IsRegistered())
+		{
+			// (whoever heard that it is seen as liquid now has taken it away)
+			return;
+		}
 	}
 	// (Not before its liquid has taken the thing's place, however soon it was told to set: it would stay out of the picture for good, and the thing in it. Nor if it has been told to melt again since.)
 	if (Hard >= 1.f && Hardens > 0.f && bSwapped)

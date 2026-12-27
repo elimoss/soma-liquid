@@ -30,5 +30,7 @@ private:
 	bool bAny = false;
 	FVector3f Tone = FVector3f::ZeroVector;
 	FIntPoint Sizes[2];
+	/** (the colour in eight bits a number and finer where it is dark, as FColor has it, or in sixteen; and the other likewise, but even) */
+	bool bEight[2] = {};
 	TUniquePtr<FRHIGPUTextureReadback> Back[2];
 };

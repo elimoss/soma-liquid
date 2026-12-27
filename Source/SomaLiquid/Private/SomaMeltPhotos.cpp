@@ -232,13 +232,17 @@ bool FSomaMeltPhotos::Begin(USceneComponent* By, const FWhat& InWhat, TObjectPtr
 	const auto Across = [Points](double Broad) { return FMath::Max(FMath::RoundToInt32(2.0 * Broad * Points), 16); };
 	Size = Sides > 1 ? FIntPoint(Across(Half.GetMax())) : FIntPoint(Across(Half.Y), Across(Half.X));
 	const FIntPoint Sheet = Sides > 1 ? FIntPoint(3 * Size.X, 2 * Size.Y) : Size;
-	Colour = SomaMeltSheet(By, Sheet, RTF_RGBA16f, true);
-	Relief = SomaMeltSheet(By, Sheet, RTF_RGBA16f, true);
-	Deep = SomaMeltSheet(By, Sheet, RTF_R16f, false);
+	// (What a material says of its colour, and of the rest, the engine itself keeps in eight bits a number, the colour finer where it is dark: in as many nothing of it is lost. The way that it faces goes below nought.)
+	const auto Lays = [&](int32 Kind, ETextureRenderTargetFormat Format, bool bMips)
+	{
+		First[Kind] = Sides > 1 ? SomaMeltSheet(By, Size, Format, false) : nullptr;
+		return SomaMeltSheet(By, Sheet, Format, bMips);
+	};
+	Colour = Lays(0, RTF_RGBA8_SRGB, true);
+	Relief = Lays(1, RTF_RGBA16f, true);
+	Deep = Lays(2, RTF_R16f, false);
 	// (What else the thing's material says isn't among what a camera can be asked for. A material of the plugin's lets it through, in place of what would make a picture of the light.)
-	Rest = Hands() ? SomaMeltSheet(By, Sheet, RTF_RGBA16f, true) : nullptr;
-	Wide = Sides > 1 ? SomaMeltSheet(By, Size, RTF_RGBA16f, false) : nullptr;
-	Narrow = Sides > 1 ? SomaMeltSheet(By, Size, RTF_R16f, false) : nullptr;
+	Rest = Hands() ? Lays(3, RTF_RGBA8, true) : nullptr;
 	Stands.Reset();
 	if (const UPrimitiveComponent* Of = What.Of[0].Get(); Of && SomaMeltDrawsDeeper(*Of))
 	{
@@ -292,7 +296,7 @@ bool FSomaMeltPhotos::Takes(USceneCaptureComponent2D* Camera, int32 Many)
 		UTextureRenderTarget2D* First;
 		ESceneCaptureSource Source;
 	};
-	const FEach Each[] = { { Colour, Wide, SCS_BaseColor }, { Relief, Wide, SCS_Normal }, { Deep, Narrow, SCS_SceneDepth }, { Rest, Wide, SCS_FinalColorHDR } };
+	const FEach Each[] = { { Colour, First[0], SCS_BaseColor }, { Relief, First[1], SCS_Normal }, { Deep, First[2], SCS_SceneDepth }, { Rest, First[3], SCS_FinalColorHDR } };
 	constexpr int32 Kinds = UE_ARRAY_COUNT(Each);
 	const FVector Half(What.Half);
 	const FQuat Turn = What.Where.GetRotation();

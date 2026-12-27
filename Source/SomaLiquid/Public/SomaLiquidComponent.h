@@ -291,6 +291,13 @@ public:
 	float GetSwell() const { return Swell; }
 
 	/**
+	 * Experimental. Who and what is at its surface: within a metre of it, or further off where frames are long, so that nobody comes to it from beyond that before the next one. Of all that physics moves, of whoever walks
+	 * (a pawn, by what it moves as) and of every character's mesh, but nothing of the pool's own actor. It looks for them in every frame. So whoever goes by this knows of something in the frame in which it goes in at the
+	 * latest, however fast it comes and however close by it was let go, and not half a second later. Nobody is at the surface of a film (bLies).
+	 */
+	const TSet<TWeakObjectPtr<UPrimitiveComponent>>& GetAtSurface() const { return AtSurface; }
+
+	/**
 	 * How long its work took in the last frame, on the game thread (ms). Not counted: the body working out its
 	 * skin, which it does once a frame in any case and does when the pool asks for it if the pool asks first.
 	 */
@@ -310,7 +317,7 @@ protected:
 	/**
 	 * What follows is for a class made on top of this one, in a plugin or a game that has bodies of its own.
 	 *
-	 * Looks twice a second for who and what may come into it. Here: every pawn that is near, and what physics moves.
+	 * Looks for who and what may come into it: twice a second, and at once when somebody comes to its surface who wasn't there when it last looked. Here: every pawn that is near, and what physics moves.
 	 */
 	virtual void FindBodies();
 	/** In each frame, before its waves are worked out: how much of its surface each of them covers now (Covers). Here that is all; whoever walks in it is wet with it as far up as they are under. */
@@ -347,6 +354,11 @@ protected:
 	TArray<FGoes> Goes;
 	void TendGoes();
 	void Heave(double Dt);
+
+	/** Looks who is at its surface in this frame (GetAtSurface). Whether somebody is who wasn't when it last looked round itself (Met). */
+	bool LooksAtSurface(double Dt);
+	TSet<TWeakObjectPtr<UPrimitiveComponent>> AtSurface;
+	TSet<TWeakObjectPtr<UPrimitiveComponent>> Met;
 
 	bool Prepare();
 	void Place();

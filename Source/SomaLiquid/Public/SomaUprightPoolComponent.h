@@ -130,7 +130,7 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Soma|Liquid", meta = (ClampMin = "0.1", ClampMax = "60"))
 	float FillsIn = 2.6f;
 
-	/** Whether it looks for whoever comes near by itself, four times a second. Off: it is told (Comes, Leaves, GoesThrough), and does nothing until then. */
+	/** Whether it looks for whoever comes near by itself: four times a second, and some twenty times while a player has it near and in view. Off: it is told (Comes, Leaves, GoesThrough), and does nothing until then. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Soma|Liquid")
 	bool bLooks = true;
 
@@ -194,6 +194,13 @@ public:
 	/** They are gone, in the middle of it too: what hung on to them parts, and it closes. */
 	UFUNCTION(BlueprintCallable, Category = "Soma")
 	void Leaves(AActor* Who);
+
+	/**
+	 * Experimental. From now on it climbs out along whoever that is, wherever they touch it: a coat of it creeps up on them, so far out of its plane at the most (cm) and so fast (cm/s), first on what has touched it first, and more of
+	 * them is covered the nearer they come. It holds nobody by that. 0 far: it lets go of them and falls back, in waves. Over by itself once they are gone (Leaves).
+	 */
+	UFUNCTION(BlueprintCallable, Category = "Soma")
+	void Climb(AActor* Who, float Out, float Pace = 90.f);
 
 	/** For this frame: a rod with round ends is there, from A to B (in the world), as thick as that, and goes so fast (cm/s). For whatever it can't find by itself. */
 	UFUNCTION(BlueprintCallable, Category = "Soma")
@@ -295,7 +302,7 @@ private:
 	void Resolves();
 	/** To what it is drawn in: how large its opening is. */
 	void SaysOpening(UMaterialInstanceDynamic* To) const;
-	void Looks();
+	void Looks(bool bAtAll);
 	/** Takes somebody's shapes up among those that it follows. */
 	void Knows(USceneComponent& Is, AActor* Who, const FVector* Going);
 	/** Everybody whom it follows, as rods in its own space. False: nobody is anywhere near its surface. */

@@ -291,6 +291,11 @@ void USomaLiquidTryCommandlet::Splashed(USomaLiquidComponent* Pool, FVector At, 
 	Told += double(Volume);
 }
 
+void USomaLiquidTryCommandlet::Passed(USomaUprightPoolComponent* Pool, AActor* Who, FVector At, FVector Going)
+{
+	Through.Emplace(Who, Going.X);
+}
+
 void USomaLiquidTryCommandlet::Iced(USceneComponent* What, ESomaIce Does, FVector At, float Area)
 {
 	++Ices[FMath::Clamp(int32(Does), 0, 2)];
@@ -459,18 +464,21 @@ void USomaLiquidTryCommandlet::Freezes(FSomaLiquidStage& On)
 
 void USomaLiquidTryCommandlet::Splashes(FSomaLiquidStage& On)
 {
-	const auto PoolAt = [&On](const FVector& At, ESomaLiquidPreset Of, float Deep)
+	// (in a world of its own: in the one where all else was tried every frame is a slow one, and this takes many)
+	FSomaLiquidStage In(TEXT("SomaLiquidSplashes"));
+	AStaticMeshActor* Floor = In.Block(FVector(900.0, 600.0, -25.0), FVector(3000.0, 4200.0, 50.0));
+	const auto PoolAt = [&In](const FVector& At, ESomaLiquidPreset Of, float Deep)
 	{
-		USomaLiquidComponent* Pool = USomaLiquidComponent::Pour(On.Block(At - FVector(0.0, 0.0, 60.0), FVector(1.0), false), At, 0.f, FVector2D(120.0, 120.0), Deep);
+		USomaLiquidComponent* Pool = USomaLiquidComponent::Pour(In.Block(At - FVector(0.0, 0.0, 60.0), FVector(1.0), false), At, 0.f, FVector2D(120.0, 120.0), Deep);
 		Pool->Preset = Of;
 		return Pool;
 	};
-	const FVector WaterAt(900.0, 900.0, 130.0), HoneyAt(900.0, 1300.0, 130.0), FlatAt(900.0, -900.0, 6.0);
+	const FVector WaterAt(900.0, 900.0, 130.0), HoneyAt(900.0, 1300.0, 130.0), LoneAt(900.0, 1700.0, 130.0), FlatAt(900.0, -900.0, 6.0);
 	const USomaLiquidComponent* Basin = PoolAt(WaterAt, ESomaLiquidPreset::Water, 120.f);
 	PoolAt(HoneyAt, ESomaLiquidPreset::Honey, 120.f);
 	PoolAt(FlatAt, ESomaLiquidPreset::Water, 5.f);
-	USomaSplashComponent* Splash = USomaSplashComponent::Of(On.World);
-	if (!Splash || Splash != USomaSplashComponent::Of(On.World, false))
+	USomaSplashComponent* Splash = USomaSplashComponent::Of(In.World);
+	if (!Splash || Splash != USomaSplashComponent::Of(In.World, false))
 	{
 		On.Finds(false, TEXT("there is one that makes pools splash, one and the same whoever asks"));
 		return;
@@ -494,20 +502,20 @@ void USomaLiquidTryCommandlet::Splashes(FSomaLiquidStage& On)
 	};
 	const auto Falls = [&](const FVector& Into)
 	{
-		AStaticMeshActor* Box = On.Block(Into + FVector(0.0, 0.0, 215.0), FVector(30.0));
+		AStaticMeshActor* Box = In.Block(Into + FVector(0.0, 0.0, 215.0), FVector(30.0));
 		Box->GetStaticMeshComponent()->SetCollisionProfileName(TEXT("PhysicsActor"));
 		Box->GetStaticMeshComponent()->SetSimulatePhysics(true);
 		const float Before = Splash->GetThrown();
 		Highest = 0.0;
 		for (int32 i = 0; i < 90; ++i)
 		{
-			On.Go(1.0 / 60.0);
+			In.Go(1.0 / 60.0);
 			Looks(Into);
 		}
 		Box->Destroy();
 		return double(Splash->GetThrown() - Before);
 	};
-	On.Go(0.6);
+	In.Go(0.6);
 	const double Water = Falls(WaterAt), WaterHigh = Highest;
 	const int32 Drops = Splash->GetNumThrown();
 	On.Finds(Water > 500.0 && Water < 20000.0 && WaterHigh > 30.0 && WaterHigh < 215.0, FString::Printf(TEXT("a box of 30 cm that falls 2 m deep into water strikes %.1f litres out of it (%d drops), up to %.0f cm high"), 0.001 * Water, Drops, WaterHigh));
@@ -533,9 +541,11 @@ void USomaLiquidTryCommandlet::Splashes(FSomaLiquidStage& On)
 		return Know;
 	};
 	const int32 Knew = SeenBefore(WaterAt), Could = Can;
-	On.Go(3.0);
+	In.Go(3.0);
 	const int32 Left = Splash->GetDrops() ? Splash->GetDrops()->GetNumParticles() : 0;
 	On.Finds(Left < Drops / 2, FString::Printf(TEXT("most of it falls back in: %d of the %d drops lie beside the pool three seconds later"), Left, Drops));
+	// (Without that floor from here on. What falls fast goes through a pool, which has no bottom here, would come back up from the floor and strike out as much again.)
+	Floor->Destroy();
 	const double Honey = Falls(HoneyAt);
 	// (Of water there is more than there may be drops of, so that much honey isn't far behind it.)
 	On.Finds(Honey > 100.0 && Honey < 0.75 * Water && Highest < 0.5 * WaterHigh, FString::Printf(TEXT("out of honey it is less, and not half as high: %.1f litres, up to %.0f cm"), 0.001 * Honey, Highest));
@@ -544,17 +554,127 @@ void USomaLiquidTryCommandlet::Splashes(FSomaLiquidStage& On)
 	const double Flat = Falls(FlatAt);
 	On.Finds(Flat == 0.0, FString::Printf(TEXT("and out of a pool of 5 cm nothing (%.1f litres)"), 0.001 * Flat));
 
+	// What is quick, and what is let go close by, is in it before anybody has looked round twice: a box of 20 cm that is shot into the water from so far over it, and told of or left to be found. The nearest is in it in its
+	// very first frame. However it comes, it strikes out as much as one that is known from the start.
+	double Swells = 0.0;
+	const auto Shoots = [&](const USomaLiquidComponent& Into, double From, double Pace, double FramesASecond, bool bTold)
+	{
+		AStaticMeshActor* Shot = In.Block(Into.GetComponentLocation() + FVector(0.0, 0.0, 10.0 + From), FVector(20.0));
+		UStaticMeshComponent* Its = Shot->GetStaticMeshComponent();
+		Its->SetCollisionProfileName(TEXT("PhysicsActor"));
+		Its->SetSimulatePhysics(true);
+		const double Begins = FMath::Sqrt(FMath::Max(FMath::Square(Pace) - 2.0 * 981.0 * From, 0.0));
+		Its->SetPhysicsLinearVelocity(FVector(0.0, 0.0, -Begins));
+		if (bTold)
+		{
+			// (what it takes such a box for by itself; the box's own space is five times as large)
+			Splash->AddThing(Its, FVector(-12.4, 0.0, 0.0), FVector(12.4, 0.0, 0.0), 11.3f);
+		}
+		const float Before = Splash->GetThrown();
+		Swells = 0.0;
+		// (as long after it has come to the surface, however long it falls: the jet out of the hole behind it comes later than the crown)
+		for (int32 i = 0; i < FMath::RoundToInt32(((Pace - Begins) / 981.0 + 1.0) * FramesASecond); ++i)
+		{
+			In.Go(1.0 / FramesASecond, FramesASecond);
+			Swells = FMath::Max(Swells, double(Into.GetSwell()));
+		}
+		Shot->Destroy();
+		// (what lies about of it on the floor by now would only take time)
+		if (USomaFluidComponent* Out = Splash->GetDrops())
+		{
+			Out->Clear();
+		}
+		return double(Splash->GetThrown() - Before);
+	};
+	// (so little of it that there are never more drops than there may be: what is left out then hangs on how the frames fall)
+	const int32 May = Splash->MostDrops;
+	Splash->MostDrops = 20000;
+	Splash->Strikes = 0.3f;
+	for (const double Pace : { 1200.0, 3000.0 })
+	{
+		for (const double FramesASecond : { 60.0, 24.0 })
+		{
+			In.Go(2.0);
+			const double Known = Shoots(*Basin, 300.0, Pace, FramesASecond, true);
+			FString Each;
+			double Least = UE_BIG_NUMBER, Most = 0.0;
+			for (const double From : { 300.0, 5.0, 150.0, 60.0 })
+			{
+				// (so long that each of them comes at another time since the last look round)
+				In.Go(1.13);
+				const double Its = Shoots(*Basin, From, Pace, FramesASecond, false);
+				Least = FMath::Min(Least, Its);
+				Most = FMath::Max(Most, Its);
+				Each += FString::Printf(TEXT("%s%.2f"), Each.IsEmpty() ? TEXT("") : TEXT(", "), 0.001 * Its);
+			}
+			// (chance tears each of them otherwise)
+			On.Finds(Known > 200.0 && Least > 0.4 * Known && Most < 2.5 * Known, FString::Printf(TEXT("a box that strikes the water at %.0f m/s, let go from 3 m to 5 cm over it, strikes as much out as one that it was told of (%.2f litres), at %.0f frames a second: %s"),
+				0.01 * Pace, 0.001 * Known, FramesASecond, *Each));
+		}
+	}
+	Splash->MostDrops = May;
+	Splash->Strikes = 1.f;
+	// (and a pool that lets nothing go, so that nobody but itself looks for what falls in, makes a ring for each of them)
+	USomaLiquidComponent* Lone = PoolAt(LoneAt, ESomaLiquidPreset::Water, 120.f);
+	Lone->bLoose = false;
+	Lone->Calms = 5.f;
+	for (const double FramesASecond : { 60.0, 24.0 })
+	{
+		FString Each;
+		double Least = UE_BIG_NUMBER, Most = 0.0;
+		for (const double From : { 300.0, 5.0, 150.0, 60.0 })
+		{
+			In.Go(1.13);
+			Shoots(*Lone, From, 1200.0, FramesASecond, false);
+			Least = FMath::Min(Least, Swells);
+			Most = FMath::Max(Most, Swells);
+			Each += FString::Printf(TEXT("%s%.1f"), Each.IsEmpty() ? TEXT("") : TEXT(", "), Swells);
+		}
+		On.Finds(Least > 1.0 && Least > 0.5 * Most, FString::Printf(TEXT("and each of those that strike it at 12 m/s makes a ring in a pool by itself, at %.0f frames a second as high as %s cm"), FramesASecond, *Each));
+	}
+
+	// An upright pool hears of each that goes through it and has drops struck out of it, too: boxes of 22 cm, let go so far before its opening or behind it, and so fast. (At rest it looks round no more than four times a second
+	// where no player has it in view. The first of them is a slow one, and wakes it.)
+	USomaUprightPoolComponent* Upright = SomaLiquidTry::Alone<USomaUprightPoolComponent>(In.World, FVector(900.0, 2100.0, 10.0), [](USomaUprightPoolComponent& Is) { Is.Preset = ESomaLiquidPreset::Water; Is.bKeepsDrops = true; });
+	Upright->OnPassed.AddDynamic(this, &USomaLiquidTryCommandlet::Passed);
+	Upright->Fill(true, true);
+	In.Go(0.5);
+	struct FThrown
+	{
+		double From, Goes;
+	};
+	int32 Heard = 0, All = 0, Fewest = MAX_int32;
+	FString Strike;
+	for (const FThrown& Is : { FThrown{ -150.0, 300.0 }, FThrown{ -16.0, 1200.0 }, FThrown{ 60.0, -1200.0 }, FThrown{ -110.0, 1200.0 }, FThrown{ -16.0, 3000.0 }, FThrown{ 140.0, -3000.0 } })
+	{
+		AStaticMeshActor* Box = In.Block(Upright->GetComponentLocation() + FVector(Is.From, 0.0, 110.0), FVector(22.0));
+		Box->GetStaticMeshComponent()->SetCollisionProfileName(TEXT("PhysicsActor"));
+		Box->GetStaticMeshComponent()->SetSimulatePhysics(true);
+		Box->GetStaticMeshComponent()->SetPhysicsLinearVelocity(FVector(Is.Goes, 0.0, 0.0));
+		Through.Reset();
+		const int32 Before = Upright->GetNumThrown();
+		In.Go(0.7);
+		const int32 Out = Upright->GetNumThrown() - Before;
+		++All;
+		Heard += Through.Num() == 1 && Through[0].Key == Box && Through[0].Value * Is.Goes > 0.0 ? 1 : 0;
+		Fewest = FMath::Min(Fewest, Out);
+		Strike += FString::Printf(TEXT("%s%d"), Strike.IsEmpty() ? TEXT("") : TEXT(", "), Out);
+		Box->Destroy();
+	}
+	Upright->GetOwner()->Destroy();
+	On.Finds(Heard == All && Fewest > 40, FString::Printf(TEXT("an upright pool tells of %d of %d boxes that are thrown through it at up to 30 m/s, let go from 1.5 m to 16 cm from it, and of the drops in it they strike %s"), Heard, All, *Strike));
+
 	// What it has to be told of: an oar, swept through the water by hand at 2 m/s and then at 10 cm/s, and at 2 m/s again once it is no longer said to splash.
-	AStaticMeshActor* Oar = On.Block(WaterAt + FVector(-100.0, 0.0, 0.0), FVector(10.0), false);
+	AStaticMeshActor* Oar = In.Block(WaterAt + FVector(-100.0, 0.0, 0.0), FVector(10.0), false);
 	const auto Sweeps = [&](double Pace)
 	{
 		const float Before = Splash->GetThrown();
 		Oar->SetActorLocation(WaterAt + FVector(-0.5 * Pace, 0.0, 0.0), false, nullptr, ETeleportType::TeleportPhysics);
-		On.Go(0.5);
+		In.Go(0.5);
 		for (int32 i = 1; i <= 60; ++i)
 		{
 			Oar->SetActorLocation(WaterAt + FVector(Pace * (double(i) / 60.0 - 0.5), 0.0, 0.0));
-			On.Go(1.0 / 60.0);
+			In.Go(1.0 / 60.0);
 		}
 		return double(Splash->GetThrown() - Before);
 	};
@@ -565,20 +685,20 @@ void USomaLiquidTryCommandlet::Splashes(FSomaLiquidStage& On)
 	On.Finds(Quick > 20.0 && Slow == 0.0 && Untold == 0.0, FString::Printf(TEXT("a pole swept through the water at 2 m/s throws %.2f litres, at 10 cm/s %.2f, and once it is taken off the list %.2f"), 0.001 * Quick, 0.001 * Slow, 0.001 * Untold));
 
 	// What bursts out of it: a ball of 30 cm, by hand from 80 cm under the surface up through it, as fast as somebody leaps and then slowly; and slowly in again.
-	AStaticMeshActor* Ball = On.Block(WaterAt - FVector(0.0, 0.0, 80.0), FVector(1.0), false);
+	AStaticMeshActor* Ball = In.Block(WaterAt - FVector(0.0, 0.0, 80.0), FVector(1.0), false);
 	// (how far the surface rises and sinks meanwhile a hand's breadth from it, and how high the ring is that comes by 80 cm from there)
 	double Rose = 0.0, Sank = 0.0, Ring = 0.0;
 	const auto Goes = [&](double From, double Far, double Pace)
 	{
 		Ball->SetActorLocation(WaterAt + FVector(0.0, 0.0, From), false, nullptr, ETeleportType::TeleportPhysics);
-		On.Go(0.6);
+		In.Go(0.6);
 		const float Before = Splash->GetThrown();
 		Highest = Rose = Sank = Ring = 0.0;
 		const int32 Frames = FMath::CeilToInt32(60.0 * Far / FMath::Abs(Pace));
 		for (int32 i = 1; i <= Frames; ++i)
 		{
 			Ball->SetActorLocation(WaterAt + FVector(0.0, 0.0, From + Pace * double(i) / 60.0));
-			On.Go(1.0 / 60.0);
+			In.Go(1.0 / 60.0);
 			Looks(WaterAt);
 			const double Beside = double(Basin->GetSurfaceHeight(WaterAt + FVector(25.0, 0.0, 0.0))) - WaterAt.Z;
 			Rose = FMath::Max(Rose, Beside);
@@ -590,20 +710,20 @@ void USomaLiquidTryCommandlet::Splashes(FSomaLiquidStage& On)
 	Splash->AddThing(Ball->GetRootComponent(), FVector::ZeroVector, FVector::ZeroVector, 15.f);
 	const double Leaps = Goes(-80.0, 400.0, 450.0), LeapsHigh = Highest, Slips = Goes(-60.0, 120.0, 40.0) + Goes(60.0, 120.0, -40.0);
 	// (with nothing thrown, for what falls back in moves the surface too)
-	On.Go(4.0);
+	In.Go(4.0);
 	Splash->Strikes = 0.f;
 	Goes(-80.0, 400.0, 450.0);
 	const double SinksBy = Sank, SinksRing = Ring;
-	On.Go(4.0);
+	In.Go(4.0);
 	Goes(320.0, 400.0, -450.0);
 	const double RisesBy = Rose, RisesRing = Ring;
-	On.Go(4.0);
+	In.Go(4.0);
 	Goes(-60.0, 120.0, 40.0);
 	const double SlipsBy = FMath::Max(Rose, Sank);
 	Splash->Strikes = 1.f;
 	Splash->RemoveThing(Ball->GetRootComponent());
 	Ball->Destroy();
-	On.Go(4.0);
+	In.Go(4.0);
 	// (Thrown up as fast as that something rises 103 cm, and what the ball lifts leaves its top up to a sixth faster than it goes itself.)
 	On.Finds(Leaps > 500.0 && Leaps < 14000.0 && LeapsHigh > 60.0 && LeapsHigh < 150.0 && Slips == 0.0,
 		FString::Printf(TEXT("a ball of 30 cm that bursts out of the water at 4.5 m/s draws %.1f litres after it, up to %.0f cm high, and one that slips out and in at 40 cm/s nothing (%.2f litres)"), 0.001 * Leaps, LeapsHigh, 0.001 * Slips));
@@ -613,33 +733,33 @@ void USomaLiquidTryCommandlet::Splashes(FSomaLiquidStage& On)
 	// Somebody, by the shapes that their physics asset has.
 	if (USkeletalMesh* Mesh = LoadObject<USkeletalMesh>(nullptr, TEXT("/Engine/Tutorial/SubEditors/TutorialAssets/Character/TutorialTPP.TutorialTPP")))
 	{
-		ASkeletalMeshActor* Body = On.World->SpawnActor<ASkeletalMeshActor>(WaterAt + FVector(0.0, 0.0, 120.0), FRotator::ZeroRotator);
+		ASkeletalMeshActor* Body = In.World->SpawnActor<ASkeletalMeshActor>(WaterAt + FVector(0.0, 0.0, 120.0), FRotator::ZeroRotator);
 		USkeletalMeshComponent* Skin = Body->GetSkeletalMeshComponent();
 		Skin->SetSkeletalMesh(Mesh);
 		Skin->SetCollisionProfileName(TEXT("Ragdoll"));
 		Skin->SetSimulatePhysics(true);
 		const float Before = Splash->GetThrown();
-		On.Go(1.5);
+		In.Go(1.5);
 		const double Theirs = double(Splash->GetThrown() - Before);
 		On.Finds(Theirs > 500.0, FString::Printf(TEXT("somebody who falls into it limp from 1.2 m up strikes out %.1f litres"), 0.001 * Theirs));
 		Body->Destroy();
 
 		// And somebody who comes up out of it as if they leapt, 2.2 m tall and drawn only when their head is a hand's breadth under the surface; and the same without being drawn at all.
-		ASkeletalMeshActor* Diver = On.World->SpawnActor<ASkeletalMeshActor>(WaterAt - FVector(0.0, 0.0, 340.0), FRotator::ZeroRotator);
+		ASkeletalMeshActor* Diver = In.World->SpawnActor<ASkeletalMeshActor>(WaterAt - FVector(0.0, 0.0, 340.0), FRotator::ZeroRotator);
 		USkeletalMeshComponent* Seen = Diver->GetSkeletalMeshComponent();
 		Seen->SetSkeletalMesh(Mesh);
 		const auto Comes = [&](bool bDrawn)
 		{
 			Seen->SetVisibility(false);
 			Diver->SetActorLocation(WaterAt - FVector(0.0, 0.0, 340.0), false, nullptr, ETeleportType::TeleportPhysics);
-			On.Go(0.6);
+			In.Go(0.6);
 			const float Had = Splash->GetThrown();
 			for (int32 i = 1; i <= 60; ++i)
 			{
 				const double Feet = 7.5 * double(i) - 340.0;
 				Seen->SetVisibility(bDrawn && Feet > -240.0);
 				Diver->SetActorLocation(WaterAt + FVector(0.0, 0.0, Feet));
-				On.Go(1.0 / 60.0);
+				In.Go(1.0 / 60.0);
 			}
 			return double(Splash->GetThrown() - Had);
 		};
@@ -651,13 +771,13 @@ void USomaLiquidTryCommandlet::Splashes(FSomaLiquidStage& On)
 	// It goes, and with it what it has thrown.
 	const TWeakObjectPtr<USomaFluidComponent> Its = Splash->GetDrops();
 	Splash->DestroyComponent();
-	On.Go(0.1);
+	In.Go(0.1);
 	const double Then = Told;
 	Falls(WaterAt);
 	int32 Loose = 0;
 	for (TObjectIterator<USomaFluidComponent> It; It; ++It)
 	{
-		Loose += IsValid(*It) && It->GetWorld() == On.World && It->IsRegistered() && It->bByItself;
+		Loose += IsValid(*It) && It->GetWorld() == In.World && It->IsRegistered() && It->bByItself;
 	}
 	On.Finds(!(Its.IsValid() && Its->IsRegistered()) && Loose == 0 && Told == Then, TEXT("taken away it leaves nothing behind, and a pool is as it was"));
 }

@@ -3,7 +3,7 @@
 	"Version": 1,
 	"VersionName": "0.1",
 	"FriendlyName": "Soma Liquid",
-	"Description": "Liquid that runs, clings and drips, on the graphics chip: loose liquid, pools to wade in, spouts and orbs, wet skin and things. A plugin of its own: it needs no other but the engine's.",
+	"Description": "Real-time simulation of water, honey, mercury and other liquids: GPU particle solver with viscosity and surface tension, pools with waves, collision with levels, physics bodies and animated characters, wet surfaces, freezing and melting.",
 	"Category": "Animation",
 	"CanContainContent": true,
 	"IsBetaVersion": false,

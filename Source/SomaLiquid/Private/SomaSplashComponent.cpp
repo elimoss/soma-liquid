@@ -3,13 +3,10 @@
 #include "Components/PrimitiveComponent.h"
 #include "Components/SkeletalMeshComponent.h"
 #include "Engine/Engine.h"
-#include "Engine/OverlapResult.h"
 #include "Engine/World.h"
 #include "GameFramework/Pawn.h"
 #include "GameFramework/PlayerController.h"
 #include "HAL/IConsoleManager.h"
-#include "PhysicsEngine/BodyInstance.h"
-#include "PhysicsEngine/BodySetup.h"
 #include "PhysicsEngine/PhysicsAsset.h"
 #include "SomaFluidComponent.h"
 #include "SomaLiquidComponent.h"
@@ -36,10 +33,12 @@ struct FSomaSplashState
 {
 	TArray<FSomaLiquidGuest> Guests;
 	TArray<FSomaSplashPool> Pools;
+	/** Every actor of whom some mesh speaks for them, and whom that hangs on: what such a one moves as is no guest beside it. */
+	TSet<TWeakObjectPtr<const AActor>> Bodied;
 	TArray<FVector> Eyes;
 	FRandomStream Chance;
 	int32 Numbers = 0;
-	/** When it last looked for pools and guests, and when it last saw where they are (s, the world's time). */
+	/** When it last looked for pools and characters, and when it last saw where they are (s, the world's time). */
 	double LookedAt = -1.0;
 	double SeenAt = -1.0;
 	/** For soma.FluidTrace: when it last said what its work took, over how many frames since then, all together and at the most (ms). */
@@ -104,6 +103,7 @@ void USomaSplashComponent::OnUnregister()
 		Own = nullptr;
 	}
 	State->Guests.RemoveAll([](const FSomaLiquidGuest& Each) { return !Each.bTold; });
+	State->Bodied.Reset();
 	State->Pools.Reset();
 	State->LookedAt = State->SeenAt = -1.0;
 	Super::OnUnregister();
@@ -115,7 +115,8 @@ void USomaSplashComponent::AddThing(USceneComponent* Thing, FVector A, FVector B
 	{
 		return;
 	}
-	RemoveThing(Thing);
+	// (also if it has found it by itself: it isn't to be there twice)
+	State->Guests.RemoveAll([Thing](const FSomaLiquidGuest& Each) { return Each.Is == Thing; });
 	FSomaLiquidGuest& New = State->Guests.AddDefaulted_GetRef();
 	New.Is = Thing;
 	New.bTold = true;
@@ -187,35 +188,16 @@ void USomaSplashComponent::Finds()
 void USomaSplashComponent::FindsGuests()
 {
 	const UWorld* World = GetWorld();
+	const double Now = World->GetTimeSeconds();
 	for (FSomaLiquidGuest& Each : State->Guests)
 	{
-		Each.bStays = Each.bTold && Each.Is.IsValid();
+		// (what physics moves stays for a while after it was at a surface: it may come up again)
+		Each.bStays = Each.Is.IsValid() && (Each.bTold || (!Each.Is->IsA<USkinnedMeshComponent>() && FMath::Abs(Now - Each.SeenAt) < 0.5));
 	}
-	const auto Known = [this](const USceneComponent* Is, const UObject* Asset = nullptr, const UObject* Physics = nullptr)
-	{
-		FSomaLiquidGuest* Its = State->Guests.FindByPredicate([&](const FSomaLiquidGuest& Each) { return Each.Is == Is && (Each.bTold || (Each.Of[0] == Asset && Each.Of[1] == Physics)); });
-		if (Its)
-		{
-			Its->bStays = true;
-		}
-		return Its != nullptr;
-	};
-	const auto New = [this](USceneComponent* Is, TArray<FSomaLiquidGuest::FShape>&& Shapes, const UObject* Asset = nullptr, const UObject* Physics = nullptr)
-	{
-		FSomaLiquidGuest& Its = State->Guests.AddDefaulted_GetRef();
-		Its.Is = Is;
-		Its.Of[0] = Asset;
-		Its.Of[1] = Physics;
-		Its.bStays = true;
-		Its.Number = ++State->Numbers;
-		Its.Shapes = MoveTemp(Shapes);
-		AddTickPrerequisiteComponent(Is);
-		UE_LOG(LogSomaLiquid, Log, TEXT("%s: %s of %s may splash: %d shapes"), *GetPathName(), *Is->GetName(), *GetNameSafe(Is->GetOwner()), Its.Shapes.Num());
-	};
 	// Characters, also those who aren't drawn now: they may come up out of a pool a moment after they are. Of several meshes on one of them (a head, hair, clothes) the one with the most shapes in physics speaks for
 	// all, and one that is drawn before one that isn't.
 	TMap<const AActor*, USkeletalMeshComponent*> Walks;
-	TSet<const AActor*> Bodied;
+	State->Bodied.Reset();
 	for (TObjectIterator<USkeletalMeshComponent> It; It; ++It)
 	{
 		USkeletalMeshComponent* Mesh = *It;
@@ -228,54 +210,84 @@ void USomaSplashComponent::FindsGuests()
 		Most = !Most || SomaLiquidGuests::Speaks(*Mesh) > SomaLiquidGuests::Speaks(*Most) ? Mesh : Most;
 		for (const AActor* Each = Whose; Each; Each = Each->GetAttachParentActor())
 		{
-			Bodied.Add(Each);
+			State->Bodied.Add(Each);
 		}
 	}
 	for (const TPair<const AActor*, USkeletalMeshComponent*>& Each : Walks)
 	{
 		const UPhysicsAsset* Physics = Each.Value->GetPhysicsAsset();
 		const USkeletalMesh* Asset = Each.Value->GetSkeletalMeshAsset();
-		if (Known(Each.Value, Asset, Physics))
+		if (FSomaLiquidGuest* Its = State->Guests.FindByPredicate([&](const FSomaLiquidGuest& Guest) { return Guest.Is == Each.Value && (Guest.bTold || (Guest.Of[0] == Asset && Guest.Of[1] == Physics)); }))
 		{
-			continue;
+			Its->bStays = true;
 		}
-		New(Each.Value, SomaLiquidGuests::ShapesOf(*Each.Value), Asset, Physics);
-	}
-	// What physics moves near a pool, and a pawn that has no body but its capsule.
-	TArray<FOverlapResult> Hits;
-	for (const FSomaSplashPool& Each : State->Pools)
-	{
-		const USomaLiquidComponent* Pool = Each.Pool.Get();
-		// (whoever may be in it before this is asked again)
-		constexpr double Soon = 300.0;
-		World->OverlapMultiByObjectType(Hits, Pool->GetComponentLocation(), FRotator(0.0, Pool->GetComponentRotation().Yaw, 0.0).Quaternion(), FCollisionObjectQueryParams(FCollisionObjectQueryParams::AllDynamicObjects),
-			FCollisionShape::MakeBox(FVector(Pool->HalfSize.X, Pool->HalfSize.Y, 50.0) + Soon));
-		for (const FOverlapResult& Hit : Hits)
+		else
 		{
-			UPrimitiveComponent* Comp = Hit.GetComponent();
-			const APawn* Pawn = Comp ? Cast<APawn>(Comp->GetOwner()) : nullptr;
-			if (!Comp || Comp->GetOwner() == Pool->GetOwner() || Comp->IsA<USkinnedMeshComponent>() || Comp->ComponentHasTag(USomaFluidComponent::PoursThroughTag)
-				|| !(Pawn ? Comp == Pawn->GetRootComponent() && !Bodied.Contains(Pawn) : Comp->IsSimulatingPhysics()) || Known(Comp))
-			{
-				continue;
-			}
-			TArray<FSomaLiquidGuest::FShape> Shapes;
-			if (const UBodySetup* Setup = Comp->GetBodySetup())
-			{
-				SomaLiquidGuests::Rods(Setup->AggGeom, Comp->GetComponentScale(), INDEX_NONE, Shapes);
-			}
-			New(Comp, MoveTemp(Shapes));
+			Knows(*Each.Value);
 		}
 	}
 	State->Guests.RemoveAll([](const FSomaLiquidGuest& Each) { return !Each.bStays; });
 }
 
-void USomaSplashComponent::Follows(FSomaSplashPool& Each, bool bAnew)
+void USomaSplashComponent::Knows(USceneComponent& Whom)
+{
+	FSomaLiquidGuest& Its = State->Guests.AddDefaulted_GetRef();
+	Its.Takes(Whom);
+	Its.bStays = true;
+	Its.Number = ++State->Numbers;
+	Its.SeenAt = GetWorld()->GetTimeSeconds();
+	AddTickPrerequisiteComponent(&Whom);
+	UE_LOG(LogSomaLiquid, Log, TEXT("%s: %s of %s may splash: %d shapes"), *GetPathName(), *Whom.GetName(), *GetNameSafe(Whom.GetOwner()), Its.Shapes.Num());
+}
+
+void USomaSplashComponent::Meets()
+{
+	// Whoever is at a surface has been found there by the pool, in this frame. That is what physics moves, and a pawn that has no body but its capsule. Characters it knows from further off, wherever they are; but somebody
+	// who has only just come into the world may be in a pool before it looks for all of them again. (Not because of a pawn's other parts, a cart's or a robot's that physics moves: those are never known, so that would
+	// be to look for everybody in every frame.)
+	const double Now = GetWorld()->GetTimeSeconds();
+	for (const FSomaSplashPool& Pool : State->Pools)
+	{
+		if (!Pool.Pool.IsValid())
+		{
+			continue;
+		}
+		for (const TWeakObjectPtr<UPrimitiveComponent>& Each : Pool.Pool->GetAtSurface())
+		{
+			UPrimitiveComponent* Comp = Each.Get();
+			if (!Comp || Comp->ComponentHasTag(USomaFluidComponent::PoursThroughTag))
+			{
+				continue;
+			}
+			const auto Known = [this, Comp]() { return State->Guests.FindByPredicate([Comp](const FSomaLiquidGuest& Guest) { return Guest.Is == Comp; }); };
+			const APawn* Pawn = Cast<APawn>(Comp->GetOwner());
+			const bool bSkin = Comp->IsA<USkinnedMeshComponent>();
+			if (!Known() && (bSkin ? SomaLiquidGuests::MayGoIn(Cast<USkeletalMeshComponent>(Comp)) : Pawn && Comp == Pawn->GetRootComponent()) && !State->Bodied.Contains(Comp->GetOwner()))
+			{
+				FindsGuests();
+			}
+			if (bSkin || (Pawn && (Comp != Pawn->GetRootComponent() || State->Bodied.Contains(Pawn))))
+			{
+				continue;
+			}
+			if (FSomaLiquidGuest* Its = Known())
+			{
+				Its->SeenAt = Now;
+			}
+			else
+			{
+				Knows(*Comp);
+			}
+		}
+	}
+}
+
+void USomaSplashComponent::Follows(FSomaSplashPool& Each, double Dt, bool bAnew)
 {
 	const USomaLiquidComponent* Pool = Each.Pool.Get();
 	const double Level = Pool->GetComponentLocation().Z;
-	// (so near that they can't be in it before the next frame)
-	constexpr double Near = 100.0;
+	// (whoever is further off isn't in it before the next frame, nor has been since the last one)
+	const double Near = FMath::Max(2.0 * SomaLiquidGuests::Fastest * Dt, 100.0);
 	const FTransform Lies(FRotator(0.0, Pool->GetComponentRotation().Yaw, 0.0), Pool->GetComponentLocation());
 	int32 First = 0;
 	for (const FSomaLiquidGuest& Guest : State->Guests)
@@ -315,14 +327,22 @@ void USomaSplashComponent::Follows(FSomaSplashPool& Each, bool bAnew)
 			Rod.Radius = bThere ? Shape.Radius : 0.0;
 			Rod.WasA = Rod.A;
 			Rod.WasB = Rod.B;
-			if (bThere)
+			Rod.A = Rod.B = FVector(0.0, 0.0, 1.e6);
+			if (!bThere)
 			{
-				Rod.A = A - FVector(0.0, 0.0, Level);
-				Rod.B = B - FVector(0.0, 0.0, Level);
+				continue;
 			}
-			else
+			Rod.A = A - FVector(0.0, 0.0, Level);
+			Rod.B = B - FVector(0.0, 0.0, Level);
+			// (faster than that nobody goes: it was put there)
+			Rod.bKnown &= FMath::Max(FVector::DistSquared(Rod.A, Rod.WasA), FVector::DistSquared(Rod.B, Rod.WasB)) <= FMath::Square(SomaLiquidGuests::Fastest * Dt);
+			// What physics moves says by itself how fast it goes. So it is known where it was a frame ago, also of something that was let go right over the pool and is seen for the first time, and of what goes faster than that.
+			FVector GoesA, GoesB;
+			if (!Rod.bKnown && Guest.Moves(Shape, A, B, GoesA, GoesB))
 			{
-				Rod.A = Rod.B = FVector(0.0, 0.0, 1.e6);
+				Rod.WasA = Rod.A - GoesA * Dt;
+				Rod.WasB = Rod.B - GoesB * Dt;
+				Rod.bKnown = true;
 			}
 		}
 		First += Num;
@@ -337,13 +357,25 @@ void USomaSplashComponent::Tells(const FSomaSplashPool& Each, float DeltaTime) c
 	const FVector Level(0.0, 0.0, Pool->GetComponentLocation().Z);
 	for (const FSomaSplashes::FRod& Rod : Each.Rods)
 	{
-		if (Rod.Radius > 0.0 && FMath::Min(Rod.A.Z, Rod.B.Z) < Rod.Radius && FMath::Max(Rod.A.Z, Rod.B.Z) > -Rod.Radius)
+		if (Rod.Radius <= 0.0)
 		{
-			const double Climbs = Rod.B.Z - Rod.A.Z, On = FMath::Abs(Climbs) > 1.e-3 ? FMath::Clamp(-Rod.A.Z / Climbs, 0.0, 1.0) : 0.5;
-			const double Rises = Rod.bKnown && DeltaTime > 0.f ? FMath::Lerp(Rod.A.Z - Rod.WasA.Z, Rod.B.Z - Rod.WasB.Z, On) / double(DeltaTime) : 0.0;
-			// (faster than that nobody goes: it was put there)
-			Pool->GoesThrough(Rod.A + Level, Rod.B + Level, float(Rod.Radius), FMath::Abs(Rises) < 2000.0 ? float(Rises) : 0.f);
+			continue;
 		}
+		FVector A = Rod.A, B = Rod.B;
+		if (FMath::Min(A.Z, B.Z) >= Rod.Radius || FMath::Max(A.Z, B.Z) <= -Rod.Radius)
+		{
+			// (What has gone all through it since the last frame was in it on the way. It is told of as it was when its middle came through.)
+			const double Is = A.Z + B.Z, Was = Rod.WasA.Z + Rod.WasB.Z;
+			if (!Rod.bKnown || Is * Was >= 0.0)
+			{
+				continue;
+			}
+			A = FMath::Lerp(Rod.WasA, A, Was / (Was - Is));
+			B = FMath::Lerp(Rod.WasB, B, Was / (Was - Is));
+		}
+		const double Climbs = B.Z - A.Z, On = FMath::Abs(Climbs) > 1.e-3 ? FMath::Clamp(-A.Z / Climbs, 0.0, 1.0) : 0.5;
+		const double Rises = Rod.bKnown && DeltaTime > 0.f ? FMath::Lerp(Rod.A.Z - Rod.WasA.Z, Rod.B.Z - Rod.WasB.Z, On) / double(DeltaTime) : 0.0;
+		Pool->GoesThrough(A + Level, B + Level, float(Rod.Radius), float(Rises));
 	}
 }
 
@@ -442,7 +474,9 @@ void USomaSplashComponent::TickComponent(float DeltaTime, ELevelTick TickType, F
 	// (Where somebody was a moment ago is known, and not where they were before a while in which it didn't look.)
 	const double Since = Now - State->SeenAt;
 	const bool bAnew = State->SeenAt < 0.0 || Since <= 0.0 || Since > 0.25;
+	const float Dt = bAnew ? DeltaTime : float(Since);
 	State->SeenAt = Now;
+	Meets();
 	State->Eyes.Reset();
 	for (FConstPlayerControllerIterator It = World->GetPlayerControllerIterator(); It; ++It)
 	{
@@ -458,8 +492,13 @@ void USomaSplashComponent::TickComponent(float DeltaTime, ELevelTick TickType, F
 	{
 		if (State->Pools[p].Pool.IsValid())
 		{
-			Follows(State->Pools[p], bAnew);
-			Strike(State->Pools[p], bAnew ? DeltaTime : float(Since));
+			Follows(State->Pools[p], double(Dt), bAnew);
+			Strike(State->Pools[p], Dt);
+			if (!IsRegistered())
+			{
+				// (or this)
+				return;
+			}
 		}
 	}
 	CostMs = 1000.0 * (FPlatformTime::Seconds() - From);

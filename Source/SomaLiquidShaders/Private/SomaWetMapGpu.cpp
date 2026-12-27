@@ -26,6 +26,7 @@ BEGIN_SHADER_PARAMETER_STRUCT(FSomaWetMapParameters, )
 	SHADER_PARAMETER(uint32, Channel)
 	SHADER_PARAMETER(FUintVector4, Less)
 	SHADER_PARAMETER(uint32, GroupsAcross)
+	SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float4>, Copied)
 	SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<uint>, Active)
 	SHADER_PARAMETER_RDG_BUFFER_UAV(RWBuffer<uint>, ActiveArgs)
 	SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint>, ActiveRead)
@@ -52,6 +53,7 @@ SOMA_WET_PASS(Tiles);
 SOMA_WET_PASS(Paint);
 SOMA_WET_PASS(Vertices);
 SOMA_WET_PASS(Dry);
+SOMA_WET_PASS(Take);
 
 // ---- What wets
 
@@ -745,6 +747,48 @@ void FSomaWetMapGpu::Dries(TFunction<FRHITexture*()>&& Target, const FUintVector
 			Of.By.Less = Less;
 			FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("SomaWetDry"), TShaderMapRef<FSomaWetDryCS>(GetGlobalShaderMap(GMaxRHIFeatureLevel)), Of.Writes(), Of.EveryTile());
 			Of.Done();
+		}
+	});
+}
+
+void FSomaWetMapGpu::TakesOver(TFunction<FRHITexture*()>&& Target, TFunction<FRHITexture*()>&& From)
+{
+	check(IsInGameThread());
+	if (Texels.Num() == 0)
+	{
+		return;
+	}
+	ENQUEUE_RENDER_COMMAND(SomaWetMapTakesOver)([Mine = AsShared(), Target = MoveTemp(Target), From = MoveTemp(From)](FRHICommandListImmediate& RHICmdList)
+	{
+		FRHITexture* const Texture = Target();
+		FRHITexture* const Is = From();
+		if (Texture && Is && Is->GetDesc().Extent == Texture->GetDesc().Extent)
+		{
+			FRDGBuilder GraphBuilder(RHICmdList, RDG_EVENT_NAME("SomaWetMapTakesOver"));
+			FPass Of(GraphBuilder, *Mine, Texture);
+			Of.By.Copied = RegisterExternalTexture(GraphBuilder, Is, TEXT("SomaWetMap.Copied"));
+			FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("SomaWetTake"), TShaderMapRef<FSomaWetTakeCS>(GetGlobalShaderMap(GMaxRHIFeatureLevel)), Of.Writes(), Of.EveryTile());
+			GraphBuilder.SetTextureAccessFinal(Of.By.Copied, ERHIAccess::SRVMask);
+			Of.Done();
+		}
+	});
+}
+
+void FSomaWetMapGpu::Copies(TFunction<FRHITexture*()>&& From, TFunction<FRHITexture*()>&& To)
+{
+	check(IsInGameThread());
+	ENQUEUE_RENDER_COMMAND(SomaWetMapCopies)([From = MoveTemp(From), To = MoveTemp(To)](FRHICommandListImmediate& RHICmdList)
+	{
+		FRHITexture* const Has = From();
+		FRHITexture* const Gets = To();
+		if (Has && Gets && Has->GetDesc().Extent == Gets->GetDesc().Extent && Has->GetFormat() == Gets->GetFormat())
+		{
+			FRDGBuilder GraphBuilder(RHICmdList, RDG_EVENT_NAME("SomaWetMapCopies"));
+			const FRDGTextureRef Is = RegisterExternalTexture(GraphBuilder, Has, TEXT("SomaWetMap")), Made = RegisterExternalTexture(GraphBuilder, Gets, TEXT("SomaWetMap.Copy"));
+			AddCopyTexturePass(GraphBuilder, Is, Made);
+			GraphBuilder.SetTextureAccessFinal(Is, ERHIAccess::SRVMask);
+			GraphBuilder.SetTextureAccessFinal(Made, ERHIAccess::SRVMask);
+			GraphBuilder.Execute();
 		}
 	});
 }

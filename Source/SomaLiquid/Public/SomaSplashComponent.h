@@ -25,8 +25,9 @@ DECLARE_DYNAMIC_MULTICAST_DELEGATE_FourParams(FSomaSplashEvent, USomaLiquidCompo
  * whoever slips in or out slowly throws nothing at all. A thick liquid throws lower: honey not half as high as water.
  *
  * Put one on any actor of the level, or have one made (Of). Without one pools are as they were. It finds the pools by itself, and who may go in: every character that has a physics asset, by the shapes in that and as
- * thick as the skin is round them, and whatever physics moves. Anything else that is to splash is told to it (AddThing). It tells a pool in turn of all whom it sees go through the surface (GoesThrough), so that this
- * heaps up round whoever dives in, sinks round whoever leaps out and sends its rings, also for a creature that is no pawn. While nobody is near a pool it does next to nothing.
+ * thick as the skin is round them, and whatever physics moves, however fast that comes and however close by it is let go (each pool looks in every frame who is at its surface: USomaLiquidComponent::GetAtSurface).
+ * Anything else that is to splash is told to it (AddThing). It tells a pool in turn of all whom it sees go through the surface (GoesThrough), so that this heaps up round whoever dives in, sinks round whoever leaps out
+ * and sends its rings, also for a creature that is no pawn. While nobody is near a pool it does next to nothing.
  */
 UCLASS(ClassGroup = (Soma), Blueprintable, meta = (BlueprintSpawnableComponent, DisplayName = "Soma Pool Splash"))
 class SOMALIQUID_API USomaSplashComponent : public UActorComponent
@@ -114,11 +115,15 @@ protected:
 	virtual void OnUnregister() override;
 
 private:
-	/** Looks for pools, and for whoever may go into them, that have come or gone. */
+	/** Looks for pools, and for the characters of the level, that have come or gone. */
 	void Finds();
 	void FindsGuests();
-	/** Which of a pool's rods are near it, and where. */
-	void Follows(FSomaSplashPool& Each, bool bAnew);
+	/** Whom of the others the pools have at their surfaces in this frame. */
+	void Meets();
+	/** Somebody or something that may go in from now on. */
+	void Knows(USceneComponent& Whom);
+	/** Which of a pool's rods are near it, where, and where they were a frame ago. */
+	void Follows(FSomaSplashPool& Each, double Dt, bool bAnew);
 	/** What of them goes through its surface, for the pool. */
 	void Tells(const FSomaSplashPool& Each, float DeltaTime) const;
 	/** One pool's frame. */

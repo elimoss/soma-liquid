@@ -1,30 +1,42 @@
-# Soma Liquid: guide for game developers
+# Soma Liquid: API guide
 
-**Experimental.** Liquid for a game in Unreal: loose liquid that is poured, runs, clings, hangs in strands and is thrown, worked out on the
-graphics chip as a simulation of the liquid itself; pools that stand, ripple and are waded in; skin that stays wet where liquid has lain. It
-needs nothing but the engine (its plugin `ProceduralMeshComponent`, which every Unreal has).
+Soma Liquid is an experimental C++ plugin for Unreal Engine 5.8 and 5.9 that simulates liquids in real time. The plugin contains a particle solver in GPU compute shaders, pools with a height-field wave simulation, and wet-surface textures for skeletal meshes. The only dependency is the engine plugin `ProceduralMeshComponent`.
 
-| Class | What it is |
+[README.md](README.md) summarises the method, the tested platforms, the installation and the performance. This guide documents each class with examples, parameters, measured costs, test results and known gaps. [LIQUID.md](LIQUID.md) documents the solver for developers who modify the plugin.
+
+| Class | Function |
 |---|---|
-| `USomaFluidComponent` | The loose liquid of a world: everything that is not standing in a pool. One for each world, made when something first needs it. |
-| `USomaSpoutComponent` | A place that liquid pours from. |
-| `USomaLiquidComponent` | A standing pool, on any actor. |
-| `USomaBlobComponent` | A blob: some liquid in a skin that holds it together until something presses in on it, on any actor. |
-| `USomaMeltComponent` | Something solid that can melt: any mesh of a level, a slab of its floor, a door, a chair. It is liquid in its own shape and look, runs, and sets hard again. |
-| `USomaFluidFootingComponent` | Ground to stand on, out of loose liquid that has set. |
-| `USomaSplashComponent` | What goes into the pools of a level, or leaps out of them, strikes some of them out. |
-| `USomaColds`, `FSomaCold`, `ISomaChills` | Cold that is let out somewhere for a moment, and whatever answers to it: a pool freezes over. |
-| `USomaPoolIceComponent` | The ice on a pool: it bears whoever treads on it, stays for a while, cracks and gives way. |
-| `USomaUprightPoolComponent` | A pool that stands on its side, in a doorway or a frame on a wall, to walk through. |
-| `USomaLiquids`, `FSomaLiquid` | What a liquid *is*: a name, how it moves, how it looks. Eleven that come with the plugin, and your own. |
-| `USomaLiquidAsset` | A liquid as a file, picked from a list in the editor. A pool and a spout take one. |
-| `USomaFluidBudgetComponent` | How much liquid may lie about in a level, all of it together. |
-| `USomaLiquidMaterials` | The materials that a liquid's look is drawn in, for a game that draws something of its own in it. |
-| `USomaLiquidMirrors` | Liquid in mirrors and in light by rays. |
-| `USomaLiquidHall` | A dark hall for liquids that are metals to mirror, where the engine has no mirrors. |
+| `USomaFluidComponent` | Particle simulation of all liquid outside pools. Each world has one shared instance, created on first use. |
+| `USomaSpoutComponent` | Emitter with a specified flow rate, speed and width |
+| `USomaLiquidComponent` | Pool with a wave simulation, on any actor |
+| `USomaBlobComponent` | Ball of liquid that retains its shape and bursts under load, on any actor |
+| `USomaMeltComponent` | Replaces a mesh, for example a door, a chair or a floor slab, with particles of the same shape and appearance. The liquid can solidify again. |
+| `USomaFluidFootingComponent` | Collision for characters on solidified particle liquid |
+| `USomaSplashComponent` | Emits particles where a body enters or leaves a pool |
+| `USomaColds`, `FSomaCold`, `ISomaChills` | Freezing within a cone or sphere, and the interface for objects that react to cold |
+| `USomaPoolIceComponent` | Ice on a pool, with collision, a limited duration, cracking and melting |
+| `USomaUprightPoolComponent` | Vertical pool in a doorway or frame, without collision |
+| `USomaLiquids`, `FSomaLiquid` | Definition of a liquid: name, physical properties and visual properties. The plugin includes eleven presets. |
+| `USomaLiquidAsset` | Data asset with the definition of a liquid, for pools and spouts |
+| `USomaFluidBudgetComponent` | Upper limit for the amount of particle liquid in a level |
+| `USomaLiquidMaterials` | Access to the liquid materials for other meshes of a game |
+| `USomaFilmCopy` | Snapshot of the wet surfaces of a skeletal mesh, for display on another mesh component with the same asset |
+| `USomaLiquidMirrors` | Representation of liquids in hardware ray-traced reflections and lighting |
+| `USomaLiquidHall` | Artificial reflection environment for metallic liquids in levels without reflections |
 
-It goes by the skinned mesh of any character as it is. A game or a plugin whose characters are more than that can have it wet and push those as they are
-("Bodies of your own", below).
+The solver reads the skinned mesh of any character without additional setup. A game with additional bodies per character, for example simulated soft tissue or cloth, can supply the bodies to the solver, see [Bodies of your own](#bodies-of-your-own).
+
+The sections below use the following terms:
+
+| Term | Meaning |
+|---|---|
+| loose liquid | Particle liquid of a `USomaFluidComponent`, as opposed to a pool |
+| skin of a liquid | Triangle mesh of the liquid surface |
+| film | Thin liquid on a body, stored in a texture instead of particles |
+| solid | Collider |
+| put away | At rest and excluded from the simulation |
+| graphics chip, processor | GPU, CPU |
+| step, round | Substep of the simulation, iteration of a linear solver |
 
 ## Put it in, or leave it out
 
@@ -116,7 +128,7 @@ Or add the component to an actor in the editor: its place is the middle of the s
 `bRound`: it is the ellipse that fits `HalfSize`. Any other outline, in C++: `SetShape`, with a function that says for a place how far within the pool it is (cm; below 0: beside it).
 
 - **What stirs it.** Whoever stands in the surface (a pawn, as round as its capsule is) and whatever physics moves: where something comes into it the liquid is heaped up round it, where it leaves the
-  liquid is drawn down, so whoever wades pushes a bow wave and trails a wake, and what falls in throws a ring. `Disturb(Place, Height, Radius)` stirs it from the game, and
+  liquid is drawn down, so whoever wades pushes a bow wave and trails a wake, and what falls in throws a ring, also if it is through between one frame and the next. `Disturb(Place, Height, Radius)` stirs it from the game, and
   `GoesThrough(A, B, Radius, Rises)`, told in each frame, tells it of something that it doesn't find by itself, such as a creature that is no pawn (`USomaSplashComponent` does so for all that it sees): a rod with
   round ends, and how fast that goes up where the surface cuts it. A fast one takes the liquid beside it along: up to 8 cm heaps up round what dives in, and sinks round what leaps out.
 - **Loose liquid** that falls into it is the pool's: it is taken out of the simulation, and a ring goes out from there.
@@ -153,6 +165,10 @@ whatever physics moves. The component tag `USomaFluidComponent::PoursThroughTag`
 sends its rings for a creature that is no pawn as well. Who goes in is left alone: the pool bears them by its surface as that stands, those waves like any others. Leaving it off: have none; taken away, it takes
 along what is still about of its drops.
 
+**However fast, and from however near** (since 2026-12-27). Something that you let go 5 cm over a pool, or shoot into it at 30 m/s, splashes as much as what falls from high up. For each pool looks in every frame who is
+at its surface (`GetAtSurface()`, for a part of yours that has to know as soon), and what physics moves says itself how fast it goes. Whoever is moved by anything else has to be seen on their way: two frames, and no faster
+than 20 m/s. Beyond that they were put there, and that strikes nothing. What is no component of anybody's is found by nobody: loose liquid that is thrown into a pool makes rings and strikes no drops out of it.
+
 Nothing in it says that this is a fall, that a wade and that a leap. For each shape that the surface cuts it is worked out how much that takes along there, and how fast ([LIQUID.md](LIQUID.md), "What is struck out
 of a pool"), and what of that would rise higher than `LeastHeight` is thrown. So whoever falls in flat throws far more than somebody who goes in like a knife, a leg that is pulled out at a run throws a glassful, and
 whoever slips in or out slowly throws nothing. The thicker the liquid the less of it leaves, and the lower.
@@ -174,8 +190,8 @@ that isn't drawn throws nothing.
 
 `MakeDrops()` gives the loose liquid that its drops go into, and makes it if nothing has been thrown yet: for a part of yours that throws drops of its own, or to have it made before the first leap. What it throws is drawn with the pool's own water behind it, which the engine leaves out by itself; drops of yours that come up out of a pool need that said: `SetSeenBefore(Middle, HalfSize, Yaw)` on the loose liquid that they go into, with the pool's place and size. `GetNumThrown()`, `GetThrown()` (cm3), `GetDrops()` and `GetCostMs()` say what it has done. `soma.FluidTrace 1` has a line for each splash, and one a second for what its own work takes.
 
-**What it costs**, on a cloud machine without a graphics chip (not measured on a Mac yet): its own work is 0.01 ms a frame, 0.1 ms in the two frames a second in which it looks round for pools and guests, and
-1 to 3 ms in the dearest frame of a leap. A creature with a skin of 423,000 triangles takes 2 ms once, when it is first found. The rest is its drops', which cost what loose liquid does (they are solved in two
+**What it costs**, on a cloud machine without a graphics chip (not measured on a Mac yet): its own work is 0.01 ms a frame, 0.1 ms in the two frames a second in which it looks round for pools and characters, and
+1 to 3 ms in the dearest frame of a leap. (Who is at its surface each pool asks by itself, 5 to 10 microseconds a frame, with or without this component.) A creature with a skin of 423,000 triangles takes 2 ms once, when it is first found. The rest is its drops', which cost what loose liquid does (they are solved in two
 steps a frame at the most, `MostSteps`): the 5,200 of a large animal that bursts out of glue took 14 ms a frame in the solver in the first second, 7 in the next and 5 to 7 after that, on one core. Glue creeps for long:
 with nobody near its puddle was still being worked out 17 s later, so a level that wants it to end sooner says so in its cleanup (`USomaFluidBudgetComponent`, 20 s as it comes).
 
@@ -311,10 +327,11 @@ Pool->Fill();                                                   // it wells up f
 - **Going into a shallow one, somebody has it rise round them** (new). What they press aside has nowhere to go where there is only a wall behind it, so it comes up as a collar round whoever goes in, twice as much of it as that is in one that has next to nothing
   behind its surface and less the deeper it is, runs together behind them and settles. From 30 cm of `Deep` on there is none, and none for whoever comes out.
 - **It is solid to nobody, holds nobody back, and leads nowhere.** Where one gets to through it is up to the game. `OnPassed` says who goes through, where and how fast.
-- **Who is there** it finds by itself, four times a second (`bLooks`): characters with their shapes in physics, and what physics moves. Or tell it, with `bLooks` off: `Comes(Who, Going)` (with `Going` as they are put
+- **Who is there** it finds by itself, four times a second, and whoever is new some twenty times while a player has it near and in view (`bLooks`): characters with their shapes in physics, and what physics moves. Or tell it, with `bLooks` off: `Comes(Who, Going)` (with `Going` as they are put
   somewhere else, right behind it: coming out of it they have it over them from the first moment, as if they had pushed it out that far), `Leaves(Who)` (gone in the middle of it: what hung on to them parts, and it closes), and `GoesThrough(A, B, Radius, Going)` in each frame for what isn't an actor of its own.
 - **Behind it** needs something solid that is `Deep` behind it at the most: it is never pressed in further than 2 cm short of that. A wall a few cm behind it is seen dimly through the liquid (its look's `PoolSeenInto`).
 - `GetStandsOut(At)` says how far it stands out of its plane at a place, and `GetSwell()` how far at the most. `Disturb(At, Height, Radius)` heaps it up about a place, `Push(At, Pace, Radius)` gives it speed: for whatever is about to come out of it. `SetFrozen(1)` has it stand as it stood.
+- **It can climb out along somebody** (`Climb(Who, Out, Pace)`, new): a coat of it creeps up on them from wherever they touch it, `Out` cm out of its plane at the most and `Pace` cm/s fast, first on what touched it first. `Climb(Who, 0)` lets go, and it falls back in waves. It is only its shape: it holds nobody and draws nobody in.
 - **Cold freezes it over** as it does a pool in a floor ("Cold, and ice on a pool"), as readily as `Freezes` says (0: not at all) and as its liquid does. Where it has set it stands still, with the waves that ran through it then and with frost on it, cracks and thaws. **It is
   solid to nobody even so:** whoever goes through breaks it there. Whoever is to be kept in by it, or out, asks: `IsSolid(Place)`, `GetFrozen(Place)`, `GetSolid()` (how much of the opening it is). `IceMaterial` is what the ice is drawn in.
 - **A material of your own** (`Material`) is told how far the surface bulges at each point by its second texture coordinate (its first number: how much it is bent there both ways together, in 1/cm, more than 0 where it stands out as a hill), and that this is so by the scalar parameter `Bulges`, which is 1 on this pool and on nothing else that wears the plugin's pool material. `OpensWide` and `OpensHigh` say how large its opening is (cm). Its tangents run along the sill. Its own drops are drawn in the `Material` of its liquid; without one in the plugin's, which is
@@ -977,7 +994,7 @@ an M2 Max laptop (30 graphics cores), nothing holding the frame rate back, one t
 | A stone hall lit by torches, which takes 16 ms a frame with no liquid in it | 20,000 (1.3) | 44 |
 | | 38,000 (2.4) | 39 |
 
-Three things beside the liquid weigh as much as it does:
+All measurements in the table use level 2 for `sg.GlobalIlluminationQuality`, `sg.ReflectionQuality`, `sg.ShadowQuality` and `sg.PostProcessQuality`, and `r.AntiAliasingMethod 2`. Epic Games designed level 3 for 30 frames per second and level 2 for 60 frames per second. On the test machine, `r.AntiAliasingMethod 2` (temporal anti-aliasing with upscaling) is about 3 ms per frame faster than temporal super resolution and produces slightly rougher edges on fast-moving objects.
 
 **Liquid at rest is put away (experimental, since 2026-12-25, on as it comes).** It is taken out of the simulation until somebody or something comes to it, and no time
 passes for it meanwhile. Nothing has to be called. There are two kinds, each with a switch of its own on the world's `USomaFluidComponent`:
@@ -1130,7 +1147,8 @@ Melt->PutBack();          // it is the door again
 
 **How it comes to look like the thing.** As it stands by, or melts, the thing is photographed for a few frames, by itself and without any light on it: colour, roughness, relief, and how deep its joints are where its material draws them under the
 mesh's own face. Each particle knows where in the thing it was, so each point of the liquid's skin is painted with what was seen there, and what has not gone from its place is lit, shaded and cut by its joints as the thing was. What none
-of the pictures sees (the inside of a bowl from the side) is painted with what is nearest. The photographs need a renderer; without one it melts all the same.
+of the pictures sees (the inside of a bowl from the side) is painted with what is nearest. The photographs need a renderer; without one it melts all the same. They are kept for as long as the thing is there, and take some 23 bytes a point with their smaller versions:
+up to 147 MB of the graphics chip's memory for a thing with six sides, up to 25 for one that is only seen from above. With half of `MostPoints` it is a quarter of that.
 
 **When it is told matters.** `Melt()` without `StandBy()` before it: the thing stands for a frame or two more while its liquid is made. With it, some ten frames ahead, the liquid is there in the very frame, which is what a floor needs that is to
 give under a foot. While it stands by it costs nothing, and what stands free doesn't sink into itself: it is set, just as the thing stands, until it is told. If the thing has been moved meanwhile, all of it is made once more.
@@ -1160,6 +1178,11 @@ Firm->RegisterComponent();
 It lays boxes over what has set, as few as cover it, as high as it is, solid to all that a floor is solid to, and looks again a few times a second at the most while anything of it changes. It bears where half of a block of 10 cm has set
 (`Block`, `Share`) at least 4 cm thick (`Thin`). Round whoever stands in it deeper than a step there is none (`Step`, `KeepsOff`), so nobody is thrown out of it as it sets; and round actors in `Spares` none however little of them is in it, for whoever something else bears meanwhile. With `Only` it bears no further than so from what it is attached to: what somebody carries out of a basin on their legs and leaves lying sets as well, round their feet. With `OnlyUnder` nothing higher over that than so bears anybody: what has run up somebody who stands in it is no step for whoever comes by. `GetFooting(At, Within, Height)` says whether it bears at a place.
 A slab of 4.5 m2 came to 33 boxes. `soma.FootingTrace 1` tells of each look at it in the log.
+
+## The film on somebody, as it is, on somebody else: `USomaFilmCopy` (experimental)
+
+`USomaFilmCopy::Take(Mesh)` keeps what lies on a mesh at that moment: how wet each place is, and with which of up to four liquids. `ShowOn(Other)` draws it on another mesh of the same asset, where it stays as it is: for a likeness of a character that goes on without them. A mesh that liquid comes to by itself (one that the
+world's loose liquid wets) is not for `ShowOn`: it has a film of its own. It is a picture as large as the film has, about 16 MB for all of a body's skin, however many meshes show it, and goes with the last of them; `TakeOff(Mesh)` takes it off one. Nothing is kept in a run that draws nothing.
 
 ## In mirrors and in light by rays: `USomaLiquidMirrors` (experimental)
 
@@ -1247,11 +1270,11 @@ Such a module reaches into the liquid's `Private` folder for the types that thos
 
 ## What has been run, and what has not
 
-- **By itself** (`Tools/try.py`, on Linux, without a renderer, so by the processor's solver): 281 checks, all right with Unreal 5.8.4 and with 5.9.0 (2026-12-27). `SomaFluidTextbook`, 10 of them: honey and water come to rest in a box; a coat on a wall, a drawn-out drop, a ball shot at a wall and a thin stream go as the formulas for real liquids say, to within a tenth. `SomaBlobTest`, 108 (below). `SomaLiquidTry`, 57: the eleven liquids by their names and with their materials; half a litre
+- **By itself** (`Tools/try.py`, on Linux, without a renderer, so by the processor's solver): 291 checks, all right with Unreal 5.8.4 (2026-12-27), and with 5.9.0 before the last seven of them came. `SomaFluidTextbook`, 10 of them: honey and water come to rest in a box; a coat on a wall, a drawn-out drop, a ball shot at a wall and a thin stream go as the formulas for real liquids say, to within a tenth. `SomaBlobTest`, 108 (below). `SomaLiquidTry`, 67: the eleven liquids by their names and with their materials; half a litre
   each of water and of honey, poured, that comes to lie on the floor, the water run four times as far; a litre and a half, thrown, that moves a box of 10 kg by 20 cm and tells the game so, and which thing it was; a pool that takes in what is poured on it and lies
   smooth again after 8 s; honey that lies on somebody and wets their skin, is gone from them while they are hidden, and is dried off again; somebody drawn by masked materials alone; two litres thrown at somebody whom physics moves, the speed that gives them, and that the game is told whom it struck; a spout that lets out as
   much as it says, and a drain that takes it away; a pool and a spout with nothing set; water that runs down a landscape into its hollow; that what is pushed keeps its number while others come and go; what a pool and a spout
-  show before play, and not in a game; and the map of the film on a mesh whose two materials, and whose left and right, have one place in the texture. And, since they came: that without a renderer it has no skin and goes the same way; a box that falls into deep water, into honey and into a pool that is too shallow, an oar, a ball that bursts out, dives in and slips out, what the surface does beside it, and somebody who falls in and
+  show before play, and not in a game; and the map of the film on a mesh whose two materials, and whose left and right, have one place in the texture. And, since they came: that without a renderer it has no skin and goes the same way; a box that falls into deep water, into honey and into a pool that is too shallow, boxes that are shot into a pool and through an upright one, let go close by and far off, an oar, a ball that bursts out, dives in and slips out, what the surface does beside it, and somebody who falls in and
   bursts out (`USomaSplashComponent`); and what cold does (`USomaColds`): a pool of water and one of glue set and bear, one of oil only gets thicker, one that isn't to freeze stays as it is, water that falls on a floor sets as a heap and lies still, and all of it thaws; that water which no cold sets, told to be set for a second, runs on after it; that whoever hears of the ice can take the pool, or the loose liquid, away there and then, and a drain's number is nobody's in the next liquid; and that `Clear` leaves nothing of what was only just poured; that quicksilver is drawn as a solid metal, loose, in a pool and in an upright one, and water after it isn't; and an upright pool of a gel that two poles press out: it lies
   round over them, four pictures after they are gone nothing shows that there were two, and a second and a half later it is flat (`USomaUprightPoolComponent`). `SomaRestsTest`, 54: liquid that has come to rest is put away,
   and is back as soon as something touches it, moves what it lies on, or asks. `SomaMeltTest`, 52: how much liquid a shape that melts is filled with, also one of many metres that is thin; a cone that melts, runs flat, sets, bears a block and stops water,

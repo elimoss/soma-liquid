@@ -25,9 +25,8 @@ struct FSomaMeltPhotos
 	UTextureRenderTarget2D* Deep = nullptr;
 	/** None where the plugin's material for it isn't there: the thing is as rough then as its liquid is told that it was, and has no dark in its joints. */
 	UTextureRenderTarget2D* Rest = nullptr;
-	/** What one side is taken on before it is laid on its sheet, of either format. None for a photograph from above. */
-	UTextureRenderTarget2D* Wide = nullptr;
-	UTextureRenderTarget2D* Narrow = nullptr;
+	/** What one side of each of those is taken on before it is laid on its sheet. None for a photograph from above. */
+	UTextureRenderTarget2D* First[4] = {};
 	/**
 	 * For a thing whose material draws its points further off than its mesh is: three small ones more, of its widest side, from which it is found out how much higher its pattern is seen than it says that it lies. That is known some
 	 * frames after the last of them. None for any other.

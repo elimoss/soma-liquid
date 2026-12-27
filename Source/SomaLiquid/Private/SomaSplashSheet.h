@@ -863,7 +863,7 @@ public:
 		double Radius = 1.0;
 		/** Whose it is, for whoever keeps them. */
 		int32 Of = 0;
-		/** Where it was is known. */
+		/** It has come from where it was, and wasn't put where it is. */
 		bool bKnown = false;
 
 		/** (kept from frame to frame) */
@@ -977,7 +977,7 @@ public:
 				const bool bStands = Rods.ContainsByPredicate([&Each](const FRod& Rod) { return Off(Each.Middle, Rod.A, Rod.B) < Rod.Radius + 0.7 * Each.Radius; });
 				const double Holds = bStands || !Each.IsAny() || !IsIn(Each.Middle) ? 0.0 : Each.Holds(How.Least) * How.Strikes;
 				Each.Lasts = Holds > 0.0 ? Each.Lasts : 0.0;
-				Each.Keeps = Holds > 0.0 ? FMath::Min(0.35 * Bucket * Volume / Holds, 1.0) * After : 0.0;
+				Each.Keeps = Holds > 0.0 ? FMath::Min(0.35 * Bucket * Volume / Holds, 1.0) * After * FMath::Min(How.Strikes, 1.0) : 0.0;
 				Each.Streams.Anew(Chance);
 			}
 			Each.Throw(From, Clock, How.Size, How.Least, Chance, Put);
@@ -1033,8 +1033,7 @@ private:
 		FRod& Rod = Rods[r];
 		const FVector GoesA = (Rod.A - Rod.WasA) / Dt, GoesB = (Rod.B - Rod.WasB) / Dt;
 		const double Fastest = FMath::Sqrt(FMath::Max(GoesA.SizeSquared(), GoesB.SizeSquared()));
-		// (Faster than that nobody falls: it was put there.)
-		if (!Rod.bKnown || Fastest > 2000.0)
+		if (!Rod.bKnown)
 		{
 			Rod.Struck = Rod.Deep = 0.0;
 			return;

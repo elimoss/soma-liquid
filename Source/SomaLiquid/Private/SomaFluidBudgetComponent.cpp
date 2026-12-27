@@ -188,7 +188,11 @@ void USomaFluidBudgetComponent::Looks()
 			{
 				for (const FSomaFluidPatch& Each : *Those)
 				{
-					OnDries.Broadcast(Fluids[f], Each);
+					// (take it away too, or this)
+					if (IsRegistered() && IsValid(Fluids[f]))
+					{
+						OnDries.Broadcast(Fluids[f], Each);
+					}
 				}
 			}
 		}

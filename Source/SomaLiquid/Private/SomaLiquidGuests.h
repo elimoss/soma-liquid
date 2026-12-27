@@ -29,6 +29,11 @@ struct FSomaLiquidGuest
 	bool bStays = false;
 	/** Never the same for two of them that the same one knows. */
 	int32 Number = 0;
+	/** When it was last at the liquid's surface (s, the world's time). */
+	double SeenAt = 0.0;
+
+	/** It is them from now on, with the shapes that they have in physics: a character, by their mesh, or a thing. */
+	void Takes(USceneComponent& Whom);
 
 	/** A character who isn't drawn isn't there, whether they are gone or have yet to come. (One that was told of is, drawn or not.) */
 	bool IsThere() const;
@@ -39,12 +44,18 @@ struct FSomaLiquidGuest
 	/** Where one of its shapes is in the world. False: it isn't there now. */
 	bool Places(const FShape& Shape, FVector& OutA, FVector& OutB) const;
 
+	/** How physics moves the two ends of a shape that is there (cm/s). False: it isn't physics that moves it. */
+	bool Moves(const FShape& Shape, const FVector& A, const FVector& B, FVector& OutA, FVector& OutB) const;
+
 	/** A ball round all of it. */
 	FSphere Round() const;
 };
 
 namespace SomaLiquidGuests
 {
+	/** Nobody falls or runs faster than this (cm/s). Whoever is further than that comes to from where they were a frame ago was put there, unless physics moves them and says that they go so fast (FSomaLiquidGuest::Moves). */
+	constexpr double Fastest = 2000.0;
+
 	/** Whether somebody is drawn: neither their mesh nor all of them is hidden. */
 	bool IsDrawn(const USkeletalMeshComponent& Mesh);
 

@@ -8,13 +8,14 @@ class UActorComponent;
 class UPrimitiveComponent;
 class USceneComponent;
 class USomaLiquidComponent;
+class USomaUprightPoolComponent;
 struct FSomaLiquidStage;
 struct FSomaOrbStruck;
 
 /**
  * The plugin tried by itself, in an empty world without a game, and without a renderer or with one (FSomaLiquidStage): every liquid there is, a pour on a floor, an orb against a box and against a body, a pool that is
  * dripped into, a skeletal mesh that is wetted and dried, one that is drawn by masked materials alone, a spout and a drain, a pool and a spout with nothing set, a landscape, that what is pushed is what the liquid is at,
- * what falls into a deep pool or bursts out of it, what a metal is drawn in, an upright pool of a gel that something comes out of, and what cold does to pools and to loose liquid.
+ * what falls into a deep pool, is shot into it or bursts out of it, what a metal is drawn in, an upright pool of a gel that something comes out of, and what cold does to pools and to loose liquid.
  *
  *   -run=SomaLiquidTry [-Only=Cold or Splashes] (what cold does alone, or what is struck out of a pool, in a minute) [-Set=name=value,name=value] (console variables)
  *
@@ -39,6 +40,8 @@ private:
 	void Struck(const FSomaOrbStruck& What);
 	UFUNCTION()
 	void Splashed(USomaLiquidComponent* Pool, FVector At, float How, float Volume);
+	UFUNCTION()
+	void Passed(USomaUprightPoolComponent* Pool, AActor* Who, FVector At, FVector Going);
 
 	UFUNCTION()
 	void Iced(USceneComponent* What, ESomaIce Does, FVector At, float Area);
@@ -56,6 +59,8 @@ private:
 	TArray<FStruck> Has;
 	/** How much it was told of that has splashed (cm3). */
 	double Told = 0.0;
+	/** Who has gone through an upright pool, and how fast out of its opening (cm/s; less than nothing: into it). */
+	TArray<TPair<TWeakObjectPtr<AActor>, double>> Through;
 
 	/** How often it was told that ice sets, cracks and gives way (ESomaIce). */
 	int32 Ices[3] = {};

@@ -63,7 +63,8 @@ void FSomaMeltTone::Asks(UTextureRenderTarget2D* Colour, UTextureRenderTarget2D*
 				++Smaller;
 			}
 			Self->Sizes[k] = FIntPoint(FMath::Max(Whole.X >> Smaller, 1), FMath::Max(Whole.Y >> Smaller, 1));
-			const FRDGTextureRef Small = GraphBuilder.CreateTexture(FRDGTextureDesc::Create2D(Self->Sizes[k], From->Desc.Format, FClearValueBinding::None, TexCreate_ShaderResource), TEXT("SomaMeltToneSmall"));
+			Self->bEight[k] = From->Desc.Format == PF_B8G8R8A8;
+			const FRDGTextureRef Small = GraphBuilder.CreateTexture(FRDGTextureDesc::Create2D(Self->Sizes[k], From->Desc.Format, FClearValueBinding::None, TexCreate_ShaderResource | (From->Desc.Flags & TexCreate_SRGB)), TEXT("SomaMeltToneSmall"));
 			FRHICopyTextureInfo What;
 			What.Size = FIntVector(Self->Sizes[k].X, Self->Sizes[k].Y, 1);
 			What.SourceMipIndex = uint32(Smaller);
@@ -91,21 +92,23 @@ bool FSomaMeltTone::Looks()
 			{
 				int32 Wide = 0, High = 0;
 				const FIntPoint Its = Self->Sizes[k];
-				const FFloat16Color* From = Self->Back[k] ? static_cast<const FFloat16Color*>(Self->Back[k]->Lock(Wide, &High)) : nullptr;
+				const void* From = Self->Back[k] ? Self->Back[k]->Lock(Wide, &High) : nullptr;
 				if (!From)
 				{
 					continue;
 				}
 				for (int32 n = 0; n < Its.X * Its.Y && Wide >= Its.X && High >= Its.Y; ++n)
 				{
-					const FFloat16Color& Texel = From[(n / Its.X) * Wide + n % Its.X];
+					const int32 At = (n / Its.X) * Wide + n % Its.X;
+					const FColor* const Fewer = Self->bEight[k] ? static_cast<const FColor*>(From) + At : nullptr;
+					const FLinearColor Texel = !Fewer ? FLinearColor(static_cast<const FFloat16Color*>(From)[At]) : k == 0 ? FLinearColor::FromSRGBColor(*Fewer) : Fewer->ReinterpretAsLinear();
 					if (k == 0)
 					{
-						Colours.Add(FVector3f(Texel.R.GetFloat(), Texel.G.GetFloat(), Texel.B.GetFloat()));
+						Colours.Add(FVector3f(Texel.R, Texel.G, Texel.B));
 					}
 					else
 					{
-						Much.Add(Texel.A.GetFloat());
+						Much.Add(Texel.A);
 					}
 				}
 				Self->Back[k]->Unlock();

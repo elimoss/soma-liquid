@@ -6,6 +6,7 @@
 
 #include "Async/ParallelFor.h"
 #include "Components/InstancedStaticMeshComponent.h"
+#include "Components/SkinnedMeshComponent.h"
 #include "Engine/OverlapResult.h"
 #include "Engine/StaticMesh.h"
 #include "Engine/World.h"
@@ -19,6 +20,7 @@
 #include "ProceduralMeshComponent.h"
 #include "SomaFluidComponent.h"
 #include "SomaLiquidAsset.h"
+#include "SomaLiquidGuests.h"
 #include "SomaLiquidLog.h"
 #include "SomaLiquidMaterials.h"
 #include "SomaLiquidOutlineComponent.h"
@@ -83,14 +85,43 @@ void USomaLiquidComponent::FindBodies()
 	}
 }
 
+bool USomaLiquidComponent::LooksAtSurface(double Dt)
+{
+	AtSurface.Reset();
+	const UWorld* World = GetWorld();
+	if (!World || bLies)
+	{
+		return false;
+	}
+	// (whoever is further off than that isn't in it in the next frame either)
+	const double Far = FMath::Max(SomaLiquidGuests::Fastest * Dt, 100.0);
+	TArray<FOverlapResult> Hits;
+	World->OverlapMultiByObjectType(Hits, Middle, FRotationMatrix::MakeFromXZ(AxisX, FVector::UpVector).ToQuat(), FCollisionObjectQueryParams(FCollisionObjectQueryParams::AllDynamicObjects),
+		FCollisionShape::MakeBox(FVector(HalfX, HalfY, 0.0) + Far));
+	bool bNew = false;
+	for (const FOverlapResult& Hit : Hits)
+	{
+		UPrimitiveComponent* Comp = Hit.GetComponent();
+		const APawn* Pawn = Comp ? Cast<APawn>(Comp->GetOwner()) : nullptr;
+		if (Comp && Comp->GetOwner() != GetOwner() && (Comp->IsA<USkinnedMeshComponent>() || (Pawn && Comp == Pawn->GetRootComponent()) || Comp->IsSimulatingPhysics()))
+		{
+			AtSurface.Add(Comp);
+			bNew |= !Met.Contains(Comp);
+		}
+	}
+	return bNew;
+}
+
 void USomaLiquidComponent::TendBodies(double Dt)
 {
 	// Whoever stands in it (a pawn, as its capsule has it), and what physics has let fall into it: each covers so much of its surface, as round as it is wide.
 	const UWorld* World = GetWorld();
 	const double Now = World ? World->GetTimeSeconds() : 0.0;
 	const bool bWets = Now - WettedAt > 0.1 || Now < WettedAt;
-	for (const FStands& Each : Stands)
+	// (whoever hears that somebody is wet may have others stand in it, or none, or take it away)
+	for (int32 s = 0; s < Stands.Num(); ++s)
 	{
+		const FStands Each = Stands[s];
 		const UPrimitiveComponent* Comp = Each.Is.Get();
 		double U = 0.0, V = 0.0;
 		if (!Comp || !Locate(Comp->Bounds.Origin, U, V))
@@ -98,18 +129,19 @@ void USomaLiquidComponent::TendBodies(double Dt)
 			continue;
 		}
 		const FVector At = Comp->Bounds.Origin, Half = Comp->Bounds.BoxExtent;
-		const double Level = Middle.Z + HeightAt(U, V), Low = At.Z - Half.Z;
-		if (Low > Level || At.Z + Half.Z < LowestIn() || IsOnIce(U, V, At.Z))
+		// (what is quick is through all of it between one frame and the next, and was in it on the way: it covers what it went through, for this frame)
+		const double Level = Middle.Z + HeightAt(U, V), Low = At.Z - Half.Z, Top = At.Z + Half.Z, Came = Comp->GetComponentVelocity().Z * Dt;
+		if (FMath::Min(Low, Low - Came) > Level || Top < LowestIn() || IsOnIce(U, V, At.Z))
 		{
 			continue;
 		}
 		const double Round = 0.5 * (Half.X + Half.Y);
-		if (At.Z + Half.Z > Level)
+		if (FMath::Max(Top, Top - Came) > Level)
 		{
 			Covers(U, V, Round);
 		}
 		// (and what of somebody is under it is wet with it: the world's loose liquid shows that, on whatever it lies on)
-		if (Each.bPawn && bWets && Told.bLeavesFilm && Which() != ESomaLiquidPreset::ByThickness)
+		if (Each.bPawn && Low <= Level && bWets && Told.bLeavesFilm && Which() != ESomaLiquidPreset::ByThickness)
 		{
 			WettedAt = Now;
 			if (USomaFluidComponent* Fluid = USomaFluidComponent::Of(this, true))
@@ -117,11 +149,15 @@ void USomaLiquidComponent::TendBodies(double Dt)
 				Fluid->AddLiquidOf(Told);
 				FSomaLiquidWash By;
 				By.With = Told.Name;
-				By.From = FVector(At.X, At.Y, FMath::Min(Level, At.Z + Half.Z));
+				By.From = FVector(At.X, At.Y, FMath::Min(Level, Top));
 				By.To = FVector(At.X, At.Y, FMath::Max(Low, LowestIn()) - 5.0);
 				By.Radius = float(1.5 * Round);
 				By.Streaks = 0.f;
 				USomaLiquids::WashBody(Comp->GetOwner(), By);
+				if (!IsRegistered())
+				{
+					return;
+				}
 			}
 		}
 	}
@@ -1133,9 +1169,10 @@ void USomaLiquidComponent::TickComponent(float DeltaTime, ELevelTick TickType, F
 	}
 	Place();
 	const double Dt = FMath::Min(double(DeltaTime), 0.1), Now = World->GetTimeSeconds();
-	if (Now - FoundAt > 0.5 || Now < FoundAt)
+	if (LooksAtSurface(Dt) || Now - FoundAt > 0.5 || Now < FoundAt)
 	{
 		FoundAt = Now;
+		Met = AtSurface;
 		FindBodies();
 	}
 	// (what each part of the work took, for soma.LiquidTrace: bodies and their bearing, the surface, wet skin and
@@ -1151,6 +1188,11 @@ void USomaLiquidComponent::TickComponent(float DeltaTime, ELevelTick TickType, F
 	Swap(In, InBefore);
 	FMemory::Memzero(In.GetData(), In.Num() * sizeof(float));
 	TendBodies(Dt);
+	if (!IsRegistered())
+	{
+		// (whoever heard that somebody is wet has taken it away)
+		return;
+	}
 	TendGoes();
 	if (Ice)
 	{

@@ -9,6 +9,24 @@
 #include "SomaFluidComponent.h"
 #include "SomaOwnMesh.h"
 
+void FSomaLiquidGuest::Takes(USceneComponent& Whom)
+{
+	const USkeletalMeshComponent* Mesh = Cast<USkeletalMeshComponent>(&Whom);
+	UPrimitiveComponent* Thing = Cast<UPrimitiveComponent>(&Whom);
+	Is = &Whom;
+	Of[0] = Mesh ? Mesh->GetSkeletalMeshAsset() : nullptr;
+	Of[1] = Mesh ? Mesh->GetPhysicsAsset() : nullptr;
+	Shapes.Reset();
+	if (Mesh)
+	{
+		Shapes = SomaLiquidGuests::ShapesOf(*Mesh);
+	}
+	else if (const UBodySetup* Setup = Thing ? Thing->GetBodySetup() : nullptr)
+	{
+		SomaLiquidGuests::Rods(Setup->AggGeom, Whom.GetComponentScale(), INDEX_NONE, Shapes);
+	}
+}
+
 bool FSomaLiquidGuest::IsThere() const
 {
 	const USkeletalMeshComponent* Mesh = bTold ? nullptr : Cast<USkeletalMeshComponent>(Is.Get());
@@ -36,6 +54,20 @@ bool FSomaLiquidGuest::Places(const FShape& Shape, FVector& OutA, FVector& OutB)
 	}
 	OutA = bTold ? At.TransformPosition(Shape.A) : At.TransformPositionNoScale(Shape.A);
 	OutB = bTold ? At.TransformPosition(Shape.B) : At.TransformPositionNoScale(Shape.B);
+	return true;
+}
+
+bool FSomaLiquidGuest::Moves(const FShape& Shape, const FVector& A, const FVector& B, FVector& OutA, FVector& OutB) const
+{
+	const UPrimitiveComponent* Its = Cast<UPrimitiveComponent>(Is.Get());
+	const USkeletalMeshComponent* Mesh = Shape.Bone == INDEX_NONE ? nullptr : Cast<USkeletalMeshComponent>(Its);
+	const FName Bone = Mesh ? Mesh->GetBoneName(Shape.Bone) : NAME_None;
+	if (!Its || !Its->IsSimulatingPhysics(Bone))
+	{
+		return false;
+	}
+	OutA = Its->GetPhysicsLinearVelocityAtPoint(A, Bone);
+	OutB = Its->GetPhysicsLinearVelocityAtPoint(B, Bone);
 	return true;
 }
 

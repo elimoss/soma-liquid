@@ -8,6 +8,7 @@
 class FRHITexture;
 class FSomaWetMapGpu;
 class UMaterialInstanceDynamic;
+class USomaFilmCopy;
 class USkinnedAsset;
 class USkinnedMeshComponent;
 class UTextureRenderTarget2D;
@@ -63,11 +64,11 @@ public:
 
 	/**
 	 * Which of the four a liquid of Who's has, with its look as that is now: the same on every mesh of an actor's skin. A fifth goes with the one it looks most like.
-	 * bLeft: a film left by loose liquid, not by a pool.
+	 * bLeft: a film left by loose liquid, not by a pool. DriesIn: how long that takes to dry, for a copy of it (s; 0: it does not).
 	 */
-	SOMALIQUID_API uint32 ChannelOf(const void* Who, int32 Liquid, const FSomaLiquidLook& Look, bool bLeft);
+	SOMALIQUID_API uint32 ChannelOf(const void* Who, int32 Liquid, const FSomaLiquidLook& Look, bool bLeft, float DriesIn = 0.f);
 	/** Sees to it that what is painted is drawn on the mesh: called each frame while there is liquid about, of a mesh that has any on it, whether more comes to it or not. */
-	void Show();
+	SOMALIQUID_API void Show();
 	/** Paints what lies on it: where each of its vertices is now, in the space of the feet, and which of the four each liquid is (four bits each). */
 	void Paint(TArray<FVector3f>&& Places, const TSharedRef<const FSomaWetFeet, ESPMode::ThreadSafe>& Feet, const FUintVector2& Channels);
 	/** Wets it with one of its four as wet as each of its vertices is said to be (0 to 1). Not until it is ready. NoChannel: with none of them, so that each place is only so much drier. */
@@ -85,6 +86,10 @@ public:
 	 * what looks the same (they have one of the four between them), for that is still there.
 	 */
 	SOMALIQUID_API void Dry(const void* Who, int32 Liquid = INDEX_NONE, bool bButShared = false);
+	/** What lies on it, as it is now. Null: nothing has wetted it, or it isn't ready. */
+	USomaFilmCopy* Copies() const;
+	/** What was copied of one of the same mesh lies on it from now on, whatever did before, and is Who's: each of the copy's four has the same of this one's. It dries by Dries. False: it isn't ready, or is laid out otherwise. */
+	SOMALIQUID_API bool TakesOver(const void* Who, const USomaFilmCopy& Is);
 
 private:
 	/**
@@ -106,6 +111,7 @@ private:
 			FLinearColor Colour = FLinearColor::Transparent;
 			FLinearColor Coat = FLinearColor::Transparent;
 			FLinearColor Tint = FLinearColor::Transparent;
+			float DriesIn = 0.f;
 		};
 		TArray<FChannel, TInlineAllocator<4>> Each;
 		/** The maps that go by it. */
@@ -120,6 +126,7 @@ private:
 	/** Tells the coats their pages, as its actor's scale is now. */
 	void Turns();
 	TFunction<FRHITexture*()> Target() const;
+	static TFunction<FRHITexture*()> TextureOf(const UTextureRenderTarget2D* Is);
 
 	TWeakObjectPtr<USkinnedMeshComponent> Mesh;
 	/** Which mesh that drew as it was laid out. */

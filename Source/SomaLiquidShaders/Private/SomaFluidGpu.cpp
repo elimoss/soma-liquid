@@ -341,6 +341,16 @@ static constexpr int32 SomaFluidSumsItself = 65536;
 /** The group counts of a round's two passes, in bytes: the first's at the beginning, the second's at 16, the next round's at 32. */
 static constexpr uint32 SomaFluidArgsEach = 32;
 
+/**
+ * For how many of so many bytes each a buffer is made that is to hold Num: in steps of an eighth to a fourth of that. The engine's pool hands a buffer on only to whoever wants one of just that size, in whole
+ * 64 kB, and lets go of it when nobody has for 30 frames: as drops come or go in every frame, there would be up to 30 sizes of each of these at once, some 250 MB for 15,000 drops, and new ones made all the time.
+ */
+static uint32 SomaFluidRoomFor(uint32 Each, int32 Num)
+{
+	const uint64 Bytes = uint64(Each) * uint64(FMath::Max(Num, 1)), Step = FMath::RoundUpToPowerOfTwo64(Bytes) / 8;
+	return uint32((Step > 65536 ? FMath::DivideAndRoundUp(Bytes, Step) * Step : Bytes) / Each);
+}
+
 /** How many rounds of its sets of equations there is room for in a step: those of the pressure, of the evening out of speeds, and of the pressure again, each and one too many. */
 static int32 SomaFluidRoundsAStep(const FSomaFluidGpuFrame& Frame, int32& OutMost, int32& OutMostPress)
 {
@@ -1305,7 +1315,7 @@ public:
 		const int32 RoundsAStep = SomaFluidRoundsAStep(Frame, MostRounds, MostPress), AllRounds = FMath::Max(Frame.Steps, 1) * RoundsAStep;
 		const auto Own = [&GraphBuilder, this](int32 Which, const TCHAR* Name, uint32 Each, int32 Num, const void* From = nullptr)
 		{
-			FRDGBufferRef Buffer = GraphBuilder.CreateBuffer(FRDGBufferDesc::CreateStructuredDesc(Each, uint32(FMath::Max(Num, 1))), Name);
+			FRDGBufferRef Buffer = GraphBuilder.CreateBuffer(FRDGBufferDesc::CreateStructuredDesc(Each, SomaFluidRoomFor(Each, Num)), Name);
 			if (From)
 			{
 				GraphBuilder.QueueBufferUpload(Buffer, From, uint64(Each) * uint64(Num), ERDGInitialDataFlags::NoCopy);
@@ -1417,7 +1427,7 @@ public:
 		{
 			static const float Nothing[64] = {};
 			check(Each <= sizeof(Nothing));
-			FRDGBufferRef Buffer = GraphBuilder.CreateBuffer(FRDGBufferDesc::CreateStructuredDesc(Each, uint32(FMath::Max(Num, 1))), Name);
+			FRDGBufferRef Buffer = GraphBuilder.CreateBuffer(FRDGBufferDesc::CreateStructuredDesc(Each, SomaFluidRoomFor(Each, Num)), Name);
 			GraphBuilder.QueueBufferUpload(Buffer, Num > 0 ? From : Nothing, uint64(Each) * uint64(FMath::Max(Num, 1)), ERDGInitialDataFlags::NoCopy);
 			Pass->Given[Which] = GraphBuilder.CreateSRV(Buffer);
 		};
@@ -1581,7 +1591,7 @@ public:
 		for (int32 Which = 0; Which < ESomaFluidShaped::Num; ++Which)
 		{
 			const uint32 Each = Which == ESomaFluidShaped::LieOnA || Which == ESomaFluidShaped::LieOnB ? 8 : 16;
-			HasShaped[Which] = GraphBuilder.CreateBuffer(FRDGBufferDesc::CreateStructuredDesc(Each, uint32(Count)), Names[Which]);
+			HasShaped[Which] = GraphBuilder.CreateBuffer(FRDGBufferDesc::CreateStructuredDesc(Each, SomaFluidRoomFor(Each, Count)), Names[Which]);
 			Shaping->Shaped[Which] = GraphBuilder.CreateUAV(HasShaped[Which]);
 		}
 		for (const int32 Which : { int32(AtNow), int32(Going), int32(CarriedOn), int32(TouchFaces), int32(TouchGoing), int32(TouchPart), int32(Near), int32(NearNum) })
@@ -1620,7 +1630,7 @@ public:
 		}
 		const auto Work = [&](int32 Which, const TCHAR* Name, uint32 Each, int32 Num)
 		{
-			FRDGBufferRef Buffer = GraphBuilder.CreateBuffer(FRDGBufferDesc::CreateStructuredDesc(Each, uint32(FMath::Max(Num, 1))), Name);
+			FRDGBufferRef Buffer = GraphBuilder.CreateBuffer(FRDGBufferDesc::CreateStructuredDesc(Each, SomaFluidRoomFor(Each, Num)), Name);
 			Skinning->Arrays[Which] = GraphBuilder.CreateUAV(Buffer);
 			return Buffer;
 		};
@@ -1666,7 +1676,7 @@ public:
 		const bool bCut = To.bCut && Liquid.CutFrom.Num() == Count;
 		if (bCut && !Cuts)
 		{
-			Cuts = GraphBuilder.CreateBuffer(FRDGBufferDesc::CreateStructuredDesc(16, uint32(Count)), TEXT("SomaFluidSkin.CutFrom"));
+			Cuts = GraphBuilder.CreateBuffer(FRDGBufferDesc::CreateStructuredDesc(16, SomaFluidRoomFor(16, Count)), TEXT("SomaFluidSkin.CutFrom"));
 			GraphBuilder.QueueBufferUpload(Cuts, Liquid.CutFrom.GetData(), 16 * uint64(Count), ERDGInitialDataFlags::NoCopy);
 		}
 		const FRDGBufferRef NoCut = bCut ? nullptr : CreateStructuredBuffer(GraphBuilder, TEXT("SomaFluidSkin.CutFromNone"), TConstArrayView<FVector4f>(None, 1));

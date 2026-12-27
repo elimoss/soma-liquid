@@ -79,6 +79,8 @@ public:
 		FVector GoesA = FVector::ZeroVector;
 		FVector GoesB = FVector::ZeroVector;
 		double Radius = 0.0;
+		/** So far out of its plane the liquid climbs along it, wherever it touches it (cm). 0: it doesn't. */
+		double Climbs = 0.0;
 	};
 
 	/** A string: from the surface to a place on somebody, or, once it has parted, to wherever its end is on its way back. */
@@ -198,6 +200,8 @@ private:
 	/** Where in the opening somebody is: how far they reach in and out there. */
 	void Finds(TConstArrayView<FRod> Rods, const FHow& How);
 	void Holds(double Seconds, const FHow& How, TFunctionRef<double()> Chance, TConstArrayView<FRod> Rods);
+	/** Has it climb out along whoever it is to (FRod::Climbs): how high each place has to stand for that. */
+	void Climbs(double Seconds, TConstArrayView<FRod> Rods);
 	/** Has it give way to whoever moves in it: how fast each place goes for that. */
 	void Parts(TConstArrayView<FRod> Rods, const FHow& How);
 	void Waves(double Seconds, const FHow& How);
@@ -275,6 +279,8 @@ private:
 	TArray<float> Weight;
 	TArray<float> Flow;
 	bool bFlows = false;
+	/** How high it is to climb there (cm). */
+	TArray<float> Climb;
 	/**
 	 * How a place's weight counts for those round it (1/cm), so many to every side: a pool's waves swing as often as the root of what pulls it, times k tanh(k deep), and this is what that comes to between one place and another. For a pool
 	 * so deep (cm); how much is left of all of them together; and what they are reckoned from, with so many places more all round.

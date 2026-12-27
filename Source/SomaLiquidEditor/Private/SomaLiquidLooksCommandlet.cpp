@@ -768,6 +768,11 @@ namespace
 			// (a creature that is to look as if it were made of the liquid wears it on its own skinned mesh)
 			Graph.UsedWith(TEXT("bUsedWithSkeletalMesh"));
 		}
+		if (bWorn)
+		{
+			// (and the corners of that mesh may be moved: a skin that gives way over something under it)
+			Graph.UsedWith(TEXT("bUsedWithMorphTargets"));
+		}
 		// How far behind its skin the nearest thing seen through it is. Liquid that lies on something is seen past
 		// that thing's outline as well: the edge of a layer on a head, a lump hanging behind an ear. There nothing
 		// is behind it for a long way, and it is to look as liquid in the air does (more of its own colour, lit;

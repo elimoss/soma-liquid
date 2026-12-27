@@ -37,6 +37,8 @@ StructuredBuffer<float> HowWet;
 uint Channel;
 uint4 Less;
 uint GroupsAcross;
+// A copy of a map of the same lay, that is taken over as it is.
+Texture2D<float4> Copied;
 
 RWStructuredBuffer<uint> Active;
 RWBuffer<uint> ActiveArgs;
@@ -272,6 +274,20 @@ void WetVerticesCS(uint3 Group : SV_GroupID, uint k : SV_GroupIndex)
 	{
 		Wet(Texel, Much * float4(Channel == 0, Channel == 1, Channel == 2, Channel == 3), Much);
 	}
+}
+
+/** Takes over what a copy of the map has, whatever was here. */
+[numthreads(64, 1, 1)]
+void WetTakeCS(uint3 Group : SV_GroupID, uint k : SV_GroupIndex)
+{
+	const uint t = Group.x + Group.y * GroupsAcross;
+	if (t >= NumTiles || k >= Tiles[t].y)
+	{
+		return;
+	}
+	const uint Texel = Tiles[t].x + k;
+	const uint Where = Texels[3 * Texel];
+	Keep(Texel, Kept[Texel], Copied.Load(int3(Where & 0xFFFFu, Where >> 16, 0)));
 }
 
 /** Dries it all by so much. */

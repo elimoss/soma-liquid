@@ -1954,21 +1954,26 @@ void USomaFluidComponent::TellsOfOrbs()
 	const TArray<FSomaOrbStruck> Struck = MoveTemp(State->OrbsStruck), Burst = MoveTemp(State->OrbsBurst);
 	State->OrbsStruck.Reset();
 	State->OrbsBurst.Reset();
+	const auto MayTell = [this](const FSomaOrbStruck& Each) { return State.IsValid() && (!Each.Body || IsValid(Each.Body)); };
 	for (const FSomaOrbStruck& Each : Struck)
 	{
-		if (State.IsValid() && (!Each.Body || IsValid(Each.Body)))
+		if (MayTell(Each))
 		{
 			OnOrbStruck.Broadcast(Each);
 		}
 	}
 	for (const FSomaOrbStruck& Each : Burst)
 	{
-		if (State.IsValid() && (!Each.Body || IsValid(Each.Body)))
+		if (MayTell(Each))
 		{
 			UE_LOG(LogSomaLiquid, Display, TEXT("%s: orb %d (%s, liquid %d) has burst on %s: %.0f cm3 of it (%.0f%%)%s, after %.2f s in the air, at %.0f %.0f %.0f, coming at %.0f cm/s"), *GetPathName(), Each.Orb, *Each.Kind.ToString(), Each.Liquid,
 				Each.Body ? *GetNameSafe(Each.Body) : Each.Mesh ? *GetNameSafe(Each.Mesh->GetOwner()) : TEXT("the level"), Each.Volume, 100.f * Each.Share,
 				Each.Bones.IsEmpty() ? TEXT("") : *(TEXT(" on ") + FString::JoinBy(Each.Bones, TEXT(", "), [](const FName& Bone) { return Bone.ToString(); })), Each.Flew, Each.At.X, Each.At.Y, Each.At.Z, Each.Going.Size());
 			Splats(Each);
+		}
+		// (what it leaves on somebody is a wash, and that is told as well: OnWashed)
+		if (MayTell(Each))
+		{
 			OnOrbBurst.Broadcast(Each);
 		}
 	}
@@ -4774,7 +4779,7 @@ void USomaFluidComponent::PaintWet()
 			{
 				continue;
 			}
-			const uint32 Channel = Each->Map->ChannelOf(this, k, Liquids[k].Look, true);
+			const uint32 Channel = Each->Map->ChannelOf(this, k, Liquids[k].Look, true, Liquids[k].FilmDriesIn);
 			if (const uint32 Place = PlaceOf[k]; Place < uint32(MostAtOnce))
 			{
 				uint32& Word = Place < 8 ? Channels.X : Channels.Y;
@@ -5108,6 +5113,8 @@ void USomaFluidComponent::Splats(const FSomaOrbStruck& Orb)
 	FVector Aside, Across;
 	Along.FindBestAxisVectors(Aside, Across);
 	const float Seen = GetFilmSeenFrom(Orb.Liquid);
+	// (Given to them once all of it is found: whoever hears that somebody is washed may take the liquid away.)
+	TArray<TPair<TWeakObjectPtr<AActor>, FSomaLiquidWash>> Leaves;
 	for (const FOn& One : On)
 	{
 		FSomaFluidPlacesOnce Places(*State);
@@ -5168,14 +5175,13 @@ void USomaFluidComponent::Splats(const FSomaOrbStruck& Orb)
 		}
 		const auto Lays = [&](const FVector2D& Off, double Radius, double High)
 		{
-			FSomaLiquidWash By;
+			FSomaLiquidWash& By = Leaves.Emplace_GetRef(One.Body, FSomaLiquidWash()).Value;
 			By.With = Liquids[Orb.Liquid].Name;
 			By.From = From + Along * (First - Before) + Aside * Off.X + Across * Off.Y;
 			By.To = By.From + Along * (Before + High);
 			By.Radius = float(0.9 * Radius);
 			By.Fades = float(0.2 * Radius);
 			By.Streaks = Orb.Body ? 3.f : 8.f;
-			WashOver(One.Body, By);
 		};
 		// (a round one, and tongues all about it: no two orbs leave the same)
 		FRandomStream Any(7919 * (Orb.Orb + 1));
@@ -5186,6 +5192,13 @@ void USomaFluidComponent::Splats(const FSomaOrbStruck& Orb)
 		{
 			const double Turn = UE_DOUBLE_TWO_PI * (double(n) + Any.FRandRange(-0.35f, 0.35f)) / Tongues;
 			Lays(FVector2D(FMath::Cos(Turn), FMath::Sin(Turn)) * (Wide * double(Any.FRandRange(0.7f, 1.1f))), Wide * double(Any.FRandRange(0.2f, 0.42f)), Up);
+		}
+	}
+	for (const TPair<TWeakObjectPtr<AActor>, FSomaLiquidWash>& Each : Leaves)
+	{
+		if (AActor* Body = State.IsValid() ? Each.Key.Get() : nullptr)
+		{
+			WashOver(Body, Each.Value);
 		}
 	}
 }
@@ -5524,7 +5537,7 @@ void USomaFluidComponent::DryFilms(float DeltaTime, double Now)
 			{
 				// (all that has gone since it began, each time: a place is as clean as that, however often it is said)
 				const bool bLeaves = Each.WashedBy != INDEX_NONE && FilmByMap(Each.WashedBy);
-				Each.Map->PaintVertices(TArray<float>(Each.Washed), bLeaves ? Each.Map->ChannelOf(this, Each.WashedBy, Liquids[Each.WashedBy].Look, true) : FSomaWetMap::NoChannel);
+				Each.Map->PaintVertices(TArray<float>(Each.Washed), bLeaves ? Each.Map->ChannelOf(this, Each.WashedBy, Liquids[Each.WashedBy].Look, true, Liquids[Each.WashedBy].FilmDriesIn) : FSomaWetMap::NoChannel);
 				Each.WashPaintedAt = Now;
 				Each.bWashDue = false;
 			}
@@ -6613,10 +6626,12 @@ void USomaFluidComponent::TickComponent(float DeltaTime, ELevelTick TickType, FA
 	// (once all else in here is done: whoever is told may do anything to the liquid)
 	ON_SCOPE_EXIT
 	{
+		HasTicked();
 		TellsOfPushes();
 		TellsOfOrbs();
 		TellsOfCold();
 	};
+	const auto HasGone = [&]() { return State != Lasts || !IsRegistered(); };
 	const float Dt = FMath::Min(DeltaTime, 0.1f);
 	// The parts of a tick, each timed. (What the bodies took to work out their skin, as they do once a frame whoever asks, is not counted.)
 	double GatherMs = 0.0, DrawMs = 0.0;
@@ -6725,6 +6740,11 @@ void USomaFluidComponent::TickComponent(float DeltaTime, ELevelTick TickType, FA
 	// What the last steps pushed whom with. (Asked each frame, also when there were none: a push that has ended is to run out.)
 	Is.Pushes.Gives(Sim.PushOf, Is.bGatheredSince, DeltaTime, this, Is.Pushed);
 	Sim.PushOf.Reset();
+	if (HasGone())
+	{
+		// (a blow has had somebody go down, and whoever was told of that has taken the liquid out of the world)
+		return;
+	}
 	if (const int32 Were = Sim.Num(); Is.Away.Comes(Sim, About))
 	{
 		Is.Woken += Sim.Num() - Were;
@@ -7007,7 +7027,7 @@ void USomaFluidComponent::TickComponent(float DeltaTime, ELevelTick TickType, FA
 	KeepPulls(Dt);
 	KeepCold(Dt);
 	OnBeforeSteps.Broadcast(Dt);
-	if (State != Lasts || !IsRegistered())
+	if (HasGone())
 	{
 		// (it has been taken out of the world by somebody who was told)
 		return;

@@ -103,6 +103,10 @@ public:
 	void PaintVertices(TFunction<FRHITexture*()>&& Target, TArray<float>&& HowWet, uint32 Channel);
 	/** Dries it by so much of each of the four (out of 255). */
 	void Dries(TFunction<FRHITexture*()>&& Target, const FUintVector4& Less);
+	/** It has what that one has from now on, whatever it had: one that was copied of a map of the same lay (Copies). */
+	void TakesOver(TFunction<FRHITexture*()>&& Target, TFunction<FRHITexture*()>&& From);
+	/** The one texture as it is now into the other, which is as large and of the same kind. */
+	static void Copies(TFunction<FRHITexture*()>&& From, TFunction<FRHITexture*()>&& To);
 
 private:
 	struct FPass;

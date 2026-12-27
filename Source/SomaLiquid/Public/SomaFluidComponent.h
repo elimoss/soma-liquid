@@ -928,6 +928,11 @@ protected:
 	virtual void TellEyes(double Now, float Dt) {}
 	/** Somebody has been washed, and that was with something as sticky as this (0: it doesn't stick). */
 	virtual void HasWashed(const AActor* Of, float Sticky) {}
+	/**
+	 * The tick is over. While it lasts, those above go through what the liquid has in it, and call nobody who might take the liquid away meanwhile, or somebody off it: no event of a game's,
+	 * nothing that has a body fall or lets go of it. Whatever they find that calls for one is kept until here, where all of that may happen.
+	 */
+	virtual void HasTicked() {}
 
 	/** Somebody is to be clean (USomaLiquids::CleanBody): dry, and nothing of this lies on them any more. */
 	void CleanOff(AActor* Of);

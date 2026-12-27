@@ -63,6 +63,11 @@ namespace
 	 * at so many times the pace of its waves at the most. It is the lower the less of them is within SomaUprightRound of a place, and as high as it gets where that is so much (of 1).
 	 */
 	constexpr double SomaUprightCollar = 2.0, SomaUprightCollarGoes = 8.0, SomaUprightCollarBy = 0.35;
+	/**
+	 * What climbs out along somebody lies so thick on them (cm), and has a foot that runs out into the surface so far to every side (cm), so much of its height. It takes hold of what is no further before it than this (cm), and rises
+	 * at such a rate (cm/s): what it has reached first is covered first.
+	 */
+	constexpr double SomaUprightCoat = 2.6, SomaUprightClimbFoot = 11.0, SomaUprightClimbShare = 0.24, SomaUprightClimbNear = 7.0, SomaUprightClimbGoes = 260.0;
 	/** Below these it counts as still (cm, cm/s). */
 	constexpr float SomaUprightStands = 0.05f, SomaUprightStill = 0.2f;
 	/** How deep its upper edge hangs through in the middle while it is being filled (of its width). */
@@ -176,7 +181,7 @@ void FSomaUprightSheet::Lays(double InWide, double InHigh, double InCell, TFunct
 	WeighsFor = -1.0;
 	Levels();
 	bFlows = false;
-	for (TArray<float>* Each : { &Stands, &Rising, &Film, &Near, &Far, &NearGoes, &FarGoes, &Takes, &Goes, &Drives, &Least, &Most, &Broad, &Open, &Scratch, &Bent, &Pulled, &Sheared, &Weight, &Flow })
+	for (TArray<float>* Each : { &Stands, &Rising, &Film, &Near, &Far, &NearGoes, &FarGoes, &Takes, &Goes, &Drives, &Least, &Most, &Broad, &Open, &Scratch, &Bent, &Pulled, &Sheared, &Weight, &Flow, &Climb })
 	{
 		Each->Reset();
 		Each->SetNumZeroed(Num);
@@ -351,6 +356,7 @@ void FSomaUprightSheet::Steps(double Seconds, TConstArrayView<FRod> Rods, const 
 		NeckNow = 2.0 * How.Neck;
 		Finds(Now, How);
 		Holds(Dt, How, Chance, Now);
+		Climbs(Dt, Now);
 		Parts(Now, How);
 		Waves(Dt, How);
 	}
@@ -808,6 +814,74 @@ void FSomaUprightSheet::Holds(double Seconds, const FHow& How, TFunctionRef<doub
 					Film[k] += Num > 0.f ? FMath::Min(10.f * Dt, 0.5f) * (Sum / Num - Film[k]) : 0.f;
 				}
 			}
+		}
+	}
+}
+
+void FSomaUprightSheet::Climbs(double Seconds, TConstArrayView<FRod> Rods)
+{
+	bool bAny = false;
+	for (const FRod& Rod : Rods)
+	{
+		const double R = Rod.Radius;
+		if (Rod.Climbs <= 0.0 || R <= 0.0)
+		{
+			continue;
+		}
+		if (!bAny)
+		{
+			bAny = true;
+			FMemory::Memzero(Climb.GetData(), sizeof(float) * size_t(Climb.Num()));
+		}
+		// (a ball after the other: over each of them a pillar as high as its far side, or as far as it has climbed, which is steep above and runs out at its foot)
+		const int32 Balls = FMath::Clamp(FMath::CeilToInt32(FVector::Dist(Rod.A, Rod.B) / (0.5 * R)), 1, 24);
+		const double Reach = R + SomaUprightCoat + 3.0 * SomaUprightClimbFoot;
+		for (int32 n = 0; n <= Balls; ++n)
+		{
+			const FVector C = FMath::Lerp(Rod.A, Rod.B, double(n) / double(Balls));
+			if (FMath::Abs(C.Y) > 0.5 * Wide || C.Z < 0.0 || C.Z > HighIs || C.X - R > HighAt(C.Y, C.Z) + SomaUprightClimbNear)
+			{
+				continue;
+			}
+			// (it doesn't creep up as an even ring: tongues of it run ahead)
+			const double Ahead = 1.0 + 0.16 * FMath::Sin(0.53 * C.Z + 2.1 * Clock) * FMath::Sin(0.47 * C.Y - 1.7 * Clock);
+			const double Most2 = Rod.Climbs * Ahead, Round = R + SomaUprightCoat;
+			if (C.X + Round <= 0.0)
+			{
+				continue;
+			}
+			const double Y = C.Y + 0.5 * Wide;
+			const int32 I0 = FMath::Max(FMath::CeilToInt32((Y - Reach) / StepY), 0), I1 = FMath::Min(FMath::FloorToInt32((Y + Reach) / StepY), NumY - 1);
+			const int32 J0 = FMath::Max(FMath::CeilToInt32((C.Z - Reach) / StepZ), 0), J1 = FMath::Min(FMath::FloorToInt32((C.Z + Reach) / StepZ), NumZ - 1);
+			for (int32 j = J0; j <= J1; ++j)
+			{
+				for (int32 i = I0; i <= I1; ++i)
+				{
+					const int32 k = j * NumY + i;
+					// (over them it lies as round as they are)
+					const double Far2 = FMath::Square(double(i) * StepY - Y) + FMath::Square(double(j) * StepZ - C.Z), Off = FMath::Sqrt(Far2) - Round;
+					const double High = FMath::Max(FMath::Min(C.X + FMath::Sqrt(FMath::Max(Round * Round - Far2, 0.0)), Most2), 0.0);
+					// (its shoulder is round; and it is held at the stone, and doesn't stand out right beside it)
+					const double Shoulder = 0.5 - 0.5 * FMath::Tanh(0.62 * Off), Foot = FMath::Exp(-FMath::Max(Off, 0.0) / SomaUprightClimbFoot);
+					const float Is = float(High * ((1.0 - SomaUprightClimbShare) * Shoulder + SomaUprightClimbShare * Foot));
+					Climb[k] = FMath::Max(Climb[k], FMath::Min(Is, SomaUprightLeans * Room[k]));
+				}
+			}
+		}
+	}
+	if (!bAny)
+	{
+		return;
+	}
+	bHeld = true;
+	const float Rises = float(SomaUprightClimbGoes * Seconds);
+	for (int32 k = 0; k < Climb.Num(); ++k)
+	{
+		if (There[k] > 0.f && Climb[k] > 0.5f)
+		{
+			// (no higher in one step than it can rise in that; and what is higher comes down on it as it does anywhere)
+			Least[k] = FMath::Max(Least[k], FMath::Min(Climb[k], Stands[k] + Rises));
+			Most[k] = UE_BIG_NUMBER;
 		}
 	}
 }

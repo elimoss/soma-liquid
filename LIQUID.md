@@ -1,25 +1,20 @@
-# The loose liquid: how it works, what was tried, how to check a change
+# Soma Liquid: solver design and implementation
 
-For whoever changes `USomaFluidComponent`'s liquid. [AGENTS.md](AGENTS.md) says how to use it and what it costs. This file is the rest: the method, its version on the graphics chip,
-what makes it fast, what was tried and thrown out, and the checks to run after a change. Written 2026-12-24, when
-the method was settled and the old solver taken out.
+This document is intended for developers who modify the particle liquid of `USomaFluidComponent`. The sections cover the numerical method, the compute shader implementation, the optimisations with measurements, the rejected approaches and the tests required after a change. [AGENTS.md](AGENTS.md) documents the API and the cost of the plugin. The first version of this document dates from 24 December 2026, when the current solver replaced an earlier one.
 
-Where it speaks of a game, a level or a character that something was measured in or on, that is a project that uses the plugin, and no part of it.
+Some measurements refer to levels and characters of test projects. The plugin does not contain the levels and characters.
 
-## The rule it is built by
+## Design principle
 
-One physics. Every term is a term of the fluid's equations with a physical number (a viscosity in cm2/s, a surface
-tension, gravity). Numerical tolerances are allowed; rules of behaviour are not. Nothing in it knows what a drop, a
-stream, a strand or a film is, and no force law is switched by a classifier. If a behaviour does not come out of
-the equations, that is said, and not patched over. (An earlier version had grown layers of such patches: threads drawn
-over the particles, a hold force, steps stretched to fill a frame. All of those are gone.) The honey strand, the coat, the splat and the pool's level all come out of the terms below.
+Each term of the solver represents a term of the equations of motion with a physical parameter, for example a viscosity in cm²/s, a surface tension or gravity. The solver does not classify liquid as drops, streams, strands or films, and no force depends on such a classification. Behaviour that the equations do not reproduce is documented as a known fault. The only exception is the empirical term `StrandsShut` for elastic liquids, see [One step](#one-step).
 
-Two things are not physics and are kept apart from it: how the liquid is **drawn** (thin layers, films, colours),
-and **numerical tolerances** (how exactly each solve is finished, which patches may rest, how long a step is).
+An earlier version contained additional rules: threads drawn over the particles, an artificial adhesion force and time steps extended to the length of a frame. The current solver contains none of the additional rules. Honey strands, coatings, splashes and the level of a liquid at rest result from the terms described in this document.
 
-## Where it is
+Two parts of the plugin are independent of the physical model: the rendering of the liquid (thin layers, films, colours) and the numerical tolerances (termination criteria of the linear solvers, criteria for the exclusion of resting particles, length of a substep).
 
-| File | What |
+## Source files
+
+| File | Content |
 |---|---|
 | `Source/SomaLiquid/Private/SomaFluidSolver.cpp/.h` | The method on the processor: the reference. Free particles, neighbours found again every step. |
 | `Shaders/Private/SomaFluidStep.usf`, `SomaFluidCommon.ush`, `SomaFluidSolids.ush` | The same step as compute shaders. |
@@ -545,6 +540,9 @@ Engine facts that cost time to find (Unreal 5.8, Metal):
 - `isnan()` compiles as never true: use `IsNumber`. `SomaFluidCommon.ush` includes only `Platform.ush` (no `PI`).
 - An RDG pass's lambda may capture only so many bytes: big parameter structs go in the graph
   (`GraphBuilder.AllocObject`) and are captured by pointer. Each pass needs its own copy of the parameter struct.
+- The engine's pool of buffers hands one on only to whoever wants one of just that size (in whole 64 kB), and keeps what nobody wants for 30 frames.
+  Working buffers of just the size that the particles of the moment want, whose number is another in every frame, were there in up to 26 sizes at once:
+  250 MB more for 15,000 particles, on a Mac another block of the chip's memory fetched in the middle of a frame. So their sizes go by steps (`SomaFluidRoomFor`).
 - Render-query timestamps are useless here: `soma.FluidGpuTimes` keeps its own timeline. No async compute in 5.8.
 - Translucent films are drawn after single-layer water; only one overlay per material slot; a render target the
   chip writes needs `bCanCreateUAV`; `FStaticMeshDataType::TextureCoordinates` holds at most 4 entries.
@@ -853,6 +851,12 @@ how much of it is still to be seen, and how much less in a second. Only the draw
 `Source/SomaLiquid/Private/SomaSplashSheet.h` (the reckoning, without the engine) and `SomaSplashComponent.cpp` (who goes in, and the drops). A pool is a surface that carries waves, so what leaves it has to be
 worked out from what goes in and what comes out. Each shape of whoever does is taken for a rod with round ends.
 
+**Who, and where they were a frame ago.** Each pool looks in every frame who is at its surface, a metre round it, or as far as somebody comes in that frame at 20 m/s (`LooksAtSurface`): one question to the physics scene for each
+pool, 5 to 10 microseconds. (Until 2026-12-27 pool and splash each looked twice a second, 2 and 3 m round. What was let go close by, or came faster than some 6 m/s, was through before either knew of it, and made neither ring nor
+splash.) What a rod does to the surface is worked out from where it was to where it is. Where it was is where it was seen in the last frame. Only what physics moves is known better: seen for the first time, or further off than
+20 m/s would have it, it was where its own pace says. Anybody else who is that far from where they were has been put there, and cuts nothing. What has gone all through the surface within one frame is told to the pool as its
+middle came through, or it would leave no ring.
+
 **Going in**, or along near the surface:
 
 - **How much.** What the rod's sides push aside a second, from the waterline down to as deep under it as the rod is thick, goes up right beside it. What it pushes aside deeper than that only makes the surface
@@ -897,9 +901,6 @@ higher than it fell from, the pace of the column, and how much lies over what co
 
 ## Known faults and loose ends
 
-- **A landscape is not solid to the liquid.** What is solid is asked of a component's bodies and their body setup
-  (`GatherLevel`), and a landscape's collision has none: it is a height field. Its triangles round the liquid would have
-  to be read out of that. (Read in the code, 2026-12-24.)
 - **On Unreal 5.9** it has been drawn once (2026-12-24): a
   stream on a ball in a bare room. The shaders compile there, the liquid runs on the chip, and chip and
   processor are 0.00006 cm apart with no round different. What `Tools/try.py` runs, somebody whom liquid wets and

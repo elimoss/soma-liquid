@@ -10,6 +10,7 @@
 #include "RHI.h"
 #include "Rendering/SkeletalMeshLODRenderData.h"
 #include "Rendering/SkeletalMeshRenderData.h"
+#include "SomaFilmCopy.h"
 #include "SomaLiquidMaterials.h"
 #include "SomaLiquids.h"
 #include "SomaLiquidLog.h"
@@ -407,7 +408,7 @@ bool FSomaWetMap::Shows(int32 Vertex) const
 	return bReady && SlotAt.IsValidIndex(Vertex) && SlotAt[Vertex] != INDEX_NONE && Gpu->Slots().Contains(SlotAt[Vertex]);
 }
 
-uint32 FSomaWetMap::ChannelOf(const void* Who, int32 Liquid, const FSomaLiquidLook& Look, bool bLeft)
+uint32 FSomaWetMap::ChannelOf(const void* Who, int32 Liquid, const FSomaLiquidLook& Look, bool bLeft, float DriesIn)
 {
 	const FLinearColor Colour = SomaWetMapColour(Look, bLeft), Coated = SomaWetMapCoat(Look, bOnCloth), Tint = SomaWetMapTint(Look);
 	const auto IsIts = [Who, Liquid](const FFour::FUser& User) { return User.Who == Who && User.Liquid == Liquid; };
@@ -463,6 +464,7 @@ uint32 FSomaWetMap::ChannelOf(const void* Who, int32 Liquid, const FSomaLiquidLo
 	{
 		Is.Users.Add({ Who, Liquid, this });
 	}
+	Is.DriesIn = IsIts(Is.Users[0]) ? DriesIn : Is.DriesIn;
 	if (IsIts(Is.Users[0]) && (Is.Colour != Colour || Is.Coat != Coated || Is.Tint != Tint))
 	{
 		Is.Colour = Colour;
@@ -528,10 +530,94 @@ void FSomaWetMap::GetLooks(TArray<FLinearColor>& Out) const
 	}
 }
 
+TFunction<FRHITexture*()> FSomaWetMap::TextureOf(const UTextureRenderTarget2D* Is)
+{
+	FTextureRenderTargetResource* const There = Is ? const_cast<UTextureRenderTarget2D*>(Is)->GameThread_GetRenderTargetResource() : nullptr;
+	return [There]() -> FRHITexture* { return There ? There->GetRenderTargetTexture() : nullptr; };
+}
+
 TFunction<FRHITexture*()> FSomaWetMap::Target() const
 {
-	FTextureRenderTargetResource* const There = Map.IsValid() ? Map->GameThread_GetRenderTargetResource() : nullptr;
-	return [There]() -> FRHITexture* { return There ? There->GetRenderTargetTexture() : nullptr; };
+	return TextureOf(Map.Get());
+}
+
+USomaFilmCopy* FSomaWetMap::Copies() const
+{
+	const auto Lies = [this](const FFour::FChannel& Each) { return Each.Users.ContainsByPredicate([this](const FFour::FUser& User) { return User.On == this; }); };
+	if (!bReady || bFailed || On.IsEmpty() || !Four->Each.ContainsByPredicate(Lies))
+	{
+		return nullptr;
+	}
+	USomaFilmCopy* const Made = NewObject<USomaFilmCopy>(GetTransientPackage(), NAME_None, RF_Transient);
+	Made->Of = Drew.Get();
+	Made->Picture = NewObject<UTextureRenderTarget2D>(Made, NAME_None, RF_Transient);
+	Made->Picture->ClearColor = FLinearColor(0.f, 0.f, 0.f, 0.f);
+	Made->Picture->AddressX = TA_Wrap;
+	Made->Picture->AddressY = TA_Wrap;
+	Made->Picture->Filter = TF_Bilinear;
+	Made->Picture->InitCustomFormat(uint32(Gpu->Size().X), uint32(Gpu->Size().Y), PF_R8G8B8A8, true);
+	Made->Picture->UpdateResourceImmediate(true);
+	FSomaWetMapGpu::Copies(Target(), TextureOf(Made->Picture));
+	for (const FCoat& Coat : Coats)
+	{
+		UMaterialInstanceDynamic* const Is = UMaterialInstanceDynamic::Create(Coat.Is->Parent, Made);
+		Is->CopyParameterOverrides(Coat.Is.Get());
+		Is->SetTextureParameterValue(TEXT("WetMap"), Made->Picture);
+		Made->Coats.Add(Is);
+	}
+	for (const int32 Slot : On)
+	{
+		const UMaterialInstanceDynamic* const Its = CoatOf(Slot);
+		if (const int32 Which = Coats.IndexOfByPredicate([Its](const FCoat& Coat) { return Coat.Is.Get() == Its; }); Which != INDEX_NONE)
+		{
+			Made->Slots.Add(FIntPoint(Slot, Which));
+		}
+	}
+	for (const FFour::FChannel& Each : Four->Each)
+	{
+		Made->Looks.Append({ Each.Colour, Each.Coat, Each.Tint });
+		Made->DriesIn.Add(Lies(Each) ? Each.DriesIn : -1.f);
+	}
+	return Made;
+}
+
+bool FSomaWetMap::TakesOver(const void* Who, const USomaFilmCopy& Is)
+{
+	if (!IsReady() || !Is.Picture || Is.Of != Drew.Get() || FIntPoint(Is.Picture->SizeX, Is.Picture->SizeY) != Gpu->Size() || Is.Looks.Num() != 3 * Is.DriesIn.Num() || Is.DriesIn.Num() > 4)
+	{
+		return false;
+	}
+	for (FFour::FChannel& Each : Four->Each)
+	{
+		// (what they had on it is gone with that)
+		Each.Users.RemoveAll([this](const FFour::FUser& User) { return User.On == this; });
+	}
+	for (int32 k = 0; k < Is.DriesIn.Num(); ++k)
+	{
+		if (Four->Each.Num() <= k)
+		{
+			Four->Each.AddDefaulted();
+		}
+		Owes[k] = 0.f;
+		if (Is.DriesIn[k] < 0.f)
+		{
+			continue;
+		}
+		FFour::FChannel& Its = Four->Each[k];
+		Its.Users.Insert({ Who, k, this }, 0);
+		Its.Colour = Is.Looks[3 * k];
+		Its.Coat = Is.Looks[3 * k + 1];
+		Its.Tint = Is.Looks[3 * k + 2];
+		Its.DriesIn = Is.DriesIn[k];
+		for (FSomaWetMap* Each : Four->Maps)
+		{
+			Each->Dresses(k);
+		}
+	}
+	Gpu->TakesOver(Target(), TextureOf(Is.Picture));
+	ShownAt = -1.e9;
+	Show();
+	return true;
 }
 
 void FSomaWetMap::Paint(TArray<FVector3f>&& Places, const TSharedRef<const FSomaWetFeet, ESPMode::ThreadSafe>& Feet, const FUintVector2& Channels)

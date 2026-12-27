@@ -30,8 +30,6 @@ namespace
 {
 	/** So far before its opening and behind it, and past its edge, it looks for somebody (cm); how often (s); and whoever hasn't been seen there for so long is forgotten (s). */
 	constexpr double SomaUprightFar = 160.0, SomaUprightBeside = 40.0, SomaUprightLooksIn = 0.25, SomaUprightForgets = 0.8;
-	/** Nobody goes faster than this (cm/s): they have been put somewhere else. */
-	constexpr double SomaUprightFastest = 2000.0;
 	/** Heaving by itself it is drawn anew so often (s): it goes so slowly that no more can be seen. */
 	constexpr float SomaUprightHeavesIn = 0.045f;
 	/** How far apart the corners of its picture are, to the places of its surface. */
@@ -89,6 +87,8 @@ struct FSomaUprightState
 		/** How fast each of them went last (cm/s); and, once they are gone, for how long still the liquid goes as if they went on (s; 0: they are there). */
 		TArray<FVector> GoesA, GoesB;
 		double GoesOn = 0.0;
+		/** It climbs along them: so far out by now, how far it is to, and how fast it goes there (cm, cm/s). */
+		double Climbs = 0.0, ClimbsTo = 0.0, ClimbGoes = 0.0;
 	};
 
 	FSomaUprightSheet Sheet;
@@ -472,6 +472,24 @@ void USomaUprightPoolComponent::Leaves(AActor* Who)
 	}
 }
 
+void USomaUprightPoolComponent::Climb(AActor* Who, float Out, float Pace)
+{
+	const auto Is = [Who](const FSomaUprightState::FWho& Each) { return Each.Who == Who && Each.GoesOn <= 0.0; };
+	if (Who && Out > 0.f && !State->Who.ContainsByPredicate(Is))
+	{
+		Comes(Who);
+	}
+	for (FSomaUprightState::FWho& Each : State->Who)
+	{
+		if (Is(Each))
+		{
+			Each.ClimbsTo = double(FMath::Max(Out, 0.f));
+			Each.ClimbGoes = double(FMath::Max(Pace, 0.f));
+		}
+	}
+	Wakes();
+}
+
 void USomaUprightPoolComponent::GoesThrough(FVector A, FVector B, float Radius, FVector Going)
 {
 	const FTransform In = Own();
@@ -563,27 +581,12 @@ void USomaUprightPoolComponent::Knows(USceneComponent& Is, AActor* Who, const FV
 	FSomaUprightState::FWho* Its = State->Who.FindByPredicate([&Is](const FSomaUprightState::FWho& Each) { return Each.Is.Is == &Is && Each.GoesOn <= 0.0; });
 	if (!Its || Its->Is.Of[0] != Asset || Its->Is.Of[1] != Physics)
 	{
-		TArray<FSomaLiquidGuest::FShape> Shapes;
-		if (Mesh)
-		{
-			Shapes = SomaLiquidGuests::ShapesOf(*Mesh);
-		}
-		else if (UPrimitiveComponent* const Thing = Cast<UPrimitiveComponent>(&Is))
-		{
-			if (const UBodySetup* const Setup = Thing->GetBodySetup())
-			{
-				SomaLiquidGuests::Rods(Setup->AggGeom, Thing->GetComponentScale(), INDEX_NONE, Shapes);
-			}
-		}
 		if (!Its)
 		{
 			Its = &State->Who.AddDefaulted_GetRef();
 			AddTickPrerequisiteComponent(&Is);
 		}
-		Its->Is.Is = &Is;
-		Its->Is.Of[0] = Asset;
-		Its->Is.Of[1] = Physics;
-		Its->Is.Shapes = MoveTemp(Shapes);
+		Its->Is.Takes(Is);
 		Its->WasA.Reset();
 		Its->WasB.Reset();
 		UE_LOG(LogSomaLiquid, Log, TEXT("%s: %s of %s may go through: %d shapes"), *GetPathName(), *Is.GetName(), *GetNameSafe(Is.GetOwner()), Its->Is.Shapes.Num());
@@ -600,7 +603,7 @@ void USomaUprightPoolComponent::Knows(USceneComponent& Is, AActor* Who, const FV
 	}
 }
 
-void USomaUprightPoolComponent::Looks()
+void USomaUprightPoolComponent::Looks(bool bAtAll)
 {
 	const UWorld* const World = GetWorld();
 	const FTransform In = Own();
@@ -629,6 +632,10 @@ void USomaUprightPoolComponent::Looks()
 			{
 				Asked.Add(Most);
 				const FSomaUprightState::FWho* const Known = State->Who.FindByPredicate([Most](const FSomaUprightState::FWho& Each) { return Each.Who == Most; });
+				if (Known && !bAtAll)
+				{
+					continue;
+				}
 				const bool bWasTold = Known && Known->bTold;
 				Comes(Most);
 				if (FSomaUprightState::FWho* const Now = bWasTold ? nullptr : State->Who.FindByPredicate([Most](const FSomaUprightState::FWho& Each) { return Each.Who == Most; }))
@@ -726,46 +733,77 @@ bool USomaUprightPoolComponent::Gathers(double Dt)
 		Each.GoesA.SetNumZeroed(Num);
 		Each.GoesB.SetNumZeroed(Num);
 		const FVector Goes = In.InverseTransformVector(Each.Goes.Get(FVector::ZeroVector));
+		bool bByPace = false;
+		// (it lets go at once, and falls back as anything does that stands out of it)
+		Each.Climbs = Each.ClimbsTo <= 0.0 ? 0.0 : FMath::FInterpConstantTo(Each.Climbs, Each.ClimbsTo, Dt, Each.ClimbGoes);
 		Each.Cuts.SetNum(HasDrops() ? Num : 0);
 		for (int32 k = 0; k < Num; ++k)
 		{
 			FVector A, B;
-			const bool bThere = Each.Is.Places(Each.Is.Shapes[k], A, B);
-			if (HasDrops())
+			const FSomaLiquidGuest::FShape& One = Each.Is.Shapes[k];
+			FSomaSplashes::FRod* const Cut = HasDrops() ? &Each.Cuts[k] : nullptr;
+			if (!Each.Is.Places(One, A, B))
 			{
-				// (one that isn't there now is as far away as can be, and nothing is known of it when it comes back)
-				FSomaSplashes::FRod& Cut = Each.Cuts[k];
-				Cut.bKnown = bThere && bKnown && Cut.Of == 1;
-				Cut.Of = bThere ? 1 : 0;
-				Cut.Radius = bThere ? Each.Is.Shapes[k].Radius : 0.0;
-				Cut.WasA = Cut.A;
-				Cut.WasB = Cut.B;
-				Cut.A = bThere ? SomaUprightLaid(In.InverseTransformPosition(A)) : FVector(0.0, 0.0, 1.e6);
-				Cut.B = bThere ? SomaUprightLaid(In.InverseTransformPosition(B)) : FVector(0.0, 0.0, 1.e6);
-			}
-			if (!bThere)
-			{
+				if (Cut)
+				{
+					// (one that isn't there now is as far away as can be, and nothing is known of it when it comes back)
+					Cut->bKnown = false;
+					Cut->Of = 0;
+					Cut->Radius = 0.0;
+					Cut->A = Cut->B = FVector(0.0, 0.0, 1.e6);
+				}
 				continue;
 			}
 			FSomaUprightSheet::FRod Rod;
 			Rod.A = In.InverseTransformPosition(A);
 			Rod.B = In.InverseTransformPosition(B);
-			Rod.Radius = Each.Is.Shapes[k].Radius;
+			Rod.Radius = One.Radius;
+			Rod.Climbs = Each.Climbs;
 			Rod.GoesA = bKnown ? (Rod.A - Each.WasA[k]) / Dt : Goes;
 			Rod.GoesB = bKnown ? (Rod.B - Each.WasB[k]) / Dt : Goes;
-			if (FMath::Max(Rod.GoesA.SizeSquared(), Rod.GoesB.SizeSquared()) > FMath::Square(SomaUprightFastest))
+			bool bCame = bKnown && (!Cut || Cut->Of == 1);
+			if (!bKnown || FMath::Max(Rod.GoesA.SizeSquared(), Rod.GoesB.SizeSquared()) > FMath::Square(SomaLiquidGuests::Fastest))
 			{
-				Rod.GoesA = Rod.GoesB = Goes;
+				// (It is seen for the first time, or nobody goes that fast and it was put there. What physics moves says by itself how it goes.)
+				FVector GoesA = FVector::ZeroVector, GoesB = FVector::ZeroVector;
+				bCame = !Each.Goes.IsSet() && Each.Is.Moves(One, A, B, GoesA, GoesB);
+				Rod.GoesA = bCame ? In.InverseTransformVector(GoesA) : Goes;
+				Rod.GoesB = bCame ? In.InverseTransformVector(GoesB) : Goes;
+				bByPace |= bCame && !bKnown;
+			}
+			if (Cut)
+			{
+				Cut->bKnown = bCame;
+				Cut->Of = 1;
+				Cut->Radius = Rod.Radius;
+				Cut->A = SomaUprightLaid(Rod.A);
+				Cut->B = SomaUprightLaid(Rod.B);
+				Cut->WasA = SomaUprightLaid(Rod.A - Rod.GoesA * Dt);
+				Cut->WasB = SomaUprightLaid(Rod.B - Rod.GoesB * Dt);
 			}
 			Each.WasA[k] = Rod.A;
 			Each.WasB[k] = Rod.B;
 			Each.GoesA[k] = Rod.GoesA;
 			Each.GoesB[k] = Rod.GoesB;
+			const double Is = Rod.A.X + Rod.B.X, Was = Is - (Rod.GoesA.X + Rod.GoesB.X) * Dt;
+			if (bCame && Is * Was < 0.0 && (FMath::Min(Rod.A.X, Rod.B.X) >= Rod.Radius || FMath::Max(Rod.A.X, Rod.B.X) <= -Rod.Radius))
+			{
+				// (What has gone all through the opening since the last tick was in it on the way. The surface has it as it was when its middle came through.)
+				const double Ago = Dt * Is / (Is - Was);
+				Rod.A -= Rod.GoesA * Ago;
+				Rod.B -= Rod.GoesB * Ago;
+			}
 			Its.Rods.Add(Rod);
 		}
 		Each.Goes.Reset();
 		// (their middle has gone through: past the plane by a hand, so that whoever stands in it isn't told of again and again)
-		const int32 Side = Middle.X > 8.0 ? 1 : Middle.X < -8.0 ? -1 : Each.Side;
+		const auto SideOf = [](double X, int32 Else) { return X > 8.0 ? 1 : X < -8.0 ? -1 : Else; };
+		const int32 Side = SideOf(Middle.X, Each.Side);
+		if (bByPace)
+		{
+			// (seen for the first time: it was on the side that it comes from)
+			Each.Side = SideOf(Middle.X - Its.Rods.Last().GoesA.X * Dt, 0);
+		}
 		if (Each.Side != 0 && Side != Each.Side && Its.Sheet.GetFilled() > 0.5 && FMath::Abs(Middle.Y) < 0.5 * double(Wide))
 		{
 			Its.Passed.Add({ Each.Who, Round.Center, Its.Rods.Num() > 0 ? In.TransformVector(Its.Rods.Last().GoesA) : FVector::ZeroVector });
@@ -1194,7 +1232,7 @@ void USomaUprightPoolComponent::Paces(bool bBusy)
 		SetComponentTickEnabled(false);
 		return;
 	}
-	SetComponentTickInterval(bHeaves && IsSeenNear() ? SomaUprightHeavesIn : float(SomaUprightLooksIn));
+	SetComponentTickInterval((bHeaves || bLooks) && IsSeenNear() ? SomaUprightHeavesIn : float(SomaUprightLooksIn));
 }
 
 void USomaUprightPoolComponent::TickComponent(float DeltaTime, ELevelTick TickType, FActorComponentTickFunction* ThisTickFunction)
@@ -1220,10 +1258,12 @@ void USomaUprightPoolComponent::TickComponent(float DeltaTime, ELevelTick TickTy
 		Its.Sheet.Fills(Wants > Is ? FMath::Min(Is + By, 1.0) : FMath::Max(Is - By, 0.0));
 		bBusy = true;
 	}
-	if (bLooks && Its.Clock >= Its.LooksAgain && Its.Sheet.GetFilled() > 0.0)
+	if (bLooks && Its.Sheet.GetFilled() > 0.0)
 	{
-		Its.LooksAgain = Its.Clock + SomaUprightLooksIn;
-		Looks();
+		// (at each of its ticks for whoever has only just come, for what is quick is through it before long)
+		const bool bAtAll = Its.Clock >= Its.LooksAgain;
+		Its.LooksAgain = bAtAll ? Its.Clock + SomaUprightLooksIn : Its.LooksAgain;
+		Looks(bAtAll);
 	}
 	const bool bNear = Gathers(double(DeltaTime));
 	Thaws(double(DeltaTime));
@@ -1273,13 +1313,17 @@ void USomaUprightPoolComponent::Tells()
 	State->Passed.Reset();
 	State->IceDid.Reset();
 	USomaColds* const Colds = IceDid.Num() > 0 ? USomaColds::Of(this) : nullptr;
+	// (whoever hears of one may take this away: then there is nothing more to tell)
 	for (const FSomaUprightState::FPassed& Each : Passed)
 	{
-		OnPassed.Broadcast(this, Each.Who.Get(), Each.At, Each.Going);
+		if (IsRegistered())
+		{
+			OnPassed.Broadcast(this, Each.Who.Get(), Each.At, Each.Going);
+		}
 	}
 	for (const FSomaUprightState::FIceDid& Each : IceDid)
 	{
-		if (Colds)
+		if (Colds && IsRegistered())
 		{
 			Colds->OnIce.Broadcast(this, Each.What, Each.At, Each.Area);
 		}
