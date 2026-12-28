@@ -5,6 +5,7 @@
 #include "RenderGraphUtils.h"
 #include "RenderingThread.h"
 #include "ShaderParameterStruct.h"
+#include "SomaLiquidBuffers.h"
 #include "SomaThickCoatGpu.h"
 
 BEGIN_SHADER_PARAMETER_STRUCT(FSomaWetMapParameters, )
@@ -596,7 +597,7 @@ struct FSomaWetMapGpu::FPass
 		{
 			return GraphBuilder.RegisterExternalBuffer(Buffer);
 		}
-		FRDGBufferRef Fresh = GraphBuilder.CreateBuffer(FRDGBufferDesc::CreateStructuredDesc(Each, uint32(FMath::Max(Num, 1))), Name);
+		FRDGBufferRef Fresh = GraphBuilder.CreateBuffer(From ? SomaLiquidBuffers::Uploaded(Each, Num) : SomaLiquidBuffers::Written(Each, Num), Name);
 		if (From)
 		{
 			GraphBuilder.QueueBufferUpload(Fresh, From, uint64(Each) * uint64(Num), ERDGInitialDataFlags::NoCopy);
@@ -612,7 +613,7 @@ struct FSomaWetMapGpu::FPass
 	/** (what it is given has to be there still when the graph is run) */
 	FRDGBufferSRVRef Given(const TCHAR* Name, uint32 Each, int32 Num, const void* From)
 	{
-		FRDGBufferRef Buffer = GraphBuilder.CreateBuffer(FRDGBufferDesc::CreateStructuredDesc(Each, uint32(FMath::Max(Num, 1))), Name);
+		FRDGBufferRef Buffer = GraphBuilder.CreateBuffer(SomaLiquidBuffers::Uploaded(Each, Num), Name);
 		GraphBuilder.QueueBufferUpload(Buffer, From, uint64(Each) * uint64(Num), ERDGInitialDataFlags::NoCopy);
 		return GraphBuilder.CreateSRV(Buffer);
 	}
@@ -699,8 +700,8 @@ void FSomaWetMapGpu::Paint(TFunction<FRHITexture*()>&& Target, TArray<FVector3f>
 		By.WideCell = Feet->WideCell;
 		By.ChannelOf = ChannelOf;
 		By.Side = bTurned ? -Mine->Side : Mine->Side;
-		FRDGBufferRef Active = GraphBuilder.CreateBuffer(FRDGBufferDesc::CreateStructuredDesc(4, uint32(NumTiles)), TEXT("SomaWetMap.Active"));
-		FRDGBufferRef Args = GraphBuilder.CreateBuffer(FRDGBufferDesc::CreateIndirectDesc(4, 4), TEXT("SomaWetMap.Args"));
+		FRDGBufferRef Active = GraphBuilder.CreateBuffer(SomaLiquidBuffers::Written(4, NumTiles), TEXT("SomaWetMap.Active"));
+		FRDGBufferRef Args = GraphBuilder.CreateBuffer(SomaLiquidBuffers::WorkedOn(FRDGBufferDesc::CreateIndirectDesc(4, 4)), TEXT("SomaWetMap.Args"));
 		static const uint32 NoArgs[4] = { 0, 1, 1, 0 };
 		GraphBuilder.QueueBufferUpload(Args, NoArgs, sizeof(NoArgs), ERDGInitialDataFlags::NoCopy);
 		FGlobalShaderMap* const Shaders = GetGlobalShaderMap(GMaxRHIFeatureLevel);

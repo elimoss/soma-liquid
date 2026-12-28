@@ -4882,7 +4882,7 @@ static TArray<FVector3f> SomaFluidPlaces(FSomaFluidSkinned& Each, uint32 Ticks, 
 	return Places;
 }
 
-/** The same, each mesh's worked out once: for whoever goes over the skins several times while nothing moves, as is done some ten times where a ball of glue bursts on somebody. */
+/** The same, each mesh's worked out once: for whoever goes over the skins several times while nothing moves, as is done some ten times where a ball of glue bursts on somebody. Only once the frame's pose is known. */
 class FSomaFluidPlacesOnce
 {
 public:
@@ -4892,8 +4892,17 @@ public:
 	const TArray<FVector3f>& Of(FSomaFluidSkinned& Each)
 	{
 		const USkinnedMeshComponent* Mesh = Each.Mesh.Get();
-		const TArray<FVector3f>* Known = At.Find(Mesh);
-		return Known ? *Known : At.Add(Mesh, SomaFluidPlaces(Each, Is.Ticks, Is.Origin, bWaits));
+		if (const TArray<FVector3f>* Known = At.Find(Mesh))
+		{
+			return *Known;
+		}
+		// (This frame's skin is begun all the same, aside. Of a mesh that is drawn it is on its way as it is, but one that nobody sees would be taken in the shape that it had when it was last asked for, however
+		// long ago that is. Not done for GetWetAt and GetWetOn, which a game may ask before the frame's pose is known: that skin would then be worked out, and drawn, as the frame before had it.)
+		if (Mesh && !bWaits && !Each.bOwn)
+		{
+			Each.Begins();
+		}
+		return At.Add(Mesh, SomaFluidPlaces(Each, Is.Ticks, Is.Origin, bWaits));
 	}
 
 private:
@@ -4993,11 +5002,14 @@ static int32 SomaFluidCountWet(const FSomaFluidSkinned& Each)
 	return Wet;
 }
 
-/** Each of its vertices' share of its surface (FSomaFluidSkinned::Area), of where they are: a third of each triangle that it is a corner of. Worked out once. */
+/**
+ * Each of its vertices' share of its surface (FSomaFluidSkinned::Area), of where they are: a third of each triangle that it is a corner of. Worked out once.
+ * (Without any places there is no telling, as of a mesh that is drawn coarser than it is made: what is known of it stays.)
+ */
 void SomaFluidAreas(FSomaFluidSkinned& Each, TConstArrayView<FVector3f> At)
 {
 	const int32 Num = At.Num();
-	if (Each.Area.Num() == Num)
+	if (Num == 0 || Each.Area.Num() == Num)
 	{
 		return;
 	}

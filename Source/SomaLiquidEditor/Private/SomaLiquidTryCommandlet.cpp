@@ -423,12 +423,14 @@ namespace SomaLiquidTry
 			Loose->MayBeQuick = MayBe;
 			In.Go(2.0);
 			Loose->Pour(Water, FVector(200.0, 0.0, 60.0), FVector(0.0, 0.0, -400.0), Quick * Drop);
+			// (three frames on, for a graphics chip has them among its particles only then. They are in the air still, and enough of them lie close to others to count.)
+			In.Go(0.05);
 			return Loose->GoesFor(0.1f);
 		};
 		const int32 Lies = Loose->GetNumParticles();
-		const float Few = Goes(0.005f, 8), Many = Goes(0.005f, 60), None = Goes(0.f, 8), Slow = Goes(0.f, 0);
+		const float Few = Goes(0.005f, 14), Many = Goes(0.005f, 60), None = Goes(0.f, 14), Slow = Goes(0.f, 0);
 		On.Finds(FMath::IsNearlyEqual(Few, Slow, 1.e-4f) && Many < 0.9f * Slow && FMath::IsNearlyEqual(None, Many, 1.e-4f),
-			FString::Printf(TEXT("of a frame of 100 ms, longer than the steps it may take, water that lies there goes on for %.1f ms (%d particles), with 8 quick ones that come to it for %.1f, with 60 for %.1f, and with 8 where none may be quicker for %.1f"), 1.e3f * Slow, Lies, 1.e3f * Few,
+			FString::Printf(TEXT("of a frame of 100 ms, longer than the steps it may take, water that lies there goes on for %.1f ms (%d particles), with 14 quick ones that come to it for %.1f, with 60 for %.1f, and with 14 where none may be quicker for %.1f"), 1.e3f * Slow, Lies, 1.e3f * Few,
 				1.e3f * Many, 1.e3f * None));
 	}
 }

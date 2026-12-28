@@ -13,6 +13,7 @@
 #include "RenderGraphUtils.h"
 #include "RenderingThread.h"
 #include "RHIGPUReadback.h"
+#include "SomaLiquidBuffers.h"
 #include "RHIResourceUtils.h"
 #include "ShaderParameterStruct.h"
 
@@ -1318,7 +1319,8 @@ public:
 		const int32 RoundsAStep = SomaFluidRoundsAStep(Frame, MostRounds, MostPress), AllRounds = FMath::Max(Frame.Steps, 1) * RoundsAStep;
 		const auto Own = [&GraphBuilder, this](int32 Which, const TCHAR* Name, uint32 Each, int32 Num, const void* From = nullptr)
 		{
-			FRDGBufferRef Buffer = GraphBuilder.CreateBuffer(FRDGBufferDesc::CreateStructuredDesc(Each, SomaFluidRoomFor(Each, Num)), Name);
+			const uint32 Room = SomaFluidRoomFor(Each, Num);
+			FRDGBufferRef Buffer = GraphBuilder.CreateBuffer(From ? SomaLiquidBuffers::WorkedOn(FRDGBufferDesc::CreateStructuredDesc(Each, Room)) : SomaLiquidBuffers::Written(Each, int32(Room)), Name);
 			if (From)
 			{
 				GraphBuilder.QueueBufferUpload(Buffer, From, uint64(Each) * uint64(Num), ERDGInitialDataFlags::NoCopy);
@@ -1422,7 +1424,7 @@ public:
 			{
 				NoArgs.Init(0, NoArgs.Num());
 			}
-			FRDGBufferRef Args = GraphBuilder.CreateBuffer(FRDGBufferDesc::CreateIndirectDesc(4, uint32(NoArgs.Num())), TEXT("SomaFluid.RoundArgs"));
+			FRDGBufferRef Args = GraphBuilder.CreateBuffer(SomaLiquidBuffers::WorkedOn(FRDGBufferDesc::CreateIndirectDesc(4, uint32(NoArgs.Num()))), TEXT("SomaFluid.RoundArgs"));
 			// (copied: the array is changed for the other)
 			GraphBuilder.QueueBufferUpload(Args, NoArgs.GetData(), NoArgs.Num() * 4);
 			Pass->Args[Which] = GraphBuilder.CreateUAV(Args, PF_R32_UINT);
@@ -1431,7 +1433,7 @@ public:
 		{
 			static const float Nothing[64] = {};
 			check(Each <= sizeof(Nothing));
-			FRDGBufferRef Buffer = GraphBuilder.CreateBuffer(FRDGBufferDesc::CreateStructuredDesc(Each, SomaFluidRoomFor(Each, Num)), Name);
+			FRDGBufferRef Buffer = GraphBuilder.CreateBuffer(SomaLiquidBuffers::Uploaded(Each, int32(SomaFluidRoomFor(Each, Num))), Name);
 			GraphBuilder.QueueBufferUpload(Buffer, Num > 0 ? From : Nothing, uint64(Each) * uint64(FMath::Max(Num, 1)), ERDGInitialDataFlags::NoCopy);
 			Pass->Given[Which] = GraphBuilder.CreateSRV(Buffer);
 		};
@@ -1596,7 +1598,7 @@ public:
 		for (int32 Which = 0; Which < ESomaFluidShaped::Num; ++Which)
 		{
 			const uint32 Each = Which == ESomaFluidShaped::LieOnA || Which == ESomaFluidShaped::LieOnB ? 8 : 16;
-			HasShaped[Which] = GraphBuilder.CreateBuffer(FRDGBufferDesc::CreateStructuredDesc(Each, SomaFluidRoomFor(Each, Count)), Names[Which]);
+			HasShaped[Which] = GraphBuilder.CreateBuffer(SomaLiquidBuffers::Written(Each, int32(SomaFluidRoomFor(Each, Count))), Names[Which]);
 			Shaping->Shaped[Which] = GraphBuilder.CreateUAV(HasShaped[Which]);
 		}
 		for (const int32 Which : { int32(AtNow), int32(Going), int32(CarriedOn), int32(TouchFaces), int32(TouchGoing), int32(TouchPart), int32(Near), int32(NearNum) })
@@ -1635,7 +1637,7 @@ public:
 		}
 		const auto Work = [&](int32 Which, const TCHAR* Name, uint32 Each, int32 Num)
 		{
-			FRDGBufferRef Buffer = GraphBuilder.CreateBuffer(FRDGBufferDesc::CreateStructuredDesc(Each, SomaFluidRoomFor(Each, Num)), Name);
+			FRDGBufferRef Buffer = GraphBuilder.CreateBuffer(SomaLiquidBuffers::Written(Each, int32(SomaFluidRoomFor(Each, Num))), Name);
 			Skinning->Arrays[Which] = GraphBuilder.CreateUAV(Buffer);
 			return Buffer;
 		};
@@ -1665,7 +1667,10 @@ public:
 		Work(ESomaFluidSkinned::RoomD, TEXT("SomaFluidSkin.RoomD"), 4, SomaFluidScanGroup);
 		Work(ESomaFluidSkinned::FaceA, TEXT("SomaFluidSkin.FaceA"), 16, int32(To.MostCorners));
 		Work(ESomaFluidSkinned::FaceB, TEXT("SomaFluidSkin.FaceB"), 16, int32(To.MostCorners));
-		Skinning->BlockArgs = GraphBuilder.CreateUAV(GraphBuilder.CreateBuffer(FRDGBufferDesc::CreateIndirectDesc(4, 16), TEXT("SomaFluidSkin.BlockArgs")), PF_R32_UINT);
+		// (only shaders write these, so they are of another kind than the arguments that are uploaded)
+		FRDGBufferDesc BlockArgs = FRDGBufferDesc::CreateIndirectDesc(4, 16);
+		BlockArgs.Usage |= EBufferUsageFlags::SourceCopy;
+		Skinning->BlockArgs = GraphBuilder.CreateUAV(GraphBuilder.CreateBuffer(BlockArgs, TEXT("SomaFluidSkin.BlockArgs")), PF_R32_UINT);
 		FRDGBufferRef* const Outs = Out.Outs;
 		const TRefCountPtr<FRDGPooledBuffer>* const Kept[6] = { &To.Place, &To.Ways, &To.Behind, &To.Index, &To.Args, &To.Tint };
 		for (int32 Which = 0; Which < 6; ++Which)
@@ -1676,15 +1681,22 @@ public:
 		}
 		static const FVector4f None[2] = { FVector4f(1.f, 0.f, 0.f, 0.f), FVector4f(0.f, 0.f, 0.f, 0.f) };
 		const TConstArrayView<FVector4f> Looks = To.bOfEvery ? TConstArrayView<FVector4f>(Frame.KindLooks) : TConstArrayView<FVector4f>(None, 2);
-		Skinning->KindLooks = GraphBuilder.CreateSRV(CreateStructuredBuffer(GraphBuilder, TEXT("SomaFluidSkin.KindLooks"), Looks));
+		// (not by the engine's CreateStructuredBuffer, which makes them of the kind that shaders write into, too)
+		const auto Small = [&GraphBuilder](const TCHAR* Name, TConstArrayView<FVector4f> What)
+		{
+			const FRDGBufferRef Buffer = GraphBuilder.CreateBuffer(SomaLiquidBuffers::Uploaded(16, What.Num()), Name);
+			GraphBuilder.QueueBufferUpload(Buffer, What.GetData(), 16 * uint64(What.Num()));
+			return Buffer;
+		};
+		Skinning->KindLooks = GraphBuilder.CreateSRV(Small(TEXT("SomaFluidSkin.KindLooks"), Looks));
 		// (where each particle was in what the liquid was cut out of, the same for all of its skins that say so; and where it is, which isn't the middle of what it is drawn as)
 		const bool bCut = To.bCut && Liquid.CutFrom.Num() == Count;
 		if (bCut && !Cuts)
 		{
-			Cuts = GraphBuilder.CreateBuffer(FRDGBufferDesc::CreateStructuredDesc(16, SomaFluidRoomFor(16, Count)), TEXT("SomaFluidSkin.CutFrom"));
+			Cuts = GraphBuilder.CreateBuffer(SomaLiquidBuffers::Uploaded(16, int32(SomaFluidRoomFor(16, Count))), TEXT("SomaFluidSkin.CutFrom"));
 			GraphBuilder.QueueBufferUpload(Cuts, Liquid.CutFrom.GetData(), 16 * uint64(Count), ERDGInitialDataFlags::NoCopy);
 		}
-		const FRDGBufferRef NoCut = bCut ? nullptr : CreateStructuredBuffer(GraphBuilder, TEXT("SomaFluidSkin.CutFromNone"), TConstArrayView<FVector4f>(None, 1));
+		const FRDGBufferRef NoCut = bCut ? nullptr : Small(TEXT("SomaFluidSkin.CutFromNone"), TConstArrayView<FVector4f>(None, 1));
 		Skinning->CutFrom = GraphBuilder.CreateSRV(bCut ? Cuts : NoCut);
 		Skinning->CutAt = GraphBuilder.CreateSRV(bCut ? Has[ESomaFluidArray::AtNow] : NoCut);
 		Skinning->Goes = GraphBuilder.CreateSRV(Has[ESomaFluidArray::Going]);

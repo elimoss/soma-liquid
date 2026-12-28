@@ -63,6 +63,11 @@ public:
 	void TakesOver(TFunction<FRHITexture*()>&& Film, TFunction<FRHITexture*()>&& Volume, TFunction<FRHITexture*()>&& Was, const FVector4f& Thick);
 	/** The one volume as it is now into the other, which is as large and of the same kind. */
 	static void Copies(TFunction<FRHITexture*()>&& From, TFunction<FRHITexture*()>&& To);
+	/**
+	 * Empties all of a volume. One that the engine has just made is empty only in its first slice, whatever it is asked for, and has in the others what lay in that memory before. The steps write no voxel away from the mesh's skin, so it would stay there, and
+	 * a vertex of the coat that lies among such voxels would stand out by as much as they say: metres.
+	 */
+	static void Empties(TFunction<FRHITexture*()>&& Volume);
 
 private:
 	friend class FSomaWetMapGpu;

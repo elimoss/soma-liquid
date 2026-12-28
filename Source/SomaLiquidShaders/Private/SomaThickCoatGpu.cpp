@@ -7,6 +7,7 @@
 #include "RHIGPUReadback.h"
 #include "RHIStaticStates.h"
 #include "ShaderParameterStruct.h"
+#include "SomaLiquidBuffers.h"
 #include "SomaThickCoatLay.h"
 
 DECLARE_GPU_STAT_NAMED(SomaThickCoat, TEXT("SomaThickCoat"));
@@ -131,8 +132,9 @@ struct FSomaThickCoatGpu::FPass
 		{
 			return GraphBuilder.RegisterExternalBuffer(Buffer);
 		}
-		FRDGBufferRef Fresh = GraphBuilder.CreateBuffer(FRDGBufferDesc::CreateStructuredDesc(Each, uint32(FMath::Max(Num, 1))), Name);
-		if (From && Num > 0)
+		const bool bUploads = From && Num > 0;
+		FRDGBufferRef Fresh = GraphBuilder.CreateBuffer(bUploads ? SomaLiquidBuffers::Uploaded(Each, Num) : SomaLiquidBuffers::Written(Each, Num), Name);
+		if (bUploads)
 		{
 			GraphBuilder.QueueBufferUpload(Fresh, From, uint64(Each) * uint64(Num), ERDGInitialDataFlags::NoCopy);
 		}
@@ -153,7 +155,7 @@ struct FSomaThickCoatGpu::FPass
 	/** A buffer for what the cells have after a pass. It is what they have from then on. */
 	FRDGBufferRef Fresh()
 	{
-		FRDGBufferRef Made = GraphBuilder.CreateBuffer(FRDGBufferDesc::CreateStructuredDesc(16, uint32(Mine.Lay->At.Num())), TEXT("SomaThickCoat.Has"));
+		FRDGBufferRef Made = GraphBuilder.CreateBuffer(SomaLiquidBuffers::Written(16, Mine.Lay->At.Num()), TEXT("SomaThickCoat.Has"));
 		Mine.HasThere = GraphBuilder.ConvertToExternalBuffer(Made);
 		return Made;
 	}
@@ -190,7 +192,7 @@ void FSomaThickCoatGpu::Steps(TFunction<FRHITexture*()>&& Film, TFunction<FRHITe
 		{
 			RDG_EVENT_SCOPE_STAT(GraphBuilder, SomaThickCoat, "SomaThickCoat");
 			FPass Now(GraphBuilder, *Mine, FilmIs, VolumeIs, By.Thick);
-			FRDGBufferRef Downs = GraphBuilder.CreateBuffer(FRDGBufferDesc::CreateStructuredDesc(16, uint32(By.Downs.Num())), TEXT("SomaThickCoat.Downs"));
+			FRDGBufferRef Downs = GraphBuilder.CreateBuffer(SomaLiquidBuffers::Uploaded(16, By.Downs.Num()), TEXT("SomaThickCoat.Downs"));
 			GraphBuilder.QueueBufferUpload(Downs, By.Downs.GetData(), 16 * uint64(By.Downs.Num()), ERDGInitialDataFlags::NoCopy);
 			Now.By.Downs = GraphBuilder.CreateSRV(Downs);
 			Now.By.Runs = By.Runs;
@@ -277,6 +279,22 @@ void FSomaThickCoatGpu::TakesOver(TFunction<FRHITexture*()>&& Film, TFunction<FR
 		GraphBuilder.SetTextureAccessFinal(Copied, ERHIAccess::SRVMask);
 		Now.Done();
 		GraphBuilder.Execute();
+	});
+}
+
+void FSomaThickCoatGpu::Empties(TFunction<FRHITexture*()>&& Volume)
+{
+	check(IsInGameThread());
+	ENQUEUE_RENDER_COMMAND(SomaThickCoatEmpties)([Volume = MoveTemp(Volume)](FRHICommandListImmediate& RHICmdList)
+	{
+		if (FRHITexture* const Has = Volume())
+		{
+			FRDGBuilder GraphBuilder(RHICmdList, RDG_EVENT_NAME("SomaThickCoatEmpties"));
+			const FRDGTextureRef Is = RegisterExternalTexture(GraphBuilder, Has, TEXT("SomaThickCoat.Volume"));
+			AddClearUAVPass(GraphBuilder, GraphBuilder.CreateUAV(Is), FLinearColor(0.f, 0.f, 0.f, 0.f));
+			GraphBuilder.SetTextureAccessFinal(Is, ERHIAccess::SRVMask);
+			GraphBuilder.Execute();
+		}
 	});
 }
 

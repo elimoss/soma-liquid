@@ -647,6 +647,14 @@ Engine facts that cost time to find (Unreal 5.8, Metal):
 - The engine's pool of buffers hands one on only to whoever wants one of just that size (in whole 64 kB), and keeps what nobody wants for 30 frames.
   Working buffers of just the size that the particles of the moment want, whose number is another in every frame, were there in up to 26 sizes at once:
   250 MB more for 15,000 particles, on a Mac another block of the chip's memory fetched in the middle of a frame. So their sizes go by steps (`SomaFluidRoomFor`).
+- That pool hands a buffer on within a frame as well, and on Metal and Vulkan the first upload into a buffer runs before everything else that the frame has asked of the chip. A list that is uploaded into a buffer
+  that a shader wrote earlier in the same frame is therefore overwritten by what that shader wrote. It happened to the list of what wets a skin: with more than 8,192 particles on it, it was as large as the list of tiles that
+  the skin painted before it had just written, and got that buffer. The pass counted on through the wrong numbers for half a second, and once until the system ended the game. So what is uploaded, what shaders write, and
+  what is uploaded and then written over are of three kinds, which the pool can't mix (`SomaLiquidBuffers.h`). A new list has to be made as one of them, and not by
+  the engine's `CreateStructuredDesc` or `CreateStructuredBuffer`.
+- Of a new `UTextureRenderTargetVolume` the engine empties only the first slice, on every platform and by `UpdateResourceImmediate(true)` as well: it calls `ClearRenderTarget` without saying which slice, and that is slice 0 then.
+  The others hold what lay in that memory before. The thick coat writes only the voxels near a mesh's skin, and vertices that lay among the rest stood out by what those held: a flat sheet, metres wide, that stayed for as long
+  as the coat did, by chance, in two of nine takes on a Mac. So empty all of a new volume with a pass of one's own (`FSomaThickCoatGpu::Empties`).
 - Render-query timestamps are useless here: `soma.FluidGpuTimes` keeps its own timeline. No async compute in 5.8.
 - Translucent films are drawn after single-layer water; only one overlay per material slot; a render target the
   chip writes needs `bCanCreateUAV`; `FStaticMeshDataType::TextureCoordinates` holds at most 4 entries.

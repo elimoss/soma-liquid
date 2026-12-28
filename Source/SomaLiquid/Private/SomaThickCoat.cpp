@@ -403,6 +403,8 @@ UTextureRenderTargetVolume* FSomaThickCoat::MakeVolume(UObject* Outer, const FIn
 	Made->Filter = TF_Bilinear;
 	Made->Init(uint32(Size.X), uint32(Size.Y), uint32(Size.Z), PF_G16R16F);
 	Made->UpdateResourceImmediate(true);
+	// (That empties the first of its slices, and no other.)
+	FSomaThickCoatGpu::Empties(TextureOf(Made));
 	return Made;
 }
 
