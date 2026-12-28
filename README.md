@@ -17,6 +17,7 @@ A particle solver computes the flow in GPU compute shaders, including viscosity,
 | Tested | Unreal Engine 5.8.4 and 5.9.0 on macOS (Metal, M2 Max) and on Linux (Vulkan, software rendering with Mesa lavapipe). Most tests used 5.8.4. |
 | Not tested | Windows, Direct3D 12, consoles, any GPU other than the M2 Max, network games, split screen |
 | Dependencies | None outside the engine. No engine modifications. |
+| Licence | [MIT License](LICENSE) |
 
 The plugin is unsuitable for oceans, rivers and flooded rooms, because memory and frame time increase with the particle count. The Water plugin of Unreal Engine covers oceans, rivers and lakes. The simulation runs locally on each machine, and the plugin replicates no state over the network.
 
