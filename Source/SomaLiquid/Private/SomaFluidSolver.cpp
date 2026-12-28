@@ -1997,6 +1997,74 @@ int32 FSomaFluidSolver::Evens(int32 Most, float Enough, float LetRest, float Lea
 	return Most;
 }
 
+void FSomaFluidSolver::FindAirWays()
+{
+	// For each particle: how many of FSomaFluidWays::Num (32) directions lead out of the liquid. A direction is closed if a neighbour lies within about
+	// 40 degrees of it, or if a solid faces it. All others are open.
+	// A particle in a level surface has 4 to 5 open directions. A particle deep in the liquid has none, or one or two where there is a gap between its
+	// neighbours. The second number tells the two apart: it is 0 for a share of open directions under a tenth and 1 from a fifth on. Solids close
+	// directions that would be open without them: a particle at the top of a vessel two particles wide has only 3.5 open ones. The share is therefore
+	// taken of the directions that the solids leave free.
+	const int32 Count = Num();
+	const float OverFar = 1.f / Reach();
+	AirWays.SetNumUninitialized(Count, EAllowShrinking::No);
+	PressWall.SetNumUninitialized(MostWalls * Count, EAllowShrinking::No);
+	ParallelFor(TEXT("SomaFluidAirWays"), Count, 512, [this, OverFar](int32 i)
+	{
+		// (how far each direction is closed, 0 to 1: by anything, and by the solids alone)
+		constexpr int32 NumWays = FSomaFluidWays::Num;
+		float Shut[NumWays], ShutBySolid[NumWays];
+		for (int32 n = 0; n < NumWays; ++n)
+		{
+			Shut[n] = (NearWays[i] >> n) & 1 ? 1.f : 0.f;
+			ShutBySolid[n] = 0.f;
+		}
+		const FVector3f P = Next[i];
+		const int32* Others = &Near[i * MostNear];
+		const FWalls Walls = WallsOf(i);
+		// (how far another particle lies between this one and each of the solids)
+		float Between[MostWalls] = { 0.f, 0.f, 0.f };
+		for (int32 k = 0; k < NearNum[i]; ++k)
+		{
+			const FVector3f Off = Next[Others[k]] - P;
+			const float Length = FMath::Max(Off.Size(), 1.e-4f), Near01 = FMath::Clamp((1.f - Length * OverFar) * 10.f, 0.f, 1.f);
+			const FVector3f Way = Off / Length;
+			for (int32 n = 0; n < NumWays; ++n)
+			{
+				const float Along = Way.X * SomaFluidWays.X[n] + Way.Y * SomaFluidWays.Y[n] + Way.Z * SomaFluidWays.Z[n];
+				Shut[n] = FMath::Max(Shut[n], FMath::Clamp((Along - 0.574f) * 4.08f, 0.f, 1.f) * Near01);
+			}
+			for (int32 w = 0; w < Walls.Num; ++w)
+			{
+				Between[w] = FMath::Max(Between[w], FMath::Clamp((-(Way | Walls.Is[w]->Faces) - 0.574f) * 4.08f, 0.f, 1.f));
+			}
+		}
+		for (int32 w = 0; w < Walls.Num; ++w)
+		{
+			const FSomaFluidTouch& Touch = *Walls.Is[w];
+			constexpr float Touching = 0.3f;
+			// (what a solid has gone over, or what was put into one, is taken to lie at its surface, where this very step puts it. Taken to be as
+			// deep in it as it is, a lump of drops that lay more than a centimetre deep was shut in on every side: Evens)
+			const float Truly = FMath::Max(Touch.Distance, 0.f) * OverFar;
+			const float Taken = Truly <= Touching ? Truly : Touching + (Truly - Touching) * FMath::Max(Between[w], FMath::SmoothStep(0.6f, 0.85f, Truly));
+			PressWall[MostWalls * i + w] = Taken;
+			for (int32 n = 0; n < NumWays; ++n)
+			{
+				const float Into = -(Touch.Faces.X * SomaFluidWays.X[n] + Touch.Faces.Y * SomaFluidWays.Y[n] + Touch.Faces.Z * SomaFluidWays.Z[n]);
+				ShutBySolid[n] = FMath::Max(ShutBySolid[n], FMath::Clamp((Into - Taken) * 6.67f, 0.f, 1.f));
+			}
+		}
+		float Out = 0.f, Free = 0.f;
+		for (int32 n = 0; n < NumWays; ++n)
+		{
+			Out += 1.f - FMath::Max(Shut[n], ShutBySolid[n]);
+			Free += 1.f - ShutBySolid[n];
+		}
+		// (at least 4: between solids that leave fewer directions free, a single open one would count as a surface)
+		AirWays[i] = FVector2f(Out, FMath::SmoothStep(0.1f, 0.2f, Out / FMath::Max(Free, 4.f)));
+	});
+}
+
 void FSomaFluidSolver::PressSets(float Dt)
 {
 	// A liquid keeps its volume whatever is done to it: as much flows out of any bit of it as flows in. What sees to
@@ -2017,6 +2085,10 @@ void FSomaFluidSolver::PressSets(float Dt)
 	// lies next to the particle whichever way one looks from it, what is wanting is a gap between particles of a liquid
 	// that is being drawn out, and there is no air in it. (Told by how much is wanting alone, honey that hung from
 	// something let go of it as soon as its particles were drawn a little apart there.)
+	// And an open direction counts as air only near the liquid's surface (FindAirWays). Deep in the liquid, a gap between a particle's neighbours
+	// leaves a direction open as well, but behind that gap there is more liquid, not air. (Until 2026-12-28 PressSets applied the pressure of the air,
+	// zero, on that side of the particle, while the liquid above pressed on its other sides. That accelerated the particle to as much as 1.5 m/s.
+	// In water 10 cm deep, with steps as long as a frame, there were always some such particles, and the water never came to rest.)
 	// And what is wanting inside the liquid is drawn shut, and what is too much pressed out, by a fifth of it a step: or a
 	// string of honey swells as it is drawn out, little by little, until it is a string of grains.
 	// The same goes for a gap between the liquid and a solid: while nothing else of the liquid lies in between, and it is
@@ -2087,9 +2159,9 @@ void FSomaFluidSolver::PressSets(float Dt)
 	PressAir.SetNumUninitialized(Count, EAllowShrinking::No);
 	PressMends.SetNumUninitialized(Count, EAllowShrinking::No);
 	PressBack.SetNumUninitialized(6 * Count, EAllowShrinking::No);
-	PressWall.SetNumUninitialized(MostWalls * Count, EAllowShrinking::No);
 	PressShuts.SetNumUninitialized(MostWalls * Count, EAllowShrinking::No);
 	const float Mends = 0.2f / Dt;
+	FindAirWays();
 	ParallelFor(TEXT("SomaFluidPressSet"), Count, 512, [this, &Free, &Begins, Own, Far, OverFar, Least, Mends, Dt](int32 i)
 	{
 		float* Withs = &PressWith[i * MostNear];
@@ -2120,16 +2192,10 @@ void FSomaFluidSolver::PressSets(float Dt)
 			To[4] += By * Way.X * Way.Z;
 			To[5] += By * Way.Y * Way.Z;
 		};
-		// (how much each way out is shut: by one that lies within some forty degrees of it, wholly)
-		constexpr int32 NumWays = FSomaFluidWays::Num;
-		float Shut[NumWays];
-		for (int32 n = 0; n < NumWays; ++n)
-		{
-			Shut[n] = (NearWays[i] >> n) & 1 ? 1.f : 0.f;
-		}
+		// (the share of its neighbours that lie at the liquid's surface, the nearer ones counting for more: AirWays)
+		float AtSurface = 0.f;
 		FVector3f Round = FVector3f::ZeroVector;
 		const FWalls Walls = WallsOf(i);
-		float Between[MostWalls] = { 0.f, 0.f, 0.f };
 		// (how much each of the solids presses on it, by how near it is; and how far two of them that face each other shut it in: 0 to 1)
 		float Nearby[MostWalls] = { 0.f, 0.f, 0.f }, Slit = 0.f;
 		for (int32 k = 0; k < NearNum[i]; ++k)
@@ -2146,17 +2212,11 @@ void FSomaFluidSolver::PressSets(float Dt)
 			Round += Way * With;
 			Spans += With * Length;
 			Adds(Square, Way, With);
-			const float Near01 = FMath::Clamp((1.f - Length * OverFar) * 10.f, 0.f, 1.f);
-			for (int32 n = 0; n < NumWays; ++n)
-			{
-				const float Along = Way.X * SomaFluidWays.X[n] + Way.Y * SomaFluidWays.Y[n] + Way.Z * SomaFluidWays.Z[n];
-				Shut[n] = FMath::Max(Shut[n], FMath::Clamp((Along - 0.574f) * 4.08f, 0.f, 1.f) * Near01);
-			}
-			for (int32 w = 0; w < Walls.Num; ++w)
-			{
-				Between[w] = FMath::Max(Between[w], FMath::Clamp((-(Way | Walls.Is[w]->Faces) - 0.574f) * 4.08f, 0.f, 1.f));
-			}
+			AtSurface += With * AirWays[j].Y;
 		}
+		// (an open direction counts as air if the particle itself lies at the surface, or if about a seventh of its neighbours do)
+		const float Out = AirWays[i].X / float(FSomaFluidWays::Num);
+		PressOpen[i] = FMath::SmoothStep(0.02f, 0.1f, Out * FMath::Max(AirWays[i].Y, FMath::SmoothStep(0.05f, 0.15f, AtSurface / FMath::Max(Lies, 1.e-6f))));
 		float Air[6];
 		for (int32 n = 0; n < 6; ++n)
 		{
@@ -2165,12 +2225,7 @@ void FSomaFluidSolver::PressSets(float Dt)
 		for (int32 w = 0; w < Walls.Num; ++w)
 		{
 			const FSomaFluidTouch& Touch = *Walls.Is[w];
-			constexpr float Touching = 0.3f;
-			// (what a solid has gone over, or what was put into one, is taken to lie at its surface, where this very step puts it. Taken to be as
-			// deep in it as it is, a lump of drops that lay more than a centimetre deep was shut in on every side: Evens)
-			const float Truly = FMath::Max(Touch.Distance, 0.f) * OverFar;
-			const float Taken = Truly <= Touching ? Truly : Touching + (Truly - Touching) * FMath::Max(Between[w], FMath::SmoothStep(0.6f, 0.85f, Truly));
-			PressWall[MostWalls * i + w] = Taken;
+			const float Truly = FMath::Max(Touch.Distance, 0.f) * OverFar, Taken = PressWall[MostWalls * i + w];
 			Nearby[w] = Walls.Counts[w] * FMath::Clamp(2.f - 2.f * Taken, 0.f, 1.f);
 			for (int32 v = 0; v < w; ++v)
 			{
@@ -2188,16 +2243,6 @@ void FSomaFluidSolver::PressSets(float Dt)
 			Air[0] -= Level;
 			Air[1] -= Level;
 			Air[2] -= Level;
-			for (int32 n = 0; n < NumWays; ++n)
-			{
-				const float Into = -(Touch.Faces.X * SomaFluidWays.X[n] + Touch.Faces.Y * SomaFluidWays.Y[n] + Touch.Faces.Z * SomaFluidWays.Z[n]);
-				Shut[n] = FMath::Max(Shut[n], FMath::Clamp((Into - Taken) * 6.67f, 0.f, 1.f));
-			}
-		}
-		float Out = 0.f;
-		for (int32 n = 0; n < NumWays; ++n)
-		{
-			Out += 1.f - Shut[n];
 		}
 		const float Wants = SomaFluidWhole - Lies, Side = Round.Size();
 		// (What the air has of its sides is what is wanting of a full round, and never less than nothing. With more than a full round
@@ -2207,13 +2252,12 @@ void FSomaFluidSolver::PressSets(float Dt)
 		{
 			Air[n] += FMath::Max(-Wants, 0.f) / 3.f;
 		}
-		PressOpen[i] = FMath::SmoothStep(0.02f, 0.1f, Out / float(NumWays));
 		if (bAnyStrands)
 		{
 			// (how loosely the others lie round it, for how open it lies: StrandsGo. Liquid that lies as close as at rest has so much
-			// round it by how open it lies: found from balls, slabs and rods of it, within three hundredths)
-			const float Outs = Out / float(NumWays);
-			StrandLoose[i] = 1.f - Lies / (SomaFluidWhole * (1.f + Outs * (1.27f * Outs - 1.85f)));
+			// round it by how open it lies: found from balls, slabs and rods of it, within three hundredths. All open directions count
+			// here, also those that don't count as air for the pressure)
+			StrandLoose[i] = 1.f - Lies / (SomaFluidWhole * (1.f + Out * (1.27f * Out - 1.85f)));
 		}
 		// (how far from its middle the air begins)
 		const float AirFrom = 0.5f * Own + FMath::Clamp(Rises[i] * Dt, -0.02f * Own, 0.02f * Own);
@@ -2805,20 +2849,37 @@ void FSomaFluidSolver::Spreads(float Dt)
 	// speed. (Particle shifting, as Xu, Stansby and Laurence, 2009, and Lind and others, 2012, have it.)
 	// How far goes by how fast the liquid is drawn out there: at rest nothing is moved. At the surface they are moved along it
 	// only.
+	// Afterwards Spreads reduces the speed at which some particles pass their neighbours: PastNear, a particle's speed less the mean speed of its neighbours.
+	// There are two cases. Without either of the two reductions, deep water did not come to rest in steps as long as a frame (until 2026-12-28).
+	// 1. The corrections of this step have pushed the particle back: the parting of crowded particles (SomaFluidApart), the solids (KeepsOut) or the evening
+	// out in this function. The corrections change where a particle lies, but not its speed, which comes from Moved. A particle that moved 1 mm past its
+	// neighbours and was then put back by 1 mm has not moved past them. If its speed still includes that millimetre, the particle moves past its neighbours
+	// again in the next step and is put back again. In water 10 cm deep these speeds amplified each other, and all particles moved at 3 to 20 cm/s for as
+	// long as the water stood there. So the speed loses what the corrections have undone, at most down to the mean of the neighbours: the corrections never
+	// accelerate a particle. But this loss also damps liquid that swings from side to side (water 3 to 4 cm deep: three to six times as fast as without it),
+	// and it is only needed where the liquid is deep for the length of the step. The measure for that is Driven: how far, in its own widths, the pressure
+	// could move a particle in this step if one side of the particle were open (in liquid at rest: g * depth * Dt^2 / Spacing^2). Below 2 no speed is lost,
+	// from 4 on all of what the corrections have undone.
+	// 2. The particle would move further past its neighbours in this step than the radius within which particles are neighbours. It would then have passed
+	// them without a force between them. The step rule allows that to a few particles (MayBeQuick), for the drops that fly off. Inside the liquid such
+	// particles shot from one gap to the next and left new gaps behind. In 5 of 8 runs with water 14 and 20 cm deep, at 40 to 47 steps a second, that did
+	// not end. So a particle passes the mean of its neighbours by at most that radius.
+	// At the liquid's surface (PressOpen) no speed is lost, because thin puddles did not come to rest with it, and drops have to be free to leave.
 	const int32 Count = Num();
 	const float Own = Spacing, Far = Reach(), Per = 1.f / Far;
+	PastNear.SetNumUninitialized(Count, EAllowShrinking::No);
 	// (what lies on one side of a particle in the midst of the liquid pushes it so hard)
 	const float Whole = UE_PI / 30.f * FMath::Cube(Far / Own);
 	ParallelFor(TEXT("SomaFluidSpreads"), Count, 512, [this, Own, Far, Per, Whole, Dt](int32 i)
 	{
-		Shift[i] = FVector3f::ZeroVector;
+		Shift[i] = PastNear[i] = FVector3f::ZeroVector;
 		if (IsGiven(i))
 		{
 			return;
 		}
 		const FVector3f P = Next[i], Mine = Going[i];
-		FVector3f Pushes = FVector3f::ZeroVector, Round = FVector3f::ZeroVector;
-		float Draws = 0.f, Spans = 1.e-9f;
+		FVector3f Pushes = FVector3f::ZeroVector, Round = FVector3f::ZeroVector, Past = FVector3f::ZeroVector;
+		float Draws = 0.f, Spans = 1.e-9f, PastOf = 1.e-9f;
 		const int32* Others = &Near[i * MostNear];
 		for (int32 k = 0; k < NearNum[i]; ++k)
 		{
@@ -2833,9 +2894,13 @@ void FSomaFluidSolver::Spreads(float Dt)
 			Pushes -= Way * FMath::Square(1.f - Q);
 			Round += Way * SomaFluidSides(Q * Q);
 			const float Counts = SomaFluidCounts(Q * Q);
-			Draws += Counts * FMath::Square((Going[j] - Mine) | Way);
+			const FVector3f Theirs = Going[j] - Mine;
+			Draws += Counts * FMath::Square(Theirs | Way);
 			Spans += Counts * Squared;
+			Past -= Theirs * Counts;
+			PastOf += Counts;
 		}
+		PastNear[i] = Past / PastOf;
 		const FWalls Walls = WallsOf(i);
 		for (int32 w = 0; w < Walls.Num; ++w)
 		{
@@ -2857,6 +2922,15 @@ void FSomaFluidSolver::Spreads(float Dt)
 	for (int32 i = 0; i < Count; ++i)
 	{
 		KeepsOut(i, Shift[i]);
+		if (IsGiven(i))
+		{
+			continue;
+		}
+		// (how far the corrections of this step have moved the particle, and how far it goes past its neighbours without what they have undone)
+		const FVector3f Pushed = Next[i] - Unparted[i], Goes = PastNear[i] * Dt;
+		const float Driven = (PressedFirst[i] + Pressed[i]) * Dt / FMath::Square(Own);
+		const FVector3f Undone = Pushed * (FMath::SmoothStep(2.f, 4.f, Driven) * FMath::Clamp(-(Goes | Pushed) / FMath::Max(Pushed.SizeSquared(), 1.e-12f), 0.f, 1.f)), Past = Goes + Undone;
+		Moved[i] += (Undone + Past.GetClampedToMaxSize(Far) - Past) * (1.f - PressOpen[i]);
 	}
 }
 
@@ -3640,9 +3714,11 @@ void FSomaFluidSolver::Substep(float Dt, const FSomaFluidSolids& Solids, int32 W
 		}
 		Shift[i] = Moves;
 	});
+	Unparted.SetNumUninitialized(Count, EAllowShrinking::No);
 	// (its pressure is what keeps each to what it lies on)
 	ParallelFor(TEXT("SomaFluidKeepOut"), Count, 2048, [this](int32 i)
 	{
+		Unparted[i] = Next[i];
 		KeepsOut(i, Shift[i]);
 	});
 	Spreads(Dt);
@@ -3665,7 +3741,8 @@ void FSomaFluidSolver::Substep(float Dt, const FSomaFluidSolids& Solids, int32 W
 		{
 			Next[i] = From + (Next[i] - From) * (Top * Dt / FMath::Sqrt(Went));
 		}
-		// (what parts a crowd puts right where the particles lie, and is no movement of the liquid's: the pressure is)
+		// (what parts a crowd puts right where the particles lie, and is no movement of the liquid's: the pressure is. Only for a particle that the
+		// corrections pushed back do they change Moved as well: Spreads)
 		FVector3f Speed = (Moved[i] - From) * OverDt + Carried[i];
 		if (const FSomaFluidTouch& Touch = Touches[i]; Touch.Solid != INDEX_NONE && Touch.Distance <= Stand + 0.15f * Rest)
 		{

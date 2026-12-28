@@ -50,7 +50,7 @@ The sections below use the following terms:
 `python3 Tools/try.py` builds it in an empty project of its own and runs its tests there (`--at-once 5`: all five side by side, 14 minutes for 25 with four cores and 15 GB); `python3 Tools/try.py game` compiles it as a finished game has it.
 
 **To look at it first**, there is a bare room with seven scenes in it (honey that is poured, five liquids side by side, a splash, ice, something that melts, a pool on its side, and the plugin's name in letters of honey that fall into a pool and melt), which are the moving pictures of [README.md](README.md). In any project that has the plugin:
-`UnrealEditor <project> "/Engine/Maps/Entry?game=/Script/SomaLiquidLab.SomaLiquidLab" -game -LiquidLab=honey` (or `kinds`, `splash`, `ice`, `melt`, `upright`, `title`). Four more scenes show the columns with radial gravity: `column` (three narrow columns, balls thrown through them), `tube` (a column whose path swings), `pillar` (a wide column) and `streams` (for measuring; `-LiquidLabMany=<n>` columns). `-LiquidLabStills=<s>,...` together with `-LiquidLabFilm=<folder>` renders single pictures at the given seconds. Each scene is a function of a few lines in `Source/SomaLiquidLab/Private/SomaLiquidLab.cpp`
+`UnrealEditor <project> "/Engine/Maps/Entry?game=/Script/SomaLiquidLab.SomaLiquidLab" -game -LiquidLab=honey` (or `kinds`, `splash`, `ice`, `melt`, `upright`, `title`, `coat`). `coat` dips a character with the engine's own mannequin into a basin of glue and lifts it out, for the coat with a thickness that glue leaves (`CoatThick`). Four more scenes show the columns with radial gravity: `column` (three narrow columns, balls thrown through them), `tube` (a column whose path swings), `pillar` (a wide column) and `streams` (for measuring; `-LiquidLabMany=<n>` columns). `-LiquidLabStills=<s>,...` together with `-LiquidLabFilm=<folder>` renders single pictures at the given seconds. Each scene is a function of a few lines in `Source/SomaLiquidLab/Private/SomaLiquidLab.cpp`
 that uses the plugin as a game does, so they are examples too. `-LiquidLabOf=pearl` shows one with another liquid (`kinds` keeps its five). `python3 Tools/try.py build film` films them. The module is loaded only where a game runs uncooked, and nothing else needs it: to be rid of it, take it out of `SomaLiquid.uplugin` and delete its folder.
 
 The first liquid, in any actor of a running game (one with a root component: an actor that is only code has none until you make one, and is at 0, 0, 0 wherever it was put):
@@ -133,6 +133,8 @@ Or add the component to an actor in the editor: its place is the middle of the s
   liquid is drawn down, so whoever wades pushes a bow wave and trails a wake, and what falls in throws a ring, also if it is through between one frame and the next. `Disturb(Place, Height, Radius)` stirs it from the game, and
   `GoesThrough(A, B, Radius, Rises)`, told in each frame, tells it of something that it doesn't find by itself, such as a creature that is no pawn (`USomaSplashComponent` does so for all that it sees): a rod with
   round ends, and how fast that goes up where the surface cuts it. A fast one takes the liquid beside it along: up to 8 cm heaps up round what dives in, and sinks round what leaps out.
+  A thick liquid is drawn up after what leaves it, by a few centimetres (4 cm in glue after a character lifted out in 1.8 s), and then levels. Whether something is in the surface is asked of the surface at rest, so
+  the liquid that has been drawn up doesn't follow somebody who hangs over the pool.
 - **Loose liquid** that falls into it is the pool's: it is taken out of the simulation, and a ring goes out from there.
 - **Who has been in it is wet** up to where it stood on them, in the liquid's own film: the world's loose liquid shows that (the next part says on whom). That goes for pawns: where a pawn is in the pool is told by its root component. Another actor with a skeletal mesh stays dry in it.
 - `GetSurfaceHeight(Place)`: how high it stands there now, with its waves (world z). `IsOver(Place)`: whether a place is over, in or under it. `GetLiquid()`: what it is.
@@ -539,9 +541,8 @@ could pass through a hand or a sheet in one step (8.6 m/s with particles of 6 mm
 and 2, 4 and 8 look nearly the same. A frame that would need more goes on for less of its time: the liquid
 runs slow for that frame, and stays whole (`GoesFor(DeltaTime)`: how long it goes on for in a frame of so long). Smaller particles need more steps for the same time.
 If your game is meant to run at 60 frames a second and at times runs at 37 to 46, try `MayLag` 0.2 (0; experimental, since 2026-12-28): slow liquid then falls behind by up to a fifth in
-such a frame rather than take one step more, just when there is too much to do as it is. What is thrown or poured takes the steps that it needs. Leave it at 0 where loose water stands
-deeper than about 5 cm, as in a tank: water that deep doesn't come to rest in long steps, at 60 frames a second from about 9 cm on even without it (`LIQUID.md`, "Thin liquid that
-stands deep"). `soma.FluidStepRate 120` gives it two steps a frame, and rest. Nothing in it goes
+such a frame rather than take one step more, just when there is too much to do as it is. What is thrown or poured takes the steps that it needs. Loose water may stand deep in steps
+of that length (since 2026-12-28): 20 cm of water (particles of 8 mm) that a stream has stirred come to rest at 40 frames a second with one step in each (`LIQUID.md`, "Deep water in long steps"). Nothing in it goes
 faster than 15 m/s (6 until 2026-12-24). While a thrown orb strikes it may take more: `OrbSteps` (8), unless
 `soma.FluidMostSteps` holds it to fewer. Each step looks for the pressure in as many rounds as it needs, but no more than `MostPressRounds` (60; experimental, since 2026-12-25).
 A stream needs a few, and what stands on itself the more the deeper it is. With 15 all comes out as well that is no deeper than some 5 cm, and a creature that a pull holds
@@ -702,7 +703,10 @@ one to the other a new one is needed, as the plugin's own parts make one; `MakeM
 second to fifth texture coordinates say how much of each is where). They are made by code: the editor commandlet
 `-run=SomaLiquidLooks` (`SomaLiquidLooksCommandlet.cpp` in the `SomaLiquidEditor` module) writes all of them again
 (`-run=SomaLiquidLooks -Only=Twin`: only those whose names go on so), and that file is where their graphs are to
-be read. Only code asks for them, so the plugin's `Config/Game.ini` has them put into every packaged game (one has been packed and
+be read. After every change to the properties of `FSomaLiquidLook` run it without `-Only`: `M_SomaLiquidMixed` and `M_SomaLiquidTwinMixed` read the looks
+from a table (`USomaLiquidMaterials::LooksOf`), in which the position of a number follows the order of the properties. A new property shifts all
+later ones, and a mixed material generated before the change then reads the wrong numbers without an error message.
+`-run=SomaLiquidTry -Only=Materials` checks the positions in a few seconds. Only code asks for the materials, so the plugin's `Config/Game.ini` has them put into every packaged game (one has been packed and
 run: "What has been run", below). A material of the game's own
 goes in place of any of them: `Material`, `WetMaterial` and `WetOverMaterial` of the description (or of the
 spout), and a pool's five.
@@ -913,7 +917,7 @@ Up to four background threads do the work. The game thread only reads the mesh, 
 A character that touches the liquid earlier than that has the film alone until the layout is ready. In a level with a pool and without a `USomaFluidComponent`, the layout begins at the first touch; `USomaFluidComponent::Of(Pool)` at the start of play creates the component and avoids the delay.
 `soma.ThickCoatAhead 0` switches the early layout off: a coat is then laid out for a mesh when the first of the liquid lies on it.
 
-At a hard edge of the mesh, where vertices in the same place have different normals, the coat opens, and a line of bare skin shows between its two sides: each vertex is moved along its own normal. the mannequin that comes with the engine (`TutorialTPP`) has such edges down the front of the pelvis and along the inside of the legs. Import a mesh with smooth normals to avoid that.
+At a hard edge of the mesh, where vertices in the same place have different normals, the coat opens, and a line of bare skin shows between its two sides: each vertex is moved along its own normal. The mannequin that comes with the engine (`TutorialTPP`) has such edges down the front of the pelvis and along the inside of the legs. Import a mesh with smooth normals to avoid that.
 
 The coat is visual only. Nothing collides with it, and the functions that measure how much of somebody is covered (`GetWetShare`, `GetFilm`) return the same as without it. It exists only where there is a renderer with shader model 5 or higher.
 
@@ -1175,7 +1179,7 @@ The coarser the liquid, the fewer (0: all of them, which costs the graphics chip
 how many points it is, `fluidu t=`);
 `soma.FluidTogether` (1) has what is solid to several components' liquid found side by side, for all of them as the first one ticks (0: for each by itself, one after the other; the same comes out);
 `soma.FluidSkinWaits` (-1: as each component says, `bWaitsForSkin`) is whether the game's thread waits until a skin and clothes that somebody else works out (`ISomaFluidSkinSource`) are there
-for this frame where drops lie on them (1), or goes by the last frame's, taken along by what moves them (0; 2: that too, and the trace says how far off they were, `fluidw t=`);
+for this frame where drops lie on them or something is washed off them (1), or goes by the last frame's, taken along by what moves them (0; 2: that too, and the trace says how far off they were, `fluidw t=`);
 `soma.FluidGpu`, `soma.FluidGpuWaits`, `soma.FluidGpuCheck` as above, `soma.FluidGpuSkin 0` makes the skin on the
 processor; `soma.FluidGpuParts 1` has `ProfileGPU` tell the parts of a step apart, and `soma.FluidGpuTimes 1` logs when each
 piece of work was sent, begun and done; `soma.FluidGpuBeside 0` has several liquids of a level worked out one after the other on the chip, and not side by side (the same comes out, and it takes longer);
@@ -1390,7 +1394,7 @@ Such a module reaches into the liquid's `Private` folder for the types that thos
 
 ## What has been run, and what has not
 
-- **By itself** (`Tools/try.py`, on Linux, without a renderer, so by the processor's solver): 291 checks, all right with Unreal 5.8.4 (2026-12-27), and with 5.9.0 before the last seven of them came. `SomaFluidTextbook`, 10 of them: honey and water come to rest in a box; a coat on a wall, a drawn-out drop, a ball shot at a wall and a thin stream go as the formulas for real liquids say, to within a tenth. `SomaBlobTest`, 108 (below). `SomaLiquidTry`, 67: the eleven liquids by their names and with their materials; half a litre
+- **By itself** (`Tools/try.py`, on Linux, without a renderer, so by the processor's solver): 301 checks, all right with Unreal 5.8.4 and 5.9.0 (2026-12-28). `SomaFluidTextbook`, 14 of them: honey and water come to rest in a box; water 18 cm deep comes to rest after a stream has stirred it, at 40 frames a second with one step in each, and so does water in a shaft two particles wide; a few quick particles do not raise the number of steps, unless one of them could pass through something thin (`MayBeQuick`); a coat on a wall, a drawn-out drop, a ball shot at a wall and a thin stream go as the formulas for real liquids say, to within a tenth. `SomaBlobTest`, 108 (below). `SomaLiquidTry`, 73: the eleven liquids by their names and with their materials, and the positions from which the mixed materials read a look; half a litre
   each of water and of honey, poured, that comes to lie on the floor, the water run four times as far; a litre and a half, thrown, that moves a box of 10 kg by 20 cm and tells the game so, and which thing it was; a pool that takes in what is poured on it and lies
   smooth again after 8 s; honey that lies on somebody and wets their skin, is gone from them while they are hidden, and is dried off again; somebody drawn by masked materials alone; two litres thrown at somebody whom physics moves, the speed that gives them, and that the game is told whom it struck; a spout that lets out as
   much as it says, and a drain that takes it away; a pool and a spout with nothing set; water that runs down a landscape into its hollow; that what is pushed keeps its number while others come and go; what a pool and a spout
@@ -1402,6 +1406,8 @@ Such a module reaches into the liquid's `Private` folder for the types that thos
   Eight of those of `SomaLiquidTry` are newer: an upright pool of water that is struck rings, and comes to rest; what flies out of one that keeps its drops falls back into it, and none of it lands on the floor; an oval one's edge; one that
   is set solid in the middle of a swing rests until it thaws; and whoever goes through one takes none of its drops along, and a jet shoots out where it closes behind them;
   a liquid told to be a polished metal, which moves as it did; what such a metal throws back in the dark; and a preset with a look of the game's own.
+  Four of them came on 2026-12-28 and run alone with `-Only=Pulls`. Three are about pulls (`FSomaFluidPull`). Liquid in the reach of a pull stays in the air above a drain, while all other liquid dries up and is cleared away. With `FSomaFluidPull::bHolds` off a pull draws liquid just as hard, but the
+  liquid counts as loose, and a drain and `ClearWhere` remove it. The last one is about `MayBeQuick`: of a frame of 100 ms, longer than its steps can cover, water is simulated for 97 ms, also if 8 quick drops come to it, and for 81 ms if 60 come.
 - **On a graphics chip against the processor** (`Tools/try.py chip --in`, 2026-12-25, in a larger project on a Mac with an M2 Max, Unreal 5.8.4): the 30 of `SomaLiquidTry` right with the liquid on the chip as well, and 152 steps taken both ways came out at most 0.00007 cm apart on average. (Cold came after that: it has yet to be run on a Mac.)
   The same in an empty project on Linux, with a processor in place of the chip (Vulkan, shader model 6): 30 right, 159 steps, less than 0.00001 cm apart on average, and no particle more than 0.001 cm.
   Cold in the same way there, in a game (2026-12-26): water and oil that were poured, cleared, set by word, frozen and thawed again, 228 steps, no particle more than 0.00002 cm apart.

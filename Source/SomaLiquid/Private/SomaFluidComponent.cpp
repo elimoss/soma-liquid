@@ -4869,14 +4869,15 @@ void USomaFluidComponent::PaintWet()
 
 /**
  * Where all the vertices of a skinned mesh are now, in the world less Origin: as they were found for the liquid in this tick or the last,
- * and worked out here if it has not looked at them (nothing of it is near). Empty: there is no telling.
+ * and found here if it has not looked at them (nothing of it is near). bWaits: as this frame has them, or else as the last one had them,
+ * taken along to where the bones are now. Empty: there is no telling.
  */
-static TArray<FVector3f> SomaFluidPlaces(FSomaFluidSkinned& Each, uint32 Ticks, const FVector& Origin)
+static TArray<FVector3f> SomaFluidPlaces(FSomaFluidSkinned& Each, uint32 Ticks, const FVector& Origin, bool bWaits)
 {
 	TArray<FVector3f> Places;
 	if (const FSomaFluidPose& Last = Each.Now(); Last.Tick == 0 || Last.Tick + 1 < Ticks || !Each.Vertices(Last, Places))
 	{
-		Each.VerticesNow(Origin, Places);
+		Each.VerticesNow(Origin, Places, bWaits);
 	}
 	return Places;
 }
@@ -4885,18 +4886,19 @@ static TArray<FVector3f> SomaFluidPlaces(FSomaFluidSkinned& Each, uint32 Ticks, 
 class FSomaFluidPlacesOnce
 {
 public:
-	explicit FSomaFluidPlacesOnce(const FSomaFluidState& In) : Is(In) {}
+	FSomaFluidPlacesOnce(const FSomaFluidState& In, bool bInWaits) : Is(In), bWaits(bInWaits) {}
 
 	/** (good until another mesh's are asked for) */
 	const TArray<FVector3f>& Of(FSomaFluidSkinned& Each)
 	{
 		const USkinnedMeshComponent* Mesh = Each.Mesh.Get();
 		const TArray<FVector3f>* Known = At.Find(Mesh);
-		return Known ? *Known : At.Add(Mesh, SomaFluidPlaces(Each, Is.Ticks, Is.Origin));
+		return Known ? *Known : At.Add(Mesh, SomaFluidPlaces(Each, Is.Ticks, Is.Origin, bWaits));
 	}
 
 private:
 	const FSomaFluidState& Is;
+	const bool bWaits;
 	TMap<const USkinnedMeshComponent*, TArray<FVector3f>> At;
 };
 
@@ -4938,7 +4940,7 @@ float USomaFluidComponent::GetWetOn(const AActor* Of, const FVector& Place, floa
 		FSomaSkinAbout::FOn& On = Known.On[Meshes++];
 		if (On.Mesh.Get() != Mesh || On.Of == INDEX_NONE || On.Of != Each.NumVerts)
 		{
-			const TArray<FVector3f> At = SomaFluidPlaces(Each, Is.Ticks, Is.Origin);
+			const TArray<FVector3f> At = SomaFluidPlaces(Each, Is.Ticks, Is.Origin, WaitsForSkin());
 			On.Mesh = Mesh;
 			On.Of = At.Num() > 0 ? Each.NumVerts : INDEX_NONE;
 			On.Vertices.Reset();
@@ -5189,7 +5191,7 @@ void USomaFluidComponent::Splats(const FSomaOrbStruck& Orb)
 	TArray<TPair<TWeakObjectPtr<AActor>, FSomaLiquidWash>> Leaves;
 	for (const FOn& One : On)
 	{
-		FSomaFluidPlacesOnce Places(*State);
+		FSomaFluidPlacesOnce Places(*State, WaitsForSkin());
 		// (from where the skin begins on the way that it came: whoever walks has gone on since it struck, a hand's breadth and more, toward it or away)
 		double First = Before;
 		double Nearest = UE_DOUBLE_BIG_NUMBER;
@@ -5287,7 +5289,7 @@ void USomaFluidComponent::Washes(double Now)
 	const bool bPaints = !Worlds || Worlds == this;
 	const TArray<TPair<TWeakObjectPtr<const AActor>, FSomaLiquidWash>> Washing = MoveTemp(Is.Washing);
 	Is.Washing.Reset();
-	FSomaFluidPlacesOnce Places(Is);
+	FSomaFluidPlacesOnce Places(Is, WaitsForSkin());
 	for (const TPair<TWeakObjectPtr<const AActor>, FSomaLiquidWash>& One : Washing)
 	{
 		const AActor* Whose = One.Key.Get();
@@ -5455,7 +5457,7 @@ void USomaFluidComponent::TakesFilms()
 	const bool bPaints = (!Worlds || Worlds == this) && FSomaWetMap::CanBe();
 	const TArray<FSomaFluidState::FTaking> Taking = MoveTemp(Is.Taking);
 	Is.Taking.Reset();
-	FSomaFluidPlacesOnce Places(Is);
+	FSomaFluidPlacesOnce Places(Is, WaitsForSkin());
 	for (const FSomaFluidState::FTaking& One : Taking)
 	{
 		const USkinnedMeshComponent* On = One.On.Get();

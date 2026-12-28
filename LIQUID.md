@@ -52,7 +52,7 @@ Two parts of the plugin are independent of the physical model: the rendering of 
    (The lots go by the numbers the particles have on the chip, `PlaceOf` on the processor, so that the two draw the same.)
 2. What is bare (which side of a particle is open to the air: only directions with neither liquid nor solid).
 3. Speeds with gravity added, and with it what pulls on the liquid besides, if anything does (`Pulls`); surface tension.
-4. `PressSets(Dt)`; where any of the liquid springs back, how its strands have been turned and drawn out (`StrandsGo(Dt)`); then
+4. `PressSets(Dt)` (begins with `FindAirWays()`: which particles lie at the surface); where any of the liquid springs back, how its strands have been turned and drawn out (`StrandsGo(Dt)`); then
    **`Presses(Dt, true)`**: the pressure for the speeds with gravity added.
 5. `Shears(Dt)`: viscosity, and what the strands pull with, implicit, by conjugate gradients. (What a particle's own speed does to what is
    asked of it, a 3 by 3, is turned round by the powers of what holds it whichever way: `SomaFluidTurned`, `SymTurnedWith`. None of those can
@@ -65,7 +65,8 @@ Two parts of the plugin are independent of the physical model: the rendering of 
    hair in each step, from whatever went just over a whole number of widths in one. So a stream was braked to that number for as long as gravity and the
    air didn't take it past: to 360 cm/s or twice or three times that with particles of 3 cm at 120 steps a second. A jet as thick as an
    arm closed up there and swayed behind it: 40 litres a second at 10.5 m/s, half of it within 2.5 cm of its middle at 10 m, 19 at 14 and 66 at 16. Now it is 2 at 16.)
-8. Neighbours again; crowding, pushing apart, keeping out of solids; `Spreads(Dt)` (re-spreading); the speed; how the strands were
+8. Neighbours again; crowding, pushing apart, keeping out of solids; `Spreads(Dt)` (re-spreading, and the limits for how a particle moves relative to its
+   neighbours: "Deep water in long steps"); the speed; how the strands were
    drawn out along what is solid (`StrandsSlide(Dt)`).
 9. Where somebody is to be told of it: what each solid was pushed with (`Leans(Solids)`, `PushesBack(Dt)`). Nothing in
    the steps goes by this.
@@ -87,9 +88,13 @@ where that left off ("Nothing late", below).
   nothing for a pair of which either is still in a spout's pipe. 32 ways out. `Whole = 11`.
   What the air has of a particle's sides (`Air`, of which `PressAir` comes) is what is wanting of a full round, and never less than
   nothing, however much more than a full round lies about it.
-  Whether it lies at the surface (`PressOpen`: how many of the 32 ways out nothing stands in) is asked of all that lie round it, also where
-  more do than it keeps (`NearWays`). For the pressure is nothing at the surface: a particle deep inside that is taken for one there
-  is a hole that all of the liquid is pressed into.
+  `PressOpen` (0 to 1) says how far a particle is exposed to the air, whose pressure is zero. It follows from the number of the 32 directions
+  that neither a neighbour nor a solid closes (`AirWays`, first number; `FindAirWays`). All particles within reach close directions, also where
+  there are more than the 40 that a particle's list has room for (`NearWays`). An open direction counts as air only near the liquid's surface.
+  The second number of `AirWays` says whether the particle itself lies there: 1 if a fifth or more of its directions are open, 0 below a tenth,
+  as a share of the directions that the solids leave free (at least 4). `PressOpen = SmoothStep(0.02, 0.1, open / 32 * max(own second number,
+  SmoothStep(0.05, 0.15, second number of the neighbours, averaged by With)))`. A particle deep inside the liquid that counted as exposed would be a
+  hole into which the pressure round it drives the liquid ("Deep water in long steps").
   The pressure may be negative: that is what holds liquid together (cohesion), as hard as it resists being pressed.
 - **Nothing late** (since 2026-12-24). A push that reaches the water a time T after what called for it feeds a swing: a wave
   that goes round at w radians a second grows by w^2 T / 2 of itself a second, wherever T comes from. That is why water that
@@ -345,20 +350,51 @@ a second 0.30 ± 0.08 ms a frame less in the mean, and 12 frames in 100 longer t
 graphics chip there); with 9,000 particles 0.15 ± 0.04 ms. Glue and water at 25 to 42 frames a second came out alike with 0 and with 0.2:
 41 cases of being poured over, falling into it, running through it and washing it off, on the processor.
 It counts wherever a frame would take one step more, so between two and three as well. Particles under about 3.8 mm take two steps at 60
-frames a second already, and are slower all the time with it (3 mm: by 11 %). And water that stands deep has no rest with it (next).
+frames a second already, and are slower all the time with it (3 mm: by 11 %).
 
-**Thin liquid that stands deep doesn't come to rest in long steps** (found on 2026-12-28, and as old as the solver; not mended yet). Water
-of 6 mm, laid into a tank 20 cm wide and left alone at 60 frames a second with one step in each: 4 and 6 cm deep it was at rest within
-3 s, 8 cm deep within 5, and 10 cm deep not at all. Half of its particles went faster than 1.8 cm/s and the quickest 1.0 to 1.5 m/s, and it
-cost all its work in every frame. With two steps a frame it was at rest within 3 s, and cost nothing from then on. The longer the
-step, the less deep it may be: at 47 to 50 frames a second, one step in each, it begins at 6 cm. At 40 there are two steps, and even
-10 cm lie still, but with `MayLag` 0.2 there is one, and it begins at 6 cm as well. `MayBeQuick` makes it up to 2.6 times stronger, since the
-few quick ones in such a pool no longer have all of it take a second step. Oil, syrup and glue come to rest at 8 and at 14 cm. More rounds for the
-pressure don't help, nor does a finer answer. That was the processor's version. On a graphics chip (a Mac's) water that is laid in and left alone lies
-still within 3 s at such depths too. But stirred by a stream for a second it has no rest there either: 6 s later the quickest still went 0.3 m/s
-(6 mm, 9 cm deep) and 0.6 to 1.3 m/s (4 mm, 6 cm). All of it goes by one number, `g * depth * step² / Spacing²`: calm up
-to 5.5, restless from 5.9 on. So before you fill a tank or a basin with loose water, work that number out; above 5 leave `MayBeQuick` and `MayLag` at 0
-and take more steps a second (`soma.FluidStepRate 120`), or use a pool that is a surface (`USomaLiquidComponent`).
+**Deep water in long steps** (mended on 2026-12-28, experimental). Until then thin liquid that stood deep did not come to rest if the steps were
+long. Example: water with particles of 6 mm in a tank 20 cm wide, at 60 frames a second with one step in each frame, was at rest within 5 s if it was 8 cm
+deep, and never if it was 10 cm deep. Half of its particles went faster than 1.8 cm/s, single ones at 1.0 to 1.5 m/s, and it cost its full time in every
+frame. The limit was a number: `X = g * depth * step² / Spacing²`, the distance (in widths of a particle) by which the pressure at the bottom would move a
+particle in one step if one side of that particle were open. Up to X = 5.5 the tanks came to rest, from 5.9 on they did not. Three faults caused it
+together, and `PressSets` and `Spreads` now prevent each of them:
+
+- *A gap between particles deep in the liquid counted as air* (`PressOpen`). The pressure of air is zero, so the pressure of the liquid round
+  the gap shot a particle through it. Now an open direction counts as air only near the liquid's surface (`FindAirWays`; "Pressure" above).
+- *A particle that the corrections had put back still had the speed of the movement before them.* The corrections at the end of a step (crowded particles,
+  solids, `Spreads`) change a particle's position, but its speed comes from `Moved`, which did not include them. So the particle made the same movement
+  again in the next step. Now the particle loses the part of its speed that the corrections have undone (`Undone`), at most down to the mean speed of its
+  neighbours. This also damps liquid that swings from side to side, so it applies only where the liquid is deep for the length of the step:
+  `SmoothStep(2, 4, Driven)`, where `Driven` is X calculated from the particle's own pressure.
+- *A few quick particles passed their neighbours without a force between them.* `MayBeQuick` lets 0.5 % of all particles go further in a step than
+  `GoesAtMost`, and in a step that long a particle can pass others that never come within its reach. Now a particle inside the liquid moves, relative
+  to the mean of its neighbours, by at most `Reach()` (1.67 widths) in one step.
+
+The last two do not apply at the liquid's surface (`PressOpen` = 1): with them thin puddles did not come to rest, and drops have to be free to leave the surface.
+Measured outside Unreal with the processor's version, in a tank 16 cm wide into which a stream fell for the first second (0.8 litres a second at 3 m/s), with
+one step a frame (`MayLag` as large as that takes, `MayBeQuick` 0.005). The speeds are the mean speed (rms) of all particles 6 to 8 s after the start, in four runs each:
+
+| water | X | before | now |
+| --- | --- | --- | --- |
+| 5 cm deep, particles of 6.3 mm, 60 frames a second | 3.4 | 1.2 cm/s | 1.1 cm/s |
+| 10 cm, 6.3 mm, 60 | 6.9 | 11.6 to 12.8 | 1.3 to 1.4 |
+| 20 cm, 8 mm, 60 | 8.5 | 28 to 29 | 1.0 to 1.1 |
+| 14 cm, 6.3 mm, 46.6 | 15.9 | 19.8 to 20.2 | 1.1 to 1.2 |
+| 20 cm, 8 mm, 40 | 19.2 | 50 to 63 | 1.0 to 1.1 |
+| 30 cm, 8 mm, 40 | 28.7 | 49 to 57 | 1.5, 1.8, 4.5 and 54 |
+
+On the graphics chip of a Mac (M2 Max), after a stream had stirred the water for a second: 9 cm deep in particles of 6 mm, the fastest particle moved at 7.1 cm/s after 6 s and all of
+them were at rest from 9 s on (before: 28.7 cm/s, and at rest from 11 s on). 6 cm deep in particles of 4 mm, 8.7 cm/s after 6 s and at rest from 11 s on (before: 74 to 153 cm/s until the
+run ended after 14 s). The time of a frame differed by -0.09 to +0.12 ms, each value within 0.09 ms, so the change costs no measurable time there.
+
+A tank that is filled and left alone can come to rest, and the same tank not come to rest once a stream has stirred it, with the processor's version and with the
+graphics chip's. So test a change of the step with tanks that a stream has stirred, at 40, 60 and 240 steps a second, several runs each
+(`SomaFluidTextbook` has one such tank). All tanks up to X = 25 came to rest in every run (25 cm of water, 8 mm, 40 frames a second: 1.5 to 1.6 cm/s).
+At X = 28.7 one run of four did not. For loose water deeper than that use shorter steps (`soma.FluidStepRate 120`), or a pool that is a surface (`USomaLiquidComponent`).
+
+Threads of honey, beads, balls that strike a wall, jets, a dam that breaks, coats on limbs that stop, hanging drops and liquid in the air gave the same
+measurements as before. The same goes for waves 24, 12 and 6 cm long in water 2.9 cm deep (5 mm, 60 steps a second). Water that swings from one side of a tank to the other is damped a little
+more: the logarithm of its height falls by 0.10 a second instead of 0.07 in a tank 20 cm long (4 cm deep, 6.3 mm), and by 0.06 instead of 0.03 in one 12 cm long (2.9 cm deep, 5 mm).
 
 Tried by the processor's version, outside Unreal, one step a frame against two of half the length. Water has to have "Nothing
 late" (below) for it, or it rocks by itself (mean speed, cm/s, after 14 s of standing or 10 after it was poured):
@@ -510,6 +546,9 @@ What makes it fast, in the order it mattered:
   next, by how busy the machine is. This frame's is begun at once meanwhile, on other threads, and the renderer has it that much sooner. It is waited for
   still where a body has just been put somewhere else (`Restart`), where there is no last frame, by a skin source that does not tell
   (`GetLastMoved`), and where a film is drawn as a mesh of its own over the skin, which has to lie on it to a hair (`ShowWet`; not where the wetness map shows it).
+  Whoever wants all of a skin, wherever the liquid is, goes by the last frame's in the same way (since 2026-12-28): a wash (`WashOver`), a ball of liquid that bursts on somebody, a film
+  that something takes up. Until then each of these had the skin and all that is worn over it worked out at once, and the game's thread stood still for it: 4 ms a frame on average, and up
+  to 10, for as long as honey ran down somebody in loose clothes.
   `bWaitsForSkin` on the component, or `soma.FluidSkinWaits 1`, waits as before.
   How far off the surface that is, honey on a character, sixty frames a second, two plays of each, on average and at the one worst place: 0.003 and 2.4 to 7.4 cm in a
   sprint (twelve pieces on a hard body), 0.013 and 4.4 to 6.6 in a sprint in loose clothes over flesh that swings, 0.002 and 1.3 as a ball knocks it down, 0.002 and
@@ -757,6 +796,13 @@ go on for longer; the surface led without a bound (a ripple of 6 cm was down to 
 (a pool of 8 mm does not come to rest) or by a rise evened out over 0.03 to 0.1 s (kinder to ripples by a third, and the hardest pools
 do not quite come to rest); only one of the two pressures begun ahead.
 
+Against deep water that does not come to rest ("Deep water in long steps"), in tanks that a stream had stirred: a share of the corrections counted as
+speed for every particle (comes to rest in long steps, but at 240 steps a second water 5 cm deep then moves at 4.0 to 5.1 cm/s instead of 2.2 to 3.1); an open
+direction that counts only if it is open for the neighbours too (comes to rest, but a coat of oil on a limb that stops dead at 3 m/s splashes 66 cm high instead
+of 12.5); only the loss of the speed that the corrections have undone, or only the limit for the movement relative to the neighbours (with either alone water 14
+and 20 cm deep does not come to rest); that loss at any depth (comes to rest, but shallow water that swings from side to side is damped three to six times as
+fast), or a quarter of it (hardly slower); both of them at the surface as well (puddles do not come to rest); more rounds for the pressure, or a finer answer.
+
 Numerics: tolerances as loose as 0.1 and 0.2; a tolerance relative to a particle's own speed; ending the rounds
 by the average error; a looser viscosity tolerance where a step changes a particle's speed by much; conjugate residuals for
 the pressure, which are deaf to what has no answer (a pool 16 cm deep boils by itself at 250 to 300 cm/s, for what they leave over is
@@ -788,17 +834,21 @@ pulls.
 
 **With what comes with this plugin**, in any project, on Unreal 5.8 and 5.9 (`--unreal` says which):
 
-1. **By itself, in a few minutes**: `python3 Tools/try.py` builds the plugin in an empty project and runs its four tests there, on the processor. `python3 Tools/try.py run --in <a project>.uproject`
+1. **By itself, in a few minutes**: `python3 Tools/try.py` builds the plugin in an empty project and runs its five tests there, on the processor. `python3 Tools/try.py run --in <a project>.uproject`
    runs them in one that has the plugin and has been built, which takes a few minutes. If another plugin there puts a class of its own in the place of this one's (`SetClassToMake`), that is what they try. Each says what it found in words, and what is wrong.
    - `SomaFluidTextbook`: the solver by itself, against what is known of liquids, in some seconds. What it said on 2026-12-25, on a Mac:
      honey (4 mm) in a box went 0.03 cm in the last of 5 seconds, water (5 mm, 2.9 cm deep, one step a frame) 0.09 cm in the last of 14; a coat of honey 6 mm deep ran down a wall at 0.95 of the exact speed;
      a drawn-out drop went round by a surface tension of 64 where 60 is asked for; a ball of 5 cm, shot at a wall at 2.5 m/s, lay 11.6 and 7.5 cm wide at viscosities of 10 and 100, where real ones lie 11.2
      and 7.1 (Roisman 2009: `Dmax/D = 0.87 Re^(1/5) - 0.40 Re^(2/5) We^(-1/2)`); a stream of honey of 3 cm3 a second (2 mm) was 0.40 cm thick 3 cm down, where it has to be 0.37, and hung together for 5.3 cm.
      (With 3 mm it had been 2.8 cm, and with 1 mm 8.5: a strand is whole for as long as it is one and a half to two particles thick.)
+     Since 2026-12-28 it also measures the following (numbers from Linux, Unreal 5.8.4). A tank of water 18 cm deep (particles of 10 mm, 40 frames a second, one step in each) into which a stream falls for one second: a mean
+     speed of 1.7 cm/s in the fifth second (at most 3.0 allowed). Water in a shaft two particles wide: 2.1 cm/s (at most 3.3 allowed, because the walls disturb it). The number of steps in a frame: one if a few quick
+     particles come to water at rest, two if many do (`MayBeQuick`), and seven for a particle so quick that it could pass through something thin (`MostHops`).
      Run this one after any change to a step, and look at the numbers, not only at whether they are still within what is allowed.
    - `SomaLiquidTry`: each thing that a game can do with liquid: a pour, an orb, a pool, a character, a spout and a drain, a landscape, a ball that bursts out of a pool, what a metal is drawn in, upright pools (a gel that something comes out of, water whose rings run out and whose own drops fall back into it, an oval one), and cold on pools and on what falls on a floor.
    - `SomaRestsTest`: what lies at rest and is put away, and what brings it back.
    - `SomaBlobTest`: a blob in a skin, at two sizes of particles and at 60 and 30 frames a second.
+   - `SomaMeltTest`: something solid that melts (`USomaMeltComponent`), and the ground on liquid that has set (`USomaFluidFootingComponent`).
 2. **The graphics chip against the processor**: `python3 Tools/try.py chip` (with `--in`, or in the empty project, where Unreal compiles its own shaders the first time) runs `SomaLiquidTry` with the liquid on the
    chip, and every 17 frames one step is taken both ways from the same liquid (`soma.FluidGpuCheck`). On Windows it has not been run. In the empty project on Linux, 2026-12-25, where Mesa's lavapipe, a processor, stood in for the chip
    (Vulkan, shader model 6; 40 min, most of them Unreal's own shaders): 159 steps of up to 11 574 particles at most 0.000005 cm apart on average, and no particle more than 0.001 cm. On a Mac, in a larger project, the same day: 152 steps of up to

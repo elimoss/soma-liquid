@@ -304,15 +304,19 @@ struct FSomaFluidSkin : FSomaOwnMesh
 	void Lays(FSomaFluidPose& In, const FSomaFluidSkinRest& By, int32 First, int32 End) const;
 	/**
 	 * Where all of them are now, for whoever wants the whole of it wherever the liquid is (a wash): worked out for this, and noted nowhere. False (and none)
-	 * if they cannot be. Origin: where the solver's space is in the world.
+	 * if they cannot be. Origin: where the solver's space is in the world. bWaits: they are waited for as this frame has them. If not, they are as whoever works
+	 * them out had them last, each taken along to where the bones have it now (as in Asks), if that can be told.
 	 */
-	SOMALIQUID_API bool VerticesNow(const FVector& Origin, TArray<FVector3f>& Out);
+	SOMALIQUID_API bool VerticesNow(const FVector& Origin, TArray<FVector3f>& Out, bool bWaits = true);
 	/** Which way its surface faces at one of them, as it was when VerticesNow was last asked: for whoever wants to know that of a few. Of a mesh that is not posed here: nothing. */
 	SOMALIQUID_API FVector3f FacesAt(int32 Vertex) const;
 	/** No vertex of it is lower than this now (cm over Origin), by its bones alone: for whoever has something to do with it only once it comes down to them. Lower than anything: that cannot be told (it is not posed here). */
 	SOMALIQUID_API float LowestNow(const FVector& Origin);
-	/** The same for whoever would rather not wait: those of its last frame, taken along to where what moves it has them now. This frame's is begun. False: there are none like that. */
-	SOMALIQUID_API bool VerticesTaken(const FVector& Origin, TArray<FVector3f>& Out, const TArray<int32>* Which = nullptr) const;
+	/**
+	 * The same for whoever would rather not wait: those of its last frame, taken along to where what moves it has them now. This frame's is begun. False: there are none like that.
+	 * It needn't have been learnt. Which: only these, the rest of Out says nothing (all of them, if the mesh has another number of vertices than WhichOf).
+	 */
+	SOMALIQUID_API bool VerticesTaken(const FVector& Origin, TArray<FVector3f>& Out, const TArray<int32>* Which = nullptr, int32 WhichOf = 0) const;
 	/** The liquid is not near it: where it has been is let go. */
 	void Forgets();
 	/** (soma.FluidSkinWaits 2) How far off its places were that the liquid was given in a tick (Was), now that where they were in that is worked out: adds to Out. Before: the tick before that, if it is known. */

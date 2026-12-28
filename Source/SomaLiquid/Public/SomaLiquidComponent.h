@@ -387,6 +387,8 @@ protected:
 	double SurfaceAt(double U, double V) const;
 	/** The same, for whoever asks what is in it: nothing is in a film that is frozen there. */
 	double HeightAt(double U, double V) const;
+	/** How far over (or under) its middle its surface comes to rest at a place of its own (cm): without its waves, and without what anybody has heaped up or drawn along. */
+	double RestsAt(double U, double V) const;
 	/** Whether there is solid ice on it at a place of its own (cm from its middle); how far it is frozen there; and whether something that high there (world z) is on top of that ice, and so not in the liquid. */
 	bool IsSolidAt(double U, double V) const;
 	float FrozenAt(double U, double V) const;
@@ -408,6 +410,8 @@ protected:
 	UPROPERTY(Transient)
 	TObjectPtr<USomaPoolIceComponent> Ice;
 	int32 IceLook = -1;
+	/** The look with which the world's loose liquid has heard of this one, if that leaves a coat with a thickness. */
+	int32 CoatLook = -1;
 	void DropIce();
 
 	bool bReady = false;

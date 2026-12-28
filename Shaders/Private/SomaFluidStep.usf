@@ -49,6 +49,8 @@ RWStructuredBuffer<uint> NearNum;
 RWStructuredBuffer<float> NearReach;
 // Which of the ways out of it (WaysOut, a bit for each) one of those stands in that lie round it, where there are more than are kept; nothing where not.
 RWStructuredBuffer<uint> NearWays;
+// x: how many of the 32 directions (WaysOut) lead from the particle out of the liquid; y: whether the particle lies at the liquid's surface (0 to 1). FSomaFluidSolver::FindAirWays.
+RWStructuredBuffer<float2> AirWays;
 // Where it goes in this step, as each pass finds it and as it leaves it.
 RWStructuredBuffer<float4> NextFrom;
 RWStructuredBuffer<float4> NextTo;
@@ -889,6 +891,86 @@ float4 ShortOf(float4 Is)
 
 #include "SomaFluidStrands.ush"
 
+/** How far (0 to 1) a neighbour in the direction Way lies between a particle and each of the solids near that particle. */
+float3 BetweenAt(float3 Way, FWalls Walls)
+{
+	return saturate((-float3(dot(Way, Walls.Faces[0].xyz), dot(Way, Walls.Faces[1].xyz), dot(Way, Walls.Faces[2].xyz)) - 0.574f) * 4.08f);
+}
+
+/** How far off a solid is taken to lie, as a share of the radius within which particles are neighbours: Truly, or nearer where no neighbour lies in between. FSomaFluidSolver::FindAirWays. */
+float TakenAt(float Truly, float Between)
+{
+	return Truly <= 0.3f ? Truly : 0.3f + (Truly - 0.3f) * max(Between, Eased(0.6f, 0.85f, Truly));
+}
+
+/** Counts the directions that lead from each particle out of the liquid, and tells whether the particle lies at the liquid's surface: FSomaFluidSolver::FindAirWays. */
+[numthreads(64, 1, 1)]
+void AirWaysCS(uint i : SV_DispatchThreadID)
+{
+	if (i >= Count)
+	{
+		return;
+	}
+	const float3 At = AtNow[i].xyz;
+	const FWalls Walls = WallsOf(i);
+	const uint Ways = NearWays[i], Has = NearNum[i];
+	// (how far each direction is closed, 0 to 1: by anything, and by the solids alone)
+	float4 Shut[8], ShutBySolid[8];
+	uint n;
+	[unroll] for (n = 0; n < 8; ++n)
+	{
+		Shut[n] = float4((Ways >> (4 * n)) & 1, (Ways >> (4 * n + 1)) & 1, (Ways >> (4 * n + 2)) & 1, (Ways >> (4 * n + 3)) & 1);
+		ShutBySolid[n] = 0.f;
+	}
+	float3 Between = 0.f;
+	for (uint First = 0; First < Has; First += NEAR_AT_ONCE)
+	{
+		uint j[NEAR_AT_ONCE];
+		float3 Other[NEAR_AT_ONCE];
+		EACH_OF_NEAR(a)
+		{
+			j[a] = Near[NearAt(i, min(First + a, Has - 1))];
+		}
+		EACH_OF_NEAR(b)
+		{
+			Other[b] = AtNow[j[b]].xyz;
+		}
+		// (past the last neighbour the last one is read once more, which closes no further direction)
+		EACH_OF_NEAR(k)
+		{
+			const float3 Off = Other[k] - At;
+			const float Length = max(length(Off), 1.e-4f), Near01 = saturate((1.f - Length * Per) * 10.f);
+			const float3 Way = Off / Length;
+			[unroll] for (n = 0; n < 8; ++n)
+			{
+				const float4 Along = Way.x * WaysOut[n] + Way.y * WaysOut[n + 8] + Way.z * WaysOut[n + 16];
+				Shut[n] = max(Shut[n], saturate((Along - 0.574f) * 4.08f) * Near01);
+			}
+			Between = max(Between, BetweenAt(Way, Walls));
+		}
+	}
+	[unroll] for (uint w = 0; w < MOST_WALLS; ++w)
+	{
+		if (Walls.Counts[w] > 0.f)
+		{
+			const float3 Faces = Walls.Faces[w].xyz;
+			const float Taken = TakenAt(max(Walls.Faces[w].w, 0.f) * Per, Between[w]);
+			[unroll] for (n = 0; n < 8; ++n)
+			{
+				const float4 Into = -(Faces.x * WaysOut[n] + Faces.y * WaysOut[n + 8] + Faces.z * WaysOut[n + 16]);
+				ShutBySolid[n] = max(ShutBySolid[n], saturate((Into - Taken) * 6.67f));
+			}
+		}
+	}
+	float Leaves = 32.f, Free = 32.f;
+	[unroll] for (n = 0; n < 8; ++n)
+	{
+		Leaves -= dot(max(Shut[n], ShutBySolid[n]), 1.f);
+		Free -= dot(ShutBySolid[n], 1.f);
+	}
+	AirWays[i] = float2(Leaves, Eased(0.1f, 0.2f, Leaves / max(Free, 4.f)));
+}
+
 [numthreads(64, 1, 1)]
 void SetOutCS(uint i : SV_DispatchThreadID)
 {
@@ -902,15 +984,8 @@ void SetOutCS(uint i : SV_DispatchThreadID)
 	// (its speed is given in a pipe, and where it is frozen solid)
 	const bool bPipe = At.w < 0.f, bGiven = bPipe || SetIn(What);
 	const FWalls Walls = WallsOf(i);
-	float Sum = 0.f, Lies = 0.f, Spans = 0.f;
+	float Sum = 0.f, Lies = 0.f, Spans = 0.f, AtSurface = 0.f;
 	float3 Round = 0.f, Straight = 0.f, Cross = 0.f, Long = 0.f, LongCross = 0.f, Between = 0.f;
-	float4 Shut[8];
-	const uint Ways = NearWays[i];
-	uint n;
-	[unroll] for (n = 0; n < 8; ++n)
-	{
-		Shut[n] = float4((Ways >> (4 * n)) & 1, (Ways >> (4 * n + 1)) & 1, (Ways >> (4 * n + 2)) & 1, (Ways >> (4 * n + 3)) & 1);
-	}
 	const uint Has = NearNum[i];
 	for (uint k = 0; k < Has; ++k)
 	{
@@ -932,14 +1007,12 @@ void SetOutCS(uint i : SV_DispatchThreadID)
 		Cross += Way.xxy * Way.yzz * With;
 		Long += Off * Off * With;
 		LongCross += Off.xxy * Off.yzz * With;
-		const float Near01 = saturate((1.f - Q) * 10.f);
-		[unroll] for (n = 0; n < 8; ++n)
-		{
-			const float4 Along = Way.x * WaysOut[n] + Way.y * WaysOut[n + 8] + Way.z * WaysOut[n + 16];
-			Shut[n] = max(Shut[n], saturate((Along - 0.574f) * 4.08f) * Near01);
-		}
-		Between = max(Between, saturate((-float3(dot(Way, Walls.Faces[0].xyz), dot(Way, Walls.Faces[1].xyz), dot(Way, Walls.Faces[2].xyz)) - 0.574f) * 4.08f));
+		AtSurface += With * AirWays[j].y;
+		Between = max(Between, BetweenAt(Way, Walls));
 	}
+	// (an open direction counts as air only near the liquid's surface: FSomaFluidSolver::PressSets)
+	const float2 Out = AirWays[i];
+	const float Open = Eased(0.02f, 0.1f, Out.x / 32.f * max(Out.y, Eased(0.05f, 0.15f, AtSurface / max(Lies, 1.e-6f))));
 	// How bare it lies.
 	float Flat, Bared, Rises;
 	uint w;
@@ -971,7 +1044,7 @@ void SetOutCS(uint i : SV_DispatchThreadID)
 	// The pressure's equations.
 	if (bGiven)
 	{
-		[unroll] for (n = 0; n < 6; ++n)
+		[unroll] for (uint n = 0; n < 6; ++n)
 		{
 			PressSet[6 * i + n] = float4(0.f, 0.f, n == 3 ? 1.f : 0.f, 0.f);
 		}
@@ -997,7 +1070,7 @@ void SetOutCS(uint i : SV_DispatchThreadID)
 			const float3 Faces = Walls.Faces[w].xyz;
 			// (what a solid has swallowed is taken to lie at its surface: FSomaFluidSolver::PressSets)
 			const float Part = Walls.Counts[w], Truly = max(Walls.Faces[w].w, 0.f) * Per;
-			const float Taken = Truly <= 0.3f ? Truly : 0.3f + (Truly - 0.3f) * max(Between[w], Eased(0.6f, 0.85f, Truly));
+			const float Taken = TakenAt(Truly, Between[w]);
 			const float3 Wall = WallAt(Taken) * Part;
 			const float Level = 0.5f * (Wall.y - Wall.z);
 			Shuts[w] = (Truly - Taken) * Far * Mends * Loose;
@@ -1010,17 +1083,7 @@ void SetOutCS(uint i : SV_DispatchThreadID)
 			Cross += Faces.xxy * Faces.yzz * Wall.z;
 			Air += Faces * Faces * (Level - Wall.z) - Level;
 			AirCross += Faces.xxy * Faces.yzz * (Level - Wall.z);
-			[unroll] for (n = 0; n < 8; ++n)
-			{
-				const float4 Into = -(Faces.x * WaysOut[n] + Faces.y * WaysOut[n + 8] + Faces.z * WaysOut[n + 16]);
-				Shut[n] = max(Shut[n], saturate((Into - Taken) * 6.67f));
-			}
 		}
-	}
-	float Leaves = 32.f;
-	[unroll] for (n = 0; n < 8; ++n)
-	{
-		Leaves -= dot(Shut[n], 1.f);
 	}
 	// (how far two of them that face each other shut it in, and what such a slit gives: see PressSets)
 	const float3 Facing = -float3(dot(Walls.Faces[0].xyz, Walls.Faces[1].xyz) * Nearby.x * Nearby.y, dot(Walls.Faces[0].xyz, Walls.Faces[2].xyz) * Nearby.x * Nearby.z, dot(Walls.Faces[1].xyz, Walls.Faces[2].xyz) * Nearby.y * Nearby.z);
@@ -1029,9 +1092,10 @@ void SetOutCS(uint i : SV_DispatchThreadID)
 	Air += max(Lies - WHOLE, 0.f) / 3.f;
 	if (bStrands != 0)
 	{
-		StrandsNow[2 * i] = float4(0.f, 0.f, 0.f, LooseAt(Lies, Leaves));
+		// (all open directions count here, also those that don't count as air for the pressure)
+		StrandsNow[2 * i] = float4(0.f, 0.f, 0.f, LooseAt(Lies, Out.x));
 	}
-	const float Wants = WHOLE - Lies, Side = length(Round), Open = Eased(0.02f, 0.1f, Leaves / 32.f), Free = Eased(0.5f * Own, 0.9f * Own, Walls.Faces[0].w);
+	const float Wants = WHOLE - Lies, Side = length(Round), Free = Eased(0.5f * Own, 0.9f * Own, Walls.Faces[0].w);
 	// (how far from its middle the air begins: where the surface will be at the step's end)
 	const float AirFrom = 0.5f * Own + clamp(Rises * Dt, -0.02f * Own, 0.02f * Own);
 	const float Weighs = max(Sum + Open * (Side + 0.8f * Free * max(Wants - 2.f * Side, 0.f)) / AirFrom, 0.02f * WHOLE / Own) + Gives / Own;
@@ -1937,14 +2001,14 @@ void CrowdedCS(uint i : SV_DispatchThreadID)
 	Crowding[i] = float2(SetIn(asuint(Going[i].w)) ? 1.f : Too > 0.f ? -Too / (Squares + dot(Sum, Sum) + 0.6f * Steep * Steep) : 0.f, Is);
 }
 
-/** Moves one by so much, and out of all the solids it touches; how far off each is then is kept with them. FSomaFluidSolver::KeepsOut. */
-void KeepsOut(uint i, float3 By)
+/** Moves one by so much, and out of all the solids it touches; how far off each is then is kept with them. Returns the particle's new place. FSomaFluidSolver::KeepsOut. */
+float3 KeepsOut(uint i, float3 By)
 {
 	if (Crowding[i].x > 0.f)
 	{
 		// (it is set: it stays, also where something solid has come into it)
 		NextTo[i] = NextFrom[i];
-		return;
+		return NextFrom[i].xyz;
 	}
 	const float Stand = 0.45f * Spacing;
 	const float4 One = TouchFaces[i], Two = AlsoFaces[2 * i], Three = AlsoFaces[2 * i + 1];
@@ -1956,7 +2020,8 @@ void KeepsOut(uint i, float3 By)
 		Goes += bTwo ? Two.xyz * max(Stand - (Two.w + dot(Goes, Two.xyz)), 0.f) : 0.f;
 		Goes += bThree ? Three.xyz * max(Stand - (Three.w + dot(Goes, Three.xyz)), 0.f) : 0.f;
 	}
-	NextTo[i] = float4(NextFrom[i].xyz + Goes, 0.f);
+	const float3 Ends = NextFrom[i].xyz + Goes;
+	NextTo[i] = float4(Ends, 0.f);
 	if (bOne)
 	{
 		TouchFaces[i] = float4(One.xyz, One.w + dot(Goes, One.xyz));
@@ -1969,6 +2034,7 @@ void KeepsOut(uint i, float3 By)
 	{
 		AlsoFaces[2 * i + 1] = float4(Three.xyz, Three.w + dot(Goes, Three.xyz));
 	}
+	return Ends;
 }
 
 /** What is crowded is parted. */
@@ -2018,7 +2084,7 @@ void PartCS(uint i : SV_DispatchThreadID)
 	KeepsOut(i, Moves);
 }
 
-/** Where the liquid is drawn out its particles are spread evenly again: FSomaFluidSolver::Spreads. */
+/** Where the liquid is drawn out its particles are spread evenly again. Then the speed at which a particle passes its neighbours is reduced, if the corrections of this step have pushed it back deep in the liquid, or if it would pass them without a force between them: FSomaFluidSolver::Spreads. */
 [numthreads(64, 1, 1)]
 void SpreadCS(uint i : SV_DispatchThreadID)
 {
@@ -2026,13 +2092,14 @@ void SpreadCS(uint i : SV_DispatchThreadID)
 	{
 		return;
 	}
-	float3 Goes = 0.f;
-	if (!InPipe(i) && Crowding[i].x <= 0.f)
+	float3 Goes = 0.f, Past = 0.f;
+	const bool bGiven = InPipe(i) || Crowding[i].x > 0.f;
+	if (!bGiven)
 	{
 		const float Own = Spacing, Whole = 3.14159265358979f / 30.f * (Far / Own) * (Far / Own) * (Far / Own);
 		const float3 P = NextFrom[i].xyz, Mine = Evened[i].xyz;
 		float3 Pushes = 0.f, Round = 0.f;
-		float Draws = 0.f, Spans = 1.e-9f;
+		float Draws = 0.f, Spans = 1.e-9f, PastOf = 1.e-9f;
 		const uint Has = NearNum[i];
 		for (uint First = 0; First < Has; First += NEAR_AT_ONCE)
 		{
@@ -2054,14 +2121,18 @@ void SpreadCS(uint i : SV_DispatchThreadID)
 				if (First + k < Has && Q < 1.f)
 				{
 					const float3 Way = Off / Length;
-					const float Counts = CountsAt(Q * Q), Drawn = dot(Speeds[k] - Mine, Way);
+					const float3 Theirs = Speeds[k] - Mine;
+					const float Counts = CountsAt(Q * Q), Drawn = dot(Theirs, Way);
 					Pushes -= Way * ((1.f - Q) * (1.f - Q));
 					Round += Way * SidesAt(Q * Q);
 					Draws += Counts * Drawn * Drawn;
 					Spans += Counts * Squared;
+					Past -= Theirs * Counts;
+					PastOf += Counts;
 				}
 			}
 		}
+		Past /= PastOf;
 		const FWalls Walls = WallsOf(i);
 		[unroll] for (uint w = 0; w < MOST_WALLS; ++w)
 		{
@@ -2080,7 +2151,18 @@ void SpreadCS(uint i : SV_DispatchThreadID)
 		}
 		Goes = AtMost(Goes, 0.1f * Own);
 	}
-	KeepsOut(i, Goes);
+	// (before KeepsOut writes to it, NextTo still contains the particle's place from before PartCS)
+	const float3 Unparted = NextTo[i].xyz;
+	const float3 Pushed = KeepsOut(i, Goes) - Unparted;
+	if (!bGiven)
+	{
+		// (how far the corrections of this step have moved the particle, and how far it goes past its neighbours without what they have undone)
+		Past *= Dt;
+		const float Driven = (PressHas[i].x + PressHas[i].y) * Dt / (Spacing * Spacing);
+		const float3 Undone = Pushed * (Eased(2.f, 4.f, Driven) * saturate(-dot(Past, Pushed) / max(dot(Pushed, Pushed), 1.e-12f)));
+		Past += Undone;
+		MovedTo[i].xyz += (Undone + AtMost(Past, Far) - Past) * (1.f - PressSet[6 * i + 1].w);
+	}
 }
 
 // ---- What a body is pushed with

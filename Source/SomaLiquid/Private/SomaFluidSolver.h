@@ -633,7 +633,7 @@ public:
 	float MayBeQuick = 0.f;
 	/**
 	 * By so large a share of a frame slow liquid may fall behind before it takes one step more in it (the second, or any other): it goes on for less time than the frame took, as it does where
-	 * MostSteps are too few, and is the same liquid, a little slower. 0: it takes the step. (Not for thin liquid that stands deep: it doesn't come to rest in steps of that length, LIQUID.md.)
+	 * MostSteps are too few, and is the same liquid, a little slower. 0: it takes the step.
 	 */
 	float MayLag = 0.f;
 	/** The steps are taken on the graphics chip (SomaFluidStep.usf, the same step), and the game waits for them (but for bChipAhead). Only from the game thread; anywhere else, and where there is no such chip, they are taken here. */
@@ -868,9 +868,11 @@ private:
 	 */
 	void PressSets(float Dt);
 	void Presses(float Dt, bool bWeight);
+	/** Counts the open directions of each particle (AirWays), and works out how far from the solids the liquid is taken to begin (PressWall). PressSets reads both, AirWays also of each particle's neighbours. */
+	void FindAirWays();
 	/** How hard the liquid is to shear, over a step, by how its particles draw apart along the lines between them; and what its surface pulls with as they do. */
 	void Shears(float Dt);
-	/** Moves the particles so that they lie evenly spread again where the liquid has been drawn out. */
+	/** Moves the particles so that they lie evenly spread again where the liquid has been drawn out, and reduces the speed of those that pass their neighbours in a way that the liquid can't. */
 	void Spreads(float Dt);
 	/** What each particle leans on, as they lie at a step's end; and what each has lost in the step, to that part's push. */
 	void Leans(const FSomaFluidSolids& Solids);
@@ -999,6 +1001,11 @@ private:
 	TArray<float> PressDone;
 	TArray<float> PressOpen;
 	/**
+	 * In a step, per particle (FindAirWays). X: how many of the FSomaFluidWays::Num directions lead out of the liquid. Y: whether the particle lies at the liquid's surface
+	 * (0 to 1), by the share of X in the directions that the solids leave free.
+	 */
+	TArray<FVector2f> AirWays;
+	/**
 	 * And (PressSets): which way more lies round each, less the more open it is; what its own pressure does to it through its
 	 * open sides; what is wanting of its volume, as what is to flow in; and, six to a particle, what turns what is done to
 	 * it through its sides into its change of speed.
@@ -1012,6 +1019,9 @@ private:
 	TArray<float> PressShuts;
 	/** In a step: where each has moved to, before what is crowded is parted. */
 	TArray<FVector3f> Moved;
+	/** In a step: where each particle lies before crowded particles are parted, and its speed less the mean speed of its neighbours (cm/s). Spreads computes from both how much of that speed the particle loses. */
+	TArray<FVector3f> Unparted;
+	TArray<FVector3f> PastNear;
 	TArray<float> Lambda;
 	TArray<float> Crowded;
 	/** Per particle: how far it is from what is solid, going through the liquid from particle to particle, and which way that solid faces there. */

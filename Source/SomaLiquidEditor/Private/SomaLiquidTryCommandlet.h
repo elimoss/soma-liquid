@@ -15,9 +15,10 @@ struct FSomaOrbStruck;
 /**
  * The plugin tried by itself, in an empty world without a game, and without a renderer or with one (FSomaLiquidStage): every liquid there is, a pour on a floor, an orb against a box and against a body, a pool that is
  * dripped into, a skeletal mesh that is wetted and dried, one that is drawn by masked materials alone, a spout and a drain, a pool and a spout with nothing set, a landscape, that what is pushed is what the liquid is at,
- * what falls into a deep pool, is shot into it or bursts out of it, what a metal is drawn in, an upright pool of a gel that something comes out of, and what cold does to pools and to loose liquid.
+ * what falls into a deep pool, is shot into it or bursts out of it, what a metal is drawn in, an upright pool of a gel that something comes out of, what cold does to pools and to loose liquid, and what a pull does with
+ * liquid that it holds and with liquid that it only draws.
  *
- *   -run=SomaLiquidTry [-Only=Cold or Splashes] (what cold does alone, or what is struck out of a pool, in a minute) [-Set=name=value,name=value] (console variables)
+ *   -run=SomaLiquidTry [-Only=Cold, Splashes, Pulls or Materials] (what cold does alone, what is struck out of a pool, or what a pull does, in a minute; or whether the materials read the numbers that they are to, in seconds) [-Set=name=value,name=value] (console variables)
  *
  * Each finding is a line in the log (LogSomaLiquidTest), the last line says how many were right, and it ends with 0 if all were. Tools/try.py runs it.
  */

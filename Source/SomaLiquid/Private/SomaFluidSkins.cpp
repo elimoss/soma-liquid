@@ -329,17 +329,19 @@ bool FSomaFluidDrawnReader::Keeps(TConstArrayView<FVector3f> At, const TArray<ui
 class FSomaFluidPlaces
 {
 public:
-	FSomaFluidPlaces(const FSomaFluidSkin& InSkin, const FSomaFluidPose* InPose, const FSomaFluidSkinRest& InMade)
+	/** Num: how many vertices it has, for one that hasn't been learnt yet. */
+	FSomaFluidPlaces(const FSomaFluidSkin& InSkin, const FSomaFluidPose* InPose, const FSomaFluidSkinRest& InMade, int32 Num = 0)
 		: Skin(InSkin), Pose(InPose), Made(InMade)
 	{
+		const int32 NumVerts = Skin.NumVerts > 0 ? Skin.NumVerts : Num;
 		const FSomaFluidSkinFrame* Frame = Pose && !Skin.bOwn && Pose->Skin.IsValid() ? &Pose->Skin : nullptr;
-		if (Frame && Frame->Positions.Num() == Skin.NumVerts)
+		if (Frame && Frame->Positions.Num() == NumVerts)
 		{
 			At = Frame->Positions.GetData();
 			Tangents = Frame->Tangents.GetData();
 		}
-		const int32 Shares = Skin.NumVerts * Made.NumInfluences;
-		bMoved = Pose && Pose->Moves.Num() > 0 && Shares > 0 && Made.At.Num() == Skin.NumVerts && Made.Movers.Num() >= Shares && Made.Weights.Num() >= Shares;
+		const int32 Shares = NumVerts * Made.NumInfluences;
+		bMoved = Pose && Pose->Moves.Num() > 0 && Shares > 0 && Made.At.Num() == NumVerts && Made.Movers.Num() >= Shares && Made.Weights.Num() >= Shares;
 		if (At && Pose->Takes.Num() > 0)
 		{
 			bTaken = bMoved && Pose->Takes.Num() == Pose->Moves.Num();
@@ -1074,19 +1076,22 @@ void FSomaFluidSkin::Learns(float Apart, float Close)
 bool FSomaFluidSkin::Vertices(const FSomaFluidPose& In, TArray<FVector3f>& Out, const TArray<int32>* Which) const
 {
 	Out.Reset();
-	const FSomaFluidPlaces Its(*this, &In, bOwn || In.Takes.Num() > 0 ? Made() : FSomaFluidSkinRest());
+	const FSomaFluidSkinRest Rest = bOwn || In.Takes.Num() > 0 ? Made() : FSomaFluidSkinRest();
+	// (One that no drop has come near isn't learnt yet, and has as many as it is made with: TakesLast has looked.)
+	const int32 Num = NumVerts > 0 ? NumVerts : Rest.At.Num();
+	const FSomaFluidPlaces Its(*this, &In, Rest, Num);
 	if (!Its.IsKnown())
 	{
 		return false;
 	}
-	Out.SetNumUninitialized(NumVerts);
+	Out.SetNumUninitialized(Num);
 	if (Which)
 	{
 		// (only those: the rest of Out says nothing)
 		ParallelFor(TEXT("SomaFluidVertices"), Which->Num(), 2048, [&Its, &Out, Which](int32 n) { Out[(*Which)[n]] = Its.Vertex((*Which)[n]); });
 		return true;
 	}
-	ParallelFor(TEXT("SomaFluidVertices"), NumVerts, 2048, [&Its, &Out](int32 v) { Out[v] = Its.Vertex(v); });
+	ParallelFor(TEXT("SomaFluidVertices"), Num, 2048, [&Its, &Out](int32 v) { Out[v] = Its.Vertex(v); });
 	return true;
 }
 
@@ -1131,7 +1136,7 @@ void FSomaFluidSkin::Lays(FSomaFluidPose& In, const FSomaFluidSkinRest& By, int3
 	}
 }
 
-bool FSomaFluidSkin::VerticesNow(const FVector& Origin, TArray<FVector3f>& Out)
+bool FSomaFluidSkin::VerticesNow(const FVector& Origin, TArray<FVector3f>& Out, bool bWaits)
 {
 	Out.Reset();
 	MovedBy.Reset();
@@ -1144,6 +1149,14 @@ bool FSomaFluidSkin::VerticesNow(const FVector& Origin, TArray<FVector3f>& Out)
 	MovedTo = FMatrix44f(Space.ToMatrixWithScale());
 	// (it may never have been learnt: how many there are is told by what works them out)
 	const TSharedPtr<ISomaFluidSkinSource, ESPMode::ThreadSafe> Works = Source();
+	if (FSomaFluidPose Is; !bWaits && !bOwn && Works.IsValid() && Works->GetMoves(*Mesh, Is.Moves))
+	{
+		Is.Space = MovedTo;
+		if (TakesLast(Is) && Vertices(Is, Out))
+		{
+			return true;
+		}
+	}
 	FSomaFluidSkinFrame Frame;
 	const bool bBuilt = !bOwn && Works.IsValid() && Works->Build(*Mesh, Frame);
 	if (bOwn)
@@ -1214,16 +1227,16 @@ float FSomaFluidSkin::LowestNow(const FVector& Origin)
 	return Lowest;
 }
 
-bool FSomaFluidSkin::VerticesTaken(const FVector& Origin, TArray<FVector3f>& Out, const TArray<int32>* Which) const
+bool FSomaFluidSkin::VerticesTaken(const FVector& Origin, TArray<FVector3f>& Out, const TArray<int32>* Which, int32 WhichOf) const
 {
 	FSomaFluidPose Is;
-	if (bOwn || NumVerts == 0 || !Mesh.IsValid() || !SpaceOf.IsValid())
+	if (bOwn || !Mesh.IsValid() || !SpaceOf.IsValid())
 	{
 		return false;
 	}
 	Begins();
 	Stands(Origin, Is);
-	return TakesLast(Is) && Vertices(Is, Out, Which);
+	return TakesLast(Is) && Vertices(Is, Out, Is.Skin.Positions.Num() == WhichOf ? Which : nullptr);
 }
 
 void FSomaFluidSkin::Forgets()

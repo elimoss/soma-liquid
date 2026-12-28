@@ -32,7 +32,7 @@ FOR = {'darwin': 'Mac', 'win32': 'Win64'}.get(sys.platform, 'Linux')
 USUAL = {'Mac': '/Users/Shared/Epic Games/UE_5.8', 'Win64': r'C:\Program Files\Epic Games\UE_5.8', 'Linux': '/opt/unreal/UE_5.8'}[FOR]
 PARTS = ('Config', 'Content', 'Shaders', 'Source')
 # The scenes, and how large each is drawn: README.md shows two of them at the page's whole width (title and kinds), and the others at half of it.
-SCENES = {'honey': '1280x704', 'kinds': '1600x896', 'splash': '1280x704', 'ice': '1280x704', 'melt': '1280x704', 'upright': '1280x704', 'title': '2016x616', 'column': '1600x880', 'tube': '1600x880'}
+SCENES = {'honey': '1280x704', 'kinds': '1600x896', 'splash': '1280x704', 'ice': '1280x704', 'melt': '1280x704', 'upright': '1280x704', 'title': '2016x616', 'column': '1600x880', 'tube': '1600x880', 'coat': '1024x1280'}
 
 
 def put(path, text):

@@ -46,6 +46,22 @@ namespace SomaFluidTextbook
 			Solids.Sort(Sim.Reach());
 		}
 
+		/**
+		 * A tank open at the top: a floor whose upper side is the plane z = 0, and four walls of the height High round a square of twice HalfWide. Floor and walls are 10 cm thick, because a particle that a
+		 * splash throws more than half way through a thinner one is pushed out on its far side, and a check that counts the particles in the tank then fails for a splash and not for what it is about.
+		 */
+		void Tank(float HalfWide, float High)
+		{
+			constexpr float Half = 5.f;
+			const float Round = HalfWide + 2.f * Half;
+			Box(FVector3f(0.f, 0.f, -Half), FVector3f(Round, Round, Half));
+			for (const float Side : { -1.f, 1.f })
+			{
+				Box(FVector3f(Side * (HalfWide + Half), 0.f, 0.5f * High - 2.f), FVector3f(Half, Round, 0.5f * High + 2.f));
+				Box(FVector3f(0.f, Side * (HalfWide + Half), 0.5f * High - 2.f), FVector3f(Round, Half, 0.5f * High + 2.f));
+			}
+		}
+
 		/** One more particle about a place, so much of its own width off it at the most. */
 		void Put(const FVector3f& Where, const FVector3f& Going, float Shake)
 		{
@@ -73,12 +89,12 @@ namespace SomaFluidTextbook
 			}
 		}
 
-		/** So many frames of a game at sixty a second. */
-		void Go(int32 Frames)
+		/** So many frames of a game, at sixty a second or as many as said. */
+		void Go(int32 Frames, float FramesASecond = 60.f)
 		{
 			for (; Frames > 0; --Frames)
 			{
-				Sim.Step(1.f / 60.f, Solids);
+				Sim.Step(1.f / FramesASecond, Solids);
 				Sim.Shape();
 			}
 		}
@@ -118,12 +134,7 @@ namespace SomaFluidTextbook
 	{
 		constexpr float W = 6.f;
 		FScene Is(Spacing, Thick, Viscosity, Coheres);
-		Is.Box(FVector3f(0.f, 0.f, -1.f), FVector3f(9.f, 9.f, 1.f));
-		for (const float Side : { -1.f, 1.f })
-		{
-			Is.Box(FVector3f(Side * (W + 1.f), 0.f, 5.f), FVector3f(1.f, 9.f, 9.f));
-			Is.Box(FVector3f(0.f, Side * (W + 1.f), 5.f), FVector3f(9.f, 1.f, 9.f));
-		}
+		Is.Tank(W, 14.f);
 		Is.Fill(FVector3f(0.5f * Spacing - W, 0.5f * Spacing - W, 0.5f * Spacing), FVector3f(W - 0.45f * Spacing, W - 0.45f * Spacing, Deep), 0.1f, [](const FVector3f&) { return true; });
 		const int32 Had = Is.Sim.Num();
 		Is.Go(FMath::RoundToInt32((Seconds - 1.0) * 60.0));
@@ -139,6 +150,86 @@ namespace SomaFluidTextbook
 		On.Finds(Flows < Most && Is.Sim.Fastest < 30.0 * Most, FString::Printf(TEXT("%s in a box, %d particles of %.0f mm, is at rest after %.0f s: in the last of them no part of it went further than %.3f cm (may be %.2f; its particles tremble at %.3f cm/s on the whole, the fastest at %.2f)"),
 			What, Had, 10.f * Spacing, Seconds, Flows, Most, Is.MeanSpeed(), Is.Sim.Fastest));
 		On.Finds(Inside == Had && FMath::Abs(Stands - 1.0) < 0.08, FString::Printf(TEXT("and stands %.3f times as deep as there is of it, all of it in the box (%d of %d)"), Stands, Inside, Had));
+	}
+
+	/**
+	 * Checks that water in a tank is calm: over the last Over of so many Seconds the speed of its particles (root of the mean square, cm/s) has to be less than Most, with one step in each frame. bStirs: for the
+	 * first second a stream of 0.8 litres a second falls into the tank. Water that is left alone from the start can stay calm with a solver that doesn't bring it to rest again once something has stirred it.
+	 * Returns how deep the water stands, divided by how deep it would stand if nothing pressed it together.
+	 */
+	double Calms(FSomaLiquidStage& On, const TCHAR* What, float Spacing, float HalfWide, float Deep, bool bStirs, float FramesASecond, double Seconds, double Over, double Most)
+	{
+		constexpr float Flow = 800.f, Speed = 300.f, Wide = 1.5f;
+		FScene Is(Spacing, 0.f, 0.01f, 0.16f);
+		// (as USomaFluidComponent has it: with 0 a few drops that are quick have all of it take a second step, and that calms it)
+		Is.Sim.MayBeQuick = 0.005f;
+		Is.Tank(HalfWide, 60.f);
+		// (and as far off as a quick particle can go in a step, or drops of the stream go through the walls)
+		Is.Solids.Sort(Is.Sim.Reach(), Is.Sim.LongestHop());
+		Is.Fill(FVector3f(0.5f * Spacing - HalfWide, 0.5f * Spacing - HalfWide, 0.5f * Spacing), FVector3f(HalfWide - 0.45f * Spacing, HalfWide - 0.45f * Spacing, Deep), 0.1f, [](const FVector3f&) { return true; });
+		const int32 Second = FMath::RoundToInt32(FramesASecond), Frames = FMath::RoundToInt32(Seconds * FramesASecond), Last = FMath::RoundToInt32(Over * FramesASecond);
+		float Owed = 0.f;
+		double Square = 0.0, High = 0.0;
+		int32 Steps = 0;
+		for (int32 n = 0; n < Frames; ++n)
+		{
+			if (bStirs && n < Second)
+			{
+				for (Owed += Flow / (FramesASecond * Is.Sim.Volume()); Owed >= 1.f; Owed -= 1.f)
+				{
+					Is.Put(FVector3f(Is.Rand.FRandRange(-Wide, Wide), Is.Rand.FRandRange(-Wide, Wide), Deep + 15.f - Is.Rand.FRand() * Speed / FramesASecond), FVector3f(0.f, 0.f, -Speed), 0.f);
+				}
+			}
+			Is.Go(1, FramesASecond);
+			if (n >= Frames - Last)
+			{
+				Steps = FMath::Max(Steps, Is.Sim.LastSteps);
+				for (int32 i = 0; i < Is.Sim.Num(); ++i)
+				{
+					Square += Is.Sim.Going[i].SizeSquared();
+					High += Is.Sim.At[i].Z;
+				}
+			}
+		}
+		int32 Inside = 0;
+		for (const FVector3f& Each : Is.Sim.At)
+		{
+			Inside += FMath::Abs(Each.X) < HalfWide && FMath::Abs(Each.Y) < HalfWide && Each.Z > 0.f;
+		}
+		const int32 Num = Is.Sim.Num();
+		const double Goes = FMath::Sqrt(Square / (double(Num) * Last)), Has = Num * double(Is.Sim.Volume()) / (4.0 * HalfWide * HalfWide);
+		On.Finds(Goes < Most && Inside == Num && Steps == 1, FString::Printf(TEXT("%s, %.0f cm deep in particles of %.0f mm, at %.0f frames a second with one step in each: in the last %.0f of %.0f s its particles go at %.2f cm/s on average (may be %.1f; %d of %d are in the tank, steps in a frame: %d)"),
+			What, Has, 10.f * Spacing, FramesASecond, Over, Seconds, Goes, Most, Inside, Num, Steps));
+		return 2.0 * High / (double(Num) * Last) / Has;
+	}
+
+	/** How many steps a frame takes: as many as slow liquid's, unless more than a few particles are quick, or one is so quick that it could pass through something thin (FSomaFluidSolver::MayBeQuick). */
+	void Steps(FSomaLiquidStage& On)
+	{
+		constexpr float Spacing = 0.8f, W = 8.f;
+		FScene Is(Spacing, 0.f, 0.01f, 0.16f);
+		Is.Tank(W, 14.f);
+		Is.Fill(FVector3f(0.5f * Spacing - W, 0.5f * Spacing - W, 0.5f * Spacing), FVector3f(W - 0.45f * Spacing, W - 0.45f * Spacing, 6.f), 0.1f, [](const FVector3f&) { return true; });
+		// (so many of those that have others all round them go so fast, in water that has had half a second to lie still)
+		const auto With = [&Is](float MayBe, int32 Quick, float Speed)
+		{
+			Is.Go(30);
+			for (int32 i = 0; i < Is.Sim.Num() && Quick > 0; ++i)
+			{
+				if (Is.Sim.Neighbours[i] >= 8)
+				{
+					Is.Sim.Going[i] = FVector3f(0.f, 0.f, -Speed);
+					--Quick;
+				}
+			}
+			Is.Sim.MayBeQuick = MayBe;
+			Is.Go(1);
+			return Is.Sim.LastSteps;
+		};
+		// (300 cm/s is 6 widths in a frame, of which 4 are too many for a step; 1300 is 27, and something thin is felt over 24)
+		const int32 Num = Is.Sim.Num(), Slow = With(0.f, 0, 0.f), One = With(0.f, 1, 300.f), Few = With(0.005f, Num / 250, 300.f), Many = With(0.005f, Num / 150, 300.f), Far = With(0.005f, 1, 1300.f);
+		On.Finds(Slow == 1 && One == 2 && Few == Slow && Many == One && Far > One, FString::Printf(TEXT("of %d particles %d that go at 3 m/s ask for %d steps in a frame, and slow water for %d; %d for %d, one that goes at 13 m/s for %d, and where none may be quicker than the rest one at 3 m/s for %d"),
+			Num, Num / 250, Few, Slow, Num / 150, Many, Far, One));
 	}
 
 	/** How fast a coat runs down an upright wall on the whole, of what the formula says. */
@@ -364,6 +455,11 @@ int32 USomaFluidTextbookCommandlet::Main(const FString& Params)
 	FSomaLiquidStage On(TEXT("SomaFluidTextbookWorld"));
 	Rests(On, TEXT("honey"), 0.4f, 1.f, 100.f, 0.55f, 2.4f, 5.0, 0.1);
 	Rests(On, TEXT("water"), 0.5f, 0.f, 0.01f, 0.16f, 2.9f, 14.0, 0.25);
+	const double Stands = Calms(On, TEXT("water that a stream has stirred"), 1.f, 6.f, 12.f, true, 40.f, 5.0, 1.0, 3.0);
+	On.Finds(FMath::Abs(Stands - 1.0) < 0.08, FString::Printf(TEXT("and stands %.3f times as deep as there is of it"), Stands));
+	// (2.8 cm/s at the most in 40 fillings of this shaft, and 3.9 at the least where FindAirWays counted the directions that the walls close as well)
+	Calms(On, TEXT("water in a shaft two particles wide"), 0.5f, 0.5f, 6.f, false, 60.f, 12.0, 10.0, 3.3);
+	Steps(On);
 	Coat(On, 0.2f, 0.6f, 200.f);
 	Tension(On, 0.2f, 60.0);
 	Splat(On, 0.3f, 10.f);

@@ -98,6 +98,7 @@ BEGIN_SHADER_PARAMETER_STRUCT(FSomaFluidParameters, )
 	SHADER_PARAMETER_UAV(RWStructuredBuffer<uint>, NearNum)
 	SHADER_PARAMETER_UAV(RWStructuredBuffer<float>, NearReach)
 	SHADER_PARAMETER_UAV(RWStructuredBuffer<uint>, NearWays)
+	SHADER_PARAMETER_UAV(RWStructuredBuffer<float2>, AirWays)
 	SHADER_PARAMETER_UAV(RWStructuredBuffer<float4>, NextFrom)
 	SHADER_PARAMETER_UAV(RWStructuredBuffer<float4>, NextTo)
 	SHADER_PARAMETER_UAV(RWStructuredBuffer<float2>, Crowding)
@@ -265,6 +266,7 @@ SOMA_FLUID_PASS(NearMost);
 SOMA_FLUID_PASS(NearBoth);
 SOMA_FLUID_PASS(Sum);
 SOMA_FLUID_PASS(Middles);
+SOMA_FLUID_PASS(AirWays);
 SOMA_FLUID_PASS(SetOut);
 SOMA_FLUID_PASS(Strands);
 SOMA_FLUID_PASS(PressAsk);
@@ -311,7 +313,7 @@ namespace ESomaFluidArray
 {
 	enum Type : int32
 	{
-		AtNow, Going, Sheared, Carried, CarriedOn, TouchFaces, TouchGoing, TouchPart, WasGoing, Evened, LeftOver, LeftDoes, WayNow, WayDoes, Near, NearNum, NearReach, NearWays,
+		AtNow, Going, Sheared, Carried, CarriedOn, TouchFaces, TouchGoing, TouchPart, WasGoing, Evened, LeftOver, LeftDoes, WayNow, WayDoes, Near, NearNum, NearReach, NearWays, AirWays,
 		NextA, NextB, Crowding, BucketCount, BucketStart, BucketSlot, BucketList, BucketAt, ScanA, ScanB, ScanC, ScanD, Partial, Rounds,
 		AlsoFaces, AlsoGoing, WallShares, PressHas, PressDrive, PressSet, PressLeft, PressWays, PressMakes, Mended, HoldBack, PressWith, HoldWith, MovedTo, WaysRound, Lost, LeansA, LeansB, PushSums, Ran, Strands, StrandsNow, Middles, Num
 	};
@@ -779,6 +781,7 @@ public:
 		{
 			Go<FSomaFluidMiddlesCS>(By, Particles(), { Middles });
 		}
+		Go<FSomaFluidAirWaysCS>(By, Particles(), { AirWays });
 		Go<FSomaFluidSetOutCS>(Sets, Particles(), { WallShares, WasGoing, Evened, PressSet, PressHas, PressDrive, PressWith, StrandsNow });
 		if (By.bStrands != 0)
 		{
@@ -824,7 +827,7 @@ public:
 		Comes(Which, 13);
 		Moves.NextFrom = Array(NextB);
 		Moves.NextTo = Array(NextA);
-		Go<FSomaFluidSpreadCS>(Moves, Particles(), { NextA, TouchFaces, AlsoFaces });
+		Go<FSomaFluidSpreadCS>(Moves, Particles(), { NextA, TouchFaces, AlsoFaces, MovedTo });
 		Comes(Which, 14);
 		Moves.NextFrom = Array(NextA);
 		Go<FSomaFluidWentCS>(Moves, Particles(), { Going, Carried, AtNow, Ran, Strands, Lost });
@@ -1342,6 +1345,7 @@ public:
 		Own(NearNum, TEXT("SomaFluid.NearNum"), 4, Count);
 		Own(NearReach, TEXT("SomaFluid.NearReach"), 4, Count);
 		Own(NearWays, TEXT("SomaFluid.NearWays"), 4, Count);
+		Own(AirWays, TEXT("SomaFluid.AirWays"), 8, Count);
 		Own(NextA, TEXT("SomaFluid.NextA"), 16, Count);
 		Own(NextB, TEXT("SomaFluid.NextB"), 16, Count);
 		Own(Crowding, TEXT("SomaFluid.Crowding"), 8, Count, Liquid.Crowding.GetData());
@@ -1528,6 +1532,7 @@ public:
 		All.NearNum = Array(NearNum);
 		All.NearReach = Array(NearReach);
 		All.NearWays = Array(NearWays);
+		All.AirWays = Array(AirWays);
 		All.Crowding = Array(Crowding);
 		All.BucketCount = Array(BucketCount);
 		All.BucketStart = Array(BucketStart);

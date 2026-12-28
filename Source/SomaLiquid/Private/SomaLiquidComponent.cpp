@@ -131,14 +131,20 @@ void USomaLiquidComponent::TendBodies(double Dt)
 		const FVector At = Comp->Bounds.Origin, Half = Comp->Bounds.BoxExtent;
 		// (what is quick is through all of it between one frame and the next, and was in it on the way: it covers what it went through, for this frame)
 		const double Level = Middle.Z + HeightAt(U, V), Low = At.Z - Half.Z, Top = At.Z + Half.Z, Came = Comp->GetComponentVelocity().Z * Dt;
-		if (FMath::Min(Low, Low - Came) > Level || Top < LowestIn() || IsOnIce(U, V, At.Z))
+		if (Top < LowestIn() || IsOnIce(U, V, At.Z))
 		{
 			continue;
 		}
 		const double Round = 0.5 * (Half.X + Half.Y);
-		if (FMath::Max(Top, Top - Came) > Level)
+		// Whether the surface goes through it is asked of the surface at rest, as it is of whatever the pool is told of (TendGoes). Asked of the surface as it stands, a thick liquid followed whoever was lifted out of it slowly: drawn up after them it
+		// had them in it once more, and was drawn up further as they left that as well.
+		const double Rests = Middle.Z + RestsAt(U, V), Lowest = FMath::Min(Low, Low - Came), Highest = FMath::Max(Top, Top - Came);
+		if (Lowest <= Rests && Highest > Rests)
 		{
-			Covers(U, V, Round);
+			// (An upright capsule has round ends, which the surface cuts ever smaller as they come out: so what is drawn up after it comes up little by little, and not all in one frame.)
+			const double Straight = Half.Z - Round, Beyond = FMath::Max3(Lowest + Half.Z - Straight - Rests, Rests - Highest + Half.Z - Straight, 0.0);
+			const bool bRoundEnds = Straight > -0.5 && FMath::IsNearlyEqual(Half.X, Half.Y, 0.5) && Comp->GetCollisionShape().IsCapsule();
+			Covers(U, V, bRoundEnds ? FMath::Sqrt(FMath::Max(Round * Round - Beyond * Beyond, 0.0)) : Round);
 		}
 		// (and what of somebody is under it is wet with it: the world's loose liquid shows that, on whatever it lies on)
 		if (Each.bPawn && Low <= Level && bWets && Told.bLeavesFilm && Which() != ESomaLiquidPreset::ByThickness)
@@ -425,13 +431,14 @@ double USomaLiquidComponent::HeightAt(double U, double V) const
 
 double USomaLiquidComponent::SurfaceAt(double U, double V) const
 {
-	const double Lies = SlopeX * U + SlopeY * V;
-	const bool bWaves = !bStill && High.Num() == NumX * NumY, bEdge = Edge.Num() == NumX * NumY;
-	if (!bReady || NumX < 2 || NumY < 2 || (!bWaves && !bEdge))
-	{
-		return Lies;
-	}
-	return Lies + (bWaves ? Between(High, U, V) : 0.0) + (bEdge ? Between(Edge, U, V) : 0.0);
+	const bool bWaves = bReady && NumX > 1 && NumY > 1 && !bStill && High.Num() == NumX * NumY;
+	return RestsAt(U, V) + (bWaves ? Between(High, U, V) : 0.0);
+}
+
+double USomaLiquidComponent::RestsAt(double U, double V) const
+{
+	const bool bEdge = bReady && NumX > 1 && NumY > 1 && Edge.Num() == NumX * NumY;
+	return SlopeX * U + SlopeY * V + (bEdge ? Between(Edge, U, V) : 0.0);
 }
 
 double USomaLiquidComponent::Between(const TArray<float>& Of, double U, double V) const
@@ -1176,6 +1183,15 @@ void USomaLiquidComponent::TickComponent(float DeltaTime, ELevelTick TickType, F
 	{
 		DrawEdge();
 		bDrawnStill = false;
+	}
+	if (CoatLook != LookStamp)
+	{
+		// (A coat with a thickness is laid out over a mesh in a second or two, on threads beside the game. So the world's loose liquid hears of one that leaves such a coat now, and not only when somebody is in it.)
+		CoatLook = LookStamp;
+		if (bTold && Told.bLeavesFilm && Told.Look.CoatThick > 0.f)
+		{
+			LooseKindIn(USomaFluidComponent::Of(this, true));
+		}
 	}
 	Place();
 	const double Dt = FMath::Min(double(DeltaTime), 0.1), Now = World->GetTimeSeconds();

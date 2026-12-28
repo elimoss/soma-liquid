@@ -1,20 +1,25 @@
 #include "SomaLiquidLab.h"
 
+#include "Animation/AnimationAsset.h"
 #include "AssetCompilingManager.h"
 #include "Camera/CameraActor.h"
 #include "Camera/CameraComponent.h"
+#include "Components/CapsuleComponent.h"
 #include "Components/DirectionalLightComponent.h"
+#include "Components/SkeletalMeshComponent.h"
 #include "Components/SkyLightComponent.h"
 #include "Components/StaticMeshComponent.h"
 #include "EngineUtils.h"
 #include "Engine/DirectionalLight.h"
 #include "Engine/Engine.h"
 #include "Engine/GameViewportClient.h"
+#include "Engine/SkeletalMesh.h"
 #include "Engine/SkyLight.h"
 #include "Engine/StaticMesh.h"
 #include "Engine/StaticMeshActor.h"
 #include "Engine/TextureCube.h"
 #include "Engine/World.h"
+#include "GameFramework/Character.h"
 #include "GameFramework/PlayerController.h"
 #include "HAL/IConsoleManager.h"
 #include "HAL/PlatformMisc.h"
@@ -488,6 +493,41 @@ void ASomaLiquidLab::Streams()
 	Lasts = 5.0;
 }
 
+void ASomaLiquidLab::Coat()
+{
+	// A character with the mesh of Unreal's own mannequin is dipped into a basin of glue up to the chest and lifted out again. The pool wets the character, as it does any pawn that is in it, and the glue stays on the mesh with a thickness and runs down it
+	// (FSomaLiquidLook::CoatThick). No particle takes part in that. The coat is laid out over the mesh in the seconds before the first picture, since the pool tells USomaFluidComponent of its liquid in its first frame.
+	USomaFluidComponent::Of(this);
+	constexpr double Level = 122.0, Over = Level + 24.0, Dip = 136.0, Half = 92.0;
+	Basin(ESomaLiquidPreset::Glue, FVector2D(64.0, 64.0), Level, 118.0);
+	const FString From = TEXT("/Engine/Tutorial/SubEditors/TutorialAssets/Character/");
+	USkeletalMesh* const Mesh = LoadObject<USkeletalMesh>(nullptr, *(From + TEXT("TutorialTPP.TutorialTPP")));
+	FActorSpawnParameters How;
+	How.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
+	ACharacter* const Body = GetWorld()->SpawnActor<ACharacter>(FVector(0.0, 0.0, Over + Half), FRotator(0.0, 180.0, 0.0), How);
+	if (!Mesh || !Body)
+	{
+		UE_LOG(LogSomaLiquidLab, Error, TEXT("this Unreal has no mannequin to put into the glue (TutorialTPP)"));
+		return;
+	}
+	Body->GetCapsuleComponent()->SetCapsuleSize(34.f, float(Half));
+	USkeletalMeshComponent* const Skin = Body->GetMesh();
+	Skin->SetSkeletalMesh(Mesh);
+	Skin->SetRelativeLocationAndRotation(FVector(0.0, 0.0, -Half), FRotator(0.0, -90.0, 0.0));
+	if (UAnimationAsset* const Idle = LoadObject<UAnimationAsset>(nullptr, *(From + TEXT("Tutorial_Idle.Tutorial_Idle"))))
+	{
+		Skin->PlayAnimation(Idle, true);
+	}
+	// (nobody controls the character, so its movement component leaves it where this puts it)
+	Always = [this, Body](double)
+	{
+		Body->SetActorLocation(FVector(0.0, 0.0, Over + Half - Dip * (FMath::SmoothStep(0.1, 1.5, Now) - FMath::SmoothStep(1.9, 3.7, Now))));
+	};
+	Seen(FVector(-560.0, -170.0, 262.0), FVector(0.0, 0.0, 226.0), 196.0);
+	Before = 4.0;
+	Lasts = 8.0;
+}
+
 void ASomaLiquidLab::Title()
 {
 	// "soma-liquid" in letters of honey, all of it one particle simulation. A pull along the strokes of each letter (FSomaFluidPull) holds the letter's liquid in shape. The letters fall into a basin of the same liquid, go under, come up and
@@ -954,7 +994,8 @@ void ASomaLiquidLab::StartPlay()
 	const TPair<const TCHAR*, void (ASomaLiquidLab::*)()> Scenes[] = {
 		{ TEXT("honey"), &ASomaLiquidLab::Honey }, { TEXT("kinds"), &ASomaLiquidLab::Kinds }, { TEXT("splash"), &ASomaLiquidLab::Splash },
 		{ TEXT("ice"), &ASomaLiquidLab::Ice }, { TEXT("melt"), &ASomaLiquidLab::Melt }, { TEXT("upright"), &ASomaLiquidLab::Upright }, { TEXT("title"), &ASomaLiquidLab::Title },
-		{ TEXT("column"), &ASomaLiquidLab::Column }, { TEXT("tube"), &ASomaLiquidLab::Tube }, { TEXT("pillar"), &ASomaLiquidLab::Pillar }, { TEXT("streams"), &ASomaLiquidLab::Streams } };
+		{ TEXT("column"), &ASomaLiquidLab::Column }, { TEXT("tube"), &ASomaLiquidLab::Tube }, { TEXT("pillar"), &ASomaLiquidLab::Pillar }, { TEXT("streams"), &ASomaLiquidLab::Streams },
+		{ TEXT("coat"), &ASomaLiquidLab::Coat } };
 	for (const auto& Is : Scenes)
 	{
 		if (Scene.Equals(Is.Key, ESearchCase::IgnoreCase))

@@ -180,6 +180,8 @@ The pressure discretisation between pairs of particles is based on [He et al. (2
 
 The solver limits the length of a substep so that a particle moves at most four particle spacings. Isolated particles are exempt, and up to 0.5% of all particles may move up to 24 particle spacings (`MayBeQuick`, experimental), because a few fast drops would otherwise double the number of substeps for the whole liquid. If a frame requires more than `MostSteps` substeps, the simulation advances by less than the frame time and the liquid moves in slow motion.
 
+The solver corrects particle positions at the end of a substep, separately from the velocities. In deep liquid it reduces the velocity of a particle by the displacement that the corrections have reversed, and it limits the displacement of a particle relative to its neighbours to one interaction radius per substep. Without these two steps, a water tank with a depth of 10 cm (particle spacing: 6.3 mm) does not come to rest at one substep per frame and 60 frames per second.
+
 The compute shaders and the CPU solver implement the same algorithm. The CPU solver also runs in processes without rendering, such as dedicated servers.
 
 The solver excludes liquid at rest from the simulation, and the liquid remains visible. The simulation of the liquid resumes when a character, a moving object or other liquid approaches.
@@ -219,7 +221,7 @@ The solver buffers occupied up to 44 MB of GPU memory with 15,000 particles. The
 - Strands with a diameter below about two particle spacings break into drops. Films thinner than about one third of the spacing become part of the wet-surface texture and stop flowing.
 - Pools have no volume. Currents, overflow, a changing water level and buoyancy are not simulated.
 - The preset `Water` has one quarter of the surface tension of real water, and small ripples decay faster than in reality.
-- Particle liquid with a low viscosity may not come to rest if the liquid is deeper than about 9 cm, with a particle spacing of 6 mm and one substep per frame at 60 frames per second. The simulation then continues at full cost. Two substeps per frame (`soma.FluidStepRate 120`) or a pool (`USomaLiquidComponent`) avoid the problem.
+- Particle liquid with a low viscosity may not come to rest if g · depth · (substep length)² / (particle spacing)² exceeds about 25. With a particle spacing of 6 mm and one substep per frame, this value corresponds to a depth of about 33 cm at 60 frames per second and 15 cm at 40 frames per second. The simulation then continues at full cost. A shorter substep (`soma.FluidStepRate 120`) or a pool (`USomaLiquidComponent`) avoids the problem.
 - A coat with a thickness (`CoatThick`) opens along hard edges of a mesh, that is, where vertices at the same position have different normals.
 - Different liquids do not mix, and no material absorbs liquid.
 - The liquid surface casts no shadow.
@@ -232,8 +234,8 @@ The solver buffers occupied up to 44 MB of GPU memory with 15,000 particles. The
 
 | Unreal Engine | Platform | Passed checks |
 |---|---|---|
-| 5.8.4 | Linux | 291 of 291 |
-| 5.9.0 | Linux | 284 of 284, before the addition of seven checks for splashes |
+| 5.8.4 | Linux | 301 of 301 |
+| 5.9.0 | Linux | 301 of 301 |
 
 The commandlet `SomaFluidTextbook` compares the solver with analytical solutions and published formulas. Results of 25 December 2026 with Unreal Engine 5.8.4:
 

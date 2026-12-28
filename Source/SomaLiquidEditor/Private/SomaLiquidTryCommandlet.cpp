@@ -1,6 +1,7 @@
 #include "SomaLiquidTryCommandlet.h"
 
 #include "Animation/SkeletalMeshActor.h"
+#include "Components/CapsuleComponent.h"
 #include "Components/MeshComponent.h"
 #include "Components/SkeletalMeshComponent.h"
 #include "Components/StaticMeshComponent.h"
@@ -8,17 +9,21 @@
 #include "Engine/SkeletalMesh.h"
 #include "Engine/StaticMeshActor.h"
 #include "Engine/World.h"
+#include "GameFramework/Character.h"
 #include "HAL/IConsoleManager.h"
 #include "Landscape.h"
 #include "LandscapeHeightfieldCollisionComponent.h"
 #include "MaterialCachedData.h"
 #include "Materials/Material.h"
+#include "Materials/MaterialExpressionComponentMask.h"
+#include "Materials/MaterialExpressionCustom.h"
 #include "Materials/MaterialInstanceDynamic.h"
 #include "Materials/MaterialInterface.h"
 #include "Materials/MaterialParameterCollection.h"
 #include "PhysicsEngine/PhysicsAsset.h"
 #include "PhysicsEngine/SkeletalBodySetup.h"
 #include "SomaFluidComponent.h"
+#include "SomaFluidPull.h"
 #include "SomaFluidPushes.h"
 #include "SomaLiquidComponent.h"
 #include "SomaLiquidHall.h"
@@ -278,6 +283,153 @@ namespace SomaLiquidTry
 		On.Finds(bOne && One.NumPages() == 1 && One.Slots() == TArray<int32>({ 2, 3 }) && One.PageOf(3, true) == FVector4f(0.f, 0.f, 1.f, 1.f) && Off == 0 && Shown == 2 * 128 * 3,
 			FString::Printf(TEXT("what has a place of its own shares a page, and something small whose place is taken gets none: %d page, %d by %d, for %d of 3 materials, with %d of %d places wrong"), One.NumPages(), One.Size().X, One.Size().Y, One.Slots().Num(),
 				Off, Shown));
+	}
+
+	/** What liquids there are, that each has its materials, and that those read the numbers that they are to, which ones that an older -run=SomaLiquidLooks made may not. */
+	void Materials(FSomaLiquidStage& On)
+	{
+		int32 Named = 0, Dressed = 0, Presets = 0;
+		const UEnum* All = StaticEnum<ESomaLiquidPreset>();
+		for (int32 i = 0; i < All->NumEnums() - 1; ++i)
+		{
+			const ESomaLiquidPreset Which = ESomaLiquidPreset(All->GetValueByIndex(i));
+			if (Which == ESomaLiquidPreset::ByThickness || Which == ESomaLiquidPreset::Custom)
+			{
+				continue;
+			}
+			++Presets;
+			const FSomaLiquid Is = USomaLiquids::Preset(Which);
+			FSomaLiquid Same;
+			Named += USomaLiquids::PresetByName(All->GetNameStringByIndex(i), Same) && Same.Name == Is.Name && !Is.Name.IsNone();
+			Dressed += USomaLiquidMaterials::MakeMaterial(GetTransientPackage(), ESomaLiquidSurface::Loose, Is.Look) && USomaLiquidMaterials::MakeMaterial(GetTransientPackage(), ESomaLiquidSurface::Pool, Is.Look);
+		}
+		On.Finds(Presets >= 11 && Named == Presets && Dressed == Presets, FString::Printf(TEXT("%d liquids of the plugin's own: %d found by their names, %d with materials"), Presets, Named, Dressed));
+
+		// The metals can mirror the plugin's dark hall. (Each reads its numbers, as that collection of them is now. One that was made before there was a hall, and has come back with somebody's branch, looks right wherever the engine has mirrors.)
+		FString Blind;
+		const UMaterialParameterCollection* const Hall = USomaLiquidHall::Collection();
+		for (const TPair<const TCHAR*, ESomaLiquidSurface>& Each : { TPair<const TCHAR*, ESomaLiquidSurface>(TEXT("Metal"), ESomaLiquidSurface::Metal), TPair<const TCHAR*, ESomaLiquidSurface>(TEXT("MetalPool"), ESomaLiquidSurface::MetalPool),
+			TPair<const TCHAR*, ESomaLiquidSurface>(TEXT("WornMetal"), ESomaLiquidSurface::WornMetal) })
+		{
+			const UMaterialInterface* const Base = USomaLiquidMaterials::BaseMaterial(Each.Value);
+			if (!Hall || !Base || !Base->GetCachedExpressionData().ParameterCollectionInfos.ContainsByPredicate([Hall](const FMaterialParameterCollectionInfo& Reads) { return Reads.ParameterCollection == Hall && Reads.StateId == Hall->StateId; }))
+			{
+				Blind += FString::Printf(TEXT(" %s"), Each.Key);
+			}
+		}
+		On.Finds(Blind.IsEmpty(), Hall ? FString::Printf(TEXT("the metals can mirror a dark hall where the engine has no mirrors%s%s"), Blind.IsEmpty() ? TEXT("") : TEXT("; these can't, make them again (-run=SomaLiquidLooks -Only=...):"), *Blind)
+			: FString(TEXT("the numbers of the metals' dark hall are there (MPC_SomaLiquidHall)")));
+
+		// Several liquids drawn as one (Mixed, and TwinMixed in mirrors): their materials read each look out of a table, in which a number's place goes by its turn among the properties of FSomaLiquidLook. A new property moves all that come after it there, and a material
+		// that was made before reads others in their place and says nothing. (From 2026-12-26 to 2026-12-28 mirrors drew the sheen of such liquids by Gleam in place of SheenOwn.)
+		int32 Reads = 0;
+		FString Astray;
+		for (const ESomaLiquidSurface Each : { ESomaLiquidSurface::Mixed, ESomaLiquidSurface::TwinMixed })
+		{
+			TArray<const UMaterialExpressionCustom*> Nodes;
+			if (const UMaterialInterface* const Base = USomaLiquidMaterials::BaseMaterial(Each))
+			{
+				Base->GetMaterial()->GetAllExpressionsOfType(Nodes);
+			}
+			Astray += Nodes.IsEmpty() ? TEXT(" all of one that isn't there") : TEXT("");
+			for (const UMaterialExpressionCustom* const Node : Nodes)
+			{
+				for (const FCustomInput& Number : Node->Inputs)
+				{
+					// (a texel of the table is read by a node of its own, and a mask takes the number or the colour out of that)
+					const UMaterialExpressionComponentMask* const Mask = Cast<UMaterialExpressionComponentMask>(Number.Input.Expression);
+					const UMaterialExpressionCustom* const Loads = Mask ? Cast<UMaterialExpressionCustom>(Mask->Input.Expression) : nullptr;
+					if (int32 Texel = 0, Part = 0; Loads && USomaLiquidMaterials::PlaceOf(Number.InputName, Texel, Part))
+					{
+						const bool Takes[] = { bool(Mask->R), bool(Mask->G), bool(Mask->B), bool(Mask->A) };
+						++Reads;
+						Astray += Takes[Part] && Loads->Code.Contains(FString::Printf(TEXT("int3(%d,"), Texel)) ? FString() : FString::Printf(TEXT(" %s in %s"), *Number.InputName.ToString(), *Node->Material->GetName());
+					}
+				}
+			}
+		}
+		On.Finds(Reads > 0 && Astray.IsEmpty(), FString::Printf(TEXT("the materials of several liquids drawn as one read %d numbers of a look at their places in the table%s%s"), Reads, Astray.IsEmpty() ? TEXT("") : TEXT("; all but these, make them again (-run=SomaLiquidLooks):"), *Astray));
+	}
+
+	/** Water that a pull draws round a place in the air (FSomaFluidPull): held by it, and drawn by it but loose (bHolds). And whether a few quick drops ask for more steps (USomaFluidComponent::MayBeQuick). */
+	void Pulls(FSomaLiquidStage& On)
+	{
+		// (in a world of its own, for what lies about in the other)
+		FSomaLiquidStage In(TEXT("SomaLiquidPulls"));
+		In.Block(FVector(0.0, 0.0, -25.0), FVector(600.0, 600.0, 50.0));
+		USomaFluidComponent* Loose = USomaFluidComponent::Of(In.World);
+		Loose->ParticleSize = 0.8f;
+		const int32 Water = Loose->AddLiquidOf(USomaLiquids::Preset(ESomaLiquidPreset::Water));
+		constexpr float Wide = 6.f;
+		const FVector Up(0.0, 0.0, 100.0);
+		const FBox About(Up - FVector(20.0), Up + FVector(20.0));
+		FSomaFluidPull Pull;
+		FSomaFluidPull::FRod& Rod = Pull.Rods.AddDefaulted_GetRef();
+		Rod.A = Rod.B = FVector3f(Up);
+		Rod.WideA = Rod.WideB = Wide;
+		const int32 Number = Loose->AddPull(Pull);
+		Loose->Pour(Water, Up, FVector::ZeroVector, 4.f / 3.f * UE_PI * Wide * Wide * Wide);
+		const int32 Had = Loose->GetNumParticles();
+		const auto Everything = [](const FVector&) { return true; };
+		// How much of it is about the place still, and how far off that is on the whole.
+		const auto Stays = [&](double& OutOff)
+		{
+			FVector Sum(0.0);
+			int32 Num = 0;
+			Loose->ForEachIn(About, [&](const FVector& At, uint8) { Sum += At; ++Num; });
+			OutOff = FVector::Dist(Sum / FMath::Max(Num, 1), Up);
+			return Num;
+		};
+
+		// 1. Held: it stays, whatever would take loose liquid away.
+		In.Go(0.5);
+		const int32 Drain = Loose->AddDrain(Up, FVector(15.0));
+		Loose->DriesIn = 0.2f;
+		In.Go(0.5);
+		const int32 Cleared = Loose->ClearWhere(Water, Everything);
+		double Off = 0.0;
+		const int32 Held = Stays(Off);
+		const float Has = Loose->GetPulled(Number), All = Had * Loose->GetParticleVolume();
+		On.Finds(Held == Had && Loose->GetDrained() == 0 && Cleared == 0 && FMath::IsNearlyEqual(Has, All, 0.01f * All) && Off < 1.0,
+			FString::Printf(TEXT("what a pull holds in the air stays, in a drain, while all else dries up, and told to go (%d of %d particles, %d down the drain, %d cleared; it says %.0f cm3 of %.0f), %.1f cm off the place"),
+				Held, Had, Loose->GetDrained(), Cleared, Has, All, Off));
+
+		// 2. Drawn as hard by a pull that holds nothing: it stays there too, but the pull has none of it, and gives none.
+		Loose->RemoveDrain(Drain);
+		Loose->DriesIn = 0.f;
+		Pull.bHolds = false;
+		const bool bSet = Loose->SetPull(Number, Pull);
+		In.Go(0.5);
+		Loose->TakePulled(Number, 0.5f * All);
+		In.Go(0.5);
+		const int32 Drawn = Stays(Off);
+		FVector Middle(0.0);
+		On.Finds(bSet && Drawn == Had && Off < 1.0 && Loose->GetPulled(Number, &Middle) == 0.f, FString::Printf(TEXT("a pull that holds nothing draws it as hard (%d of %d particles, %.1f cm off the place), and says that it has %.0f cm3"), Drawn, Had, Off, Loose->GetPulled(Number)));
+
+		// 3. And it is loose liquid: cleared, dried up and taken by a drain as such.
+		const int32 Upper = Loose->ClearWhere(Water, [&Up](const FVector& At) { return At.Z > Up.Z; }), Left = Loose->GetNumParticles();
+		Loose->AddDrain(Up - FVector(0.0, 0.0, 5.0), FVector(20.0, 20.0, 5.0));
+		In.Go(0.5);
+		On.Finds(Upper > Had / 4 && Left == Had - Upper && Loose->GetDrained() > Left * 9 / 10 && Loose->GetNumParticles() + Loose->GetDrained() == Left,
+			FString::Printf(TEXT("and it is loose liquid: %d of %d particles are cleared out of its upper half, and a drain under the place takes %d of the other %d"), Upper, Had, Loose->GetDrained(), Left));
+
+		// Water that lies on a floor, and quick drops that come to it: a few of them don't have all of it go in shorter steps, which shows in how much of a long frame it goes on for.
+		Loose->RemovePull(Number);
+		Loose->Clear();
+		Loose->Pour(Water, FVector(200.0, 0.0, 8.0), FVector::ZeroVector, 1500.f);
+		const float Drop = Loose->GetParticleVolume();
+		const auto Goes = [&](float MayBe, int32 Quick)
+		{
+			Loose->MayBeQuick = MayBe;
+			In.Go(2.0);
+			Loose->Pour(Water, FVector(200.0, 0.0, 60.0), FVector(0.0, 0.0, -400.0), Quick * Drop);
+			return Loose->GoesFor(0.1f);
+		};
+		const int32 Lies = Loose->GetNumParticles();
+		const float Few = Goes(0.005f, 8), Many = Goes(0.005f, 60), None = Goes(0.f, 8), Slow = Goes(0.f, 0);
+		On.Finds(FMath::IsNearlyEqual(Few, Slow, 1.e-4f) && Many < 0.9f * Slow && FMath::IsNearlyEqual(None, Many, 1.e-4f),
+			FString::Printf(TEXT("of a frame of 100 ms, longer than the steps it may take, water that lies there goes on for %.1f ms (%d particles), with 8 quick ones that come to it for %.1f, with 60 for %.1f, and with 8 where none may be quicker for %.1f"), 1.e3f * Slow, Lies, 1.e3f * Few,
+				1.e3f * Many, 1.e3f * None));
 	}
 }
 
@@ -788,44 +940,13 @@ int32 USomaLiquidTryCommandlet::Main(const FString& Params)
 	FSomaLiquidStage::Sets(Params);
 	// (If another plugin of the project puts a class of its own in the place of this one's, that is tried: all of this is to be true of it too.)
 	FSomaLiquidStage On(TEXT("SomaLiquidTryWorld"));
-	if (FString Only; FParse::Value(*Params, TEXT("Only="), Only) && (Only == TEXT("Cold") || Only == TEXT("Splashes")))
+	if (FString Only; FParse::Value(*Params, TEXT("Only="), Only) && (Only == TEXT("Cold") || Only == TEXT("Splashes") || Only == TEXT("Pulls") || Only == TEXT("Materials")))
 	{
-		Only == TEXT("Cold") ? Freezes(On) : Splashes(On);
+		Only == TEXT("Cold") ? Freezes(On) : Only == TEXT("Pulls") ? Pulls(On) : Only == TEXT("Materials") ? Materials(On) : Splashes(On);
 		return On.Ends(TEXT("LiquidTry"));
 	}
 
-	// What liquids there are, and that each has its materials.
-	int32 Named = 0, Dressed = 0, Presets = 0;
-	const UEnum* All = StaticEnum<ESomaLiquidPreset>();
-	for (int32 i = 0; i < All->NumEnums() - 1; ++i)
-	{
-		const ESomaLiquidPreset Which = ESomaLiquidPreset(All->GetValueByIndex(i));
-		if (Which == ESomaLiquidPreset::ByThickness || Which == ESomaLiquidPreset::Custom)
-		{
-			continue;
-		}
-		++Presets;
-		const FSomaLiquid Is = USomaLiquids::Preset(Which);
-		FSomaLiquid Same;
-		Named += USomaLiquids::PresetByName(All->GetNameStringByIndex(i), Same) && Same.Name == Is.Name && !Is.Name.IsNone();
-		Dressed += USomaLiquidMaterials::MakeMaterial(GetTransientPackage(), ESomaLiquidSurface::Loose, Is.Look) && USomaLiquidMaterials::MakeMaterial(GetTransientPackage(), ESomaLiquidSurface::Pool, Is.Look);
-	}
-	On.Finds(Presets >= 11 && Named == Presets && Dressed == Presets, FString::Printf(TEXT("%d liquids of the plugin's own: %d found by their names, %d with materials"), Presets, Named, Dressed));
-
-	// The metals can mirror the plugin's dark hall. (Each reads its numbers, as that collection of them is now. One that was made before there was a hall, and has come back with somebody's branch, looks right wherever the engine has mirrors.)
-	FString Blind;
-	const UMaterialParameterCollection* const Hall = USomaLiquidHall::Collection();
-	for (const TPair<const TCHAR*, ESomaLiquidSurface>& Each : { TPair<const TCHAR*, ESomaLiquidSurface>(TEXT("Metal"), ESomaLiquidSurface::Metal), TPair<const TCHAR*, ESomaLiquidSurface>(TEXT("MetalPool"), ESomaLiquidSurface::MetalPool),
-		TPair<const TCHAR*, ESomaLiquidSurface>(TEXT("WornMetal"), ESomaLiquidSurface::WornMetal) })
-	{
-		const UMaterialInterface* const Base = USomaLiquidMaterials::BaseMaterial(Each.Value);
-		if (!Hall || !Base || !Base->GetCachedExpressionData().ParameterCollectionInfos.ContainsByPredicate([Hall](const FMaterialParameterCollectionInfo& Reads) { return Reads.ParameterCollection == Hall && Reads.StateId == Hall->StateId; }))
-		{
-			Blind += FString::Printf(TEXT(" %s"), Each.Key);
-		}
-	}
-	On.Finds(Blind.IsEmpty(), Hall ? FString::Printf(TEXT("the metals can mirror a dark hall where the engine has no mirrors%s%s"), Blind.IsEmpty() ? TEXT("") : TEXT("; these can't, make them again (-run=SomaLiquidLooks -Only=...):"), *Blind)
-		: FString(TEXT("the numbers of the metals' dark hall are there (MPC_SomaLiquidHall)")));
+	Materials(On);
 
 	// A litre of water and one of honey, poured on a floor.
 	On.Block(FVector(0.0, 0.0, -25.0), FVector(3000.0, 3000.0, 50.0));
@@ -893,6 +1014,38 @@ int32 USomaLiquidTryCommandlet::Main(const FString& Params)
 	const double Later = FMath::Abs(double(Pool->GetSurfaceHeight(FVector(20.0, 800.0, 40.0))) - Level);
 	On.Finds(FMath::Abs(Level - 40.0) < 0.2 && Took > Before, FString::Printf(TEXT("a pool stands at %.1f cm, and has %d particles that were poured into it"), Level, Took - Before));
 	On.Finds(Stirred > 0.05 && Later < 0.5 * Stirred, FString::Printf(TEXT("a ring went over it (%.2f cm), and it is smoother again eight seconds later (%.3f)"), Stirred, Later));
+
+	// Somebody who is drawn slowly out of a pool of glue, and then hangs a hand's breadth over it: the glue is drawn up after them, little by little, and then it levels. (It was drawn up on and on until it had reached them, and stayed there.)
+	{
+		const FVector VatAt(-1000.0, -1000.0, 60.0);
+		AStaticMeshActor* Holds = On.Block(VatAt - FVector(0.0, 0.0, 55.0), FVector(10.0), false);
+		USomaLiquidComponent* Vat = USomaLiquidComponent::Pour(Holds, VatAt, 0.f, FVector2D(80.0, 80.0), 50.f);
+		Vat->Preset = ESomaLiquidPreset::Glue;
+		FActorSpawnParameters How;
+		How.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
+		constexpr double Under = 40.0, Over = 10.0;
+		ACharacter* Who = On.World->SpawnActor<ACharacter>(VatAt + FVector(0.0, 0.0, 200.0), FRotator::ZeroRotator, How);
+		const double Tall = Who->GetCapsuleComponent()->GetScaledCapsuleHalfHeight();
+		const auto Hangs = [&](double At) { Who->SetActorLocation(VatAt + FVector(0.0, 0.0, Tall + At)); };
+		Hangs(-Under);
+		On.Go(3.0);
+		const auto Stands = [&]() { return double(Vat->GetSurfaceHeight(VatAt)) - VatAt.Z; };
+		double Highest = 0.0, Jumps = 0.0, Was = Stands();
+		for (int32 i = 1; i <= 60; ++i)
+		{
+			Hangs(FMath::Lerp(-Under, Over, double(i) / 60.0));
+			On.Go(1.0 / 60.0);
+			const double Now = Stands();
+			Highest = FMath::Max(Highest, Now);
+			Jumps = FMath::Max(Jumps, Now - Was);
+			Was = Now;
+		}
+		On.Go(4.0);
+		const double Left = Stands();
+		On.Finds(Highest > 0.5 && Highest < 6.0 && Jumps < 2.0 && Left < Highest && Left < 3.0, FString::Printf(TEXT("glue is drawn up by %.1f cm after somebody who is lifted slowly out of it (%.2f cm in a frame at the most), and stands %.1f cm high four seconds later, with them %.0f cm over it"), Highest, Jumps, Left, Over));
+		Who->Destroy();
+		Holds->Destroy();
+	}
 
 	// Somebody's skin: a skeletal mesh with a physics asset, which is wetted, dried and thrown at.
 	USkeletalMesh* Mesh = LoadObject<USkeletalMesh>(nullptr, TEXT("/Engine/Tutorial/SubEditors/TutorialAssets/Character/TutorialTPP.TutorialTPP"));
@@ -1414,6 +1567,7 @@ int32 USomaLiquidTryCommandlet::Main(const FString& Params)
 	Edited->DestroyWorld(false);
 
 	Pages(On);
+	Pulls(On);
 	Splashes(On);
 	Freezes(On);
 

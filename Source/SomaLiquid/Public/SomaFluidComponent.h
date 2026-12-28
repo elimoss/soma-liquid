@@ -244,8 +244,7 @@ public:
 	 * Experimental, for a game that is meant to run at 60 frames a second and doesn't always. A frame a little longer than one step of slow liquid may be (21.5 ms at a ParticleSize of 0.63 cm)
 	 * takes two of them, just when there is too much to do as it is. With 0.2 it takes one until the frame is a quarter longer than that: what creeps or lies goes on for less time than the
 	 * frame took, and is up to a fifth slower for as long as the game is that slow, and pushes as much less. What is thrown or poured takes the steps that it needs. (Leave it at 0 where such
-	 * frames are the rule, at that size 37 to 46 a second, and with a ParticleSize under 0.38 cm, which takes two steps at 60 a second already: slow liquid would be slower all the time. And
-	 * where loose water stands deeper than about 5 cm: in steps of that length it doesn't come to rest, LIQUID.md.)
+	 * frames are the rule, at that size 37 to 46 a second, and with a ParticleSize under 0.38 cm, which takes two steps at 60 a second already: slow liquid would be slower all the time.)
 	 */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, AdvancedDisplay, Category = "Soma", meta = (ClampMin = "0", ClampMax = "0.5"))
 	float MayLag = 0.f;
@@ -324,7 +323,8 @@ public:
 	/**
 	 * Experimental. Off, as it comes: the game's thread doesn't wait until the skin of a body that liquid is on, and all that the body wears there, have been worked
 	 * out for this frame. The liquid has them as they were a frame ago, each place taken along to where the bones have it now. What it is off by then is
-	 * what has changed besides in that one frame: flesh that swings, cloth that is fitted anew. On: it waits for them, and has them as they are drawn.
+	 * what has changed besides in that one frame: flesh that swings, cloth that is fitted anew. The same goes for a body that something is washed off, or that a ball of
+	 * liquid bursts on. On: it waits for them, and has them as they are drawn.
 	 */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Soma")
 	bool bWaitsForSkin = false;
