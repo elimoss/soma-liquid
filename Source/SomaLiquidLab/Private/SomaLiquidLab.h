@@ -6,6 +6,7 @@
 #include "SomaLiquidLab.generated.h"
 
 class ADirectionalLight;
+class ASkyLight;
 class UStaticMeshComponent;
 class USomaLiquidComponent;
 class USomaSpoutComponent;
@@ -22,9 +23,10 @@ class USomaSpoutComponent;
  * A scene is a function that puts things into the room and says what happens when. Each uses the plugin as a game does, by its public headers alone, so they are examples as well. For one more: write its function and
  * name it in StartPlay, and in SCENES of Tools/try.py.
  *
- *   -LiquidLab=<scene>       honey (if none is named), kinds, splash, ice, melt, upright, title
+ *   -LiquidLab=<scene>       honey (if none is named), kinds, splash, ice, melt, upright, title, column, tube, pillar, streams
  *   -LiquidLabFilm=<folder>  a picture of every second frame goes there (0000.png, 0001.png, ...), and the program ends with the scene. The room's time goes by even frames then, sixty a second, however
  *                            long each takes to draw, and a picture is half as wide and high as what is drawn (-ResX, -ResY), four points to one. Without it the scene goes on for as long as the window is open.
+ *   -LiquidLabStills=<s>,... with a folder: pictures at these seconds of the scene alone, and it ends after the last of them
  *   -Set=<name>=<value>,...  console variables that are set before anything is put into the room
  */
 UCLASS(NotBlueprintable)
@@ -47,6 +49,10 @@ private:
 	void Ice();
 	void Melt();
 	void Upright();
+	void Column();
+	void Tube();
+	void Pillar();
+	void Streams();
 	void Title();
 
 	// ---- What they are put together with (cm and seconds; the camera looks along x, y is to its right)
@@ -64,7 +70,9 @@ private:
 	/** A basin with a pool in it, reaching so far to either side, its surface so high over the floor, and so deep. */
 	USomaLiquidComponent* Basin(ESomaLiquidPreset Preset, const FVector2D& Half, double Level, double Deep);
 	/** A ball that is let go and falls by its own weight. */
-	void Throws(const FVector& From, const FVector& Going, double Size, const FLinearColor& Colour);
+	UStaticMeshComponent* Throws(const FVector& From, const FVector& Going, double Size, const FLinearColor& Colour);
+	/** The room's sun and sky are so bright (1: as they are for every scene that doesn't say). */
+	void Dims(float Sunlight, float Skylight);
 	/** Where the scene is seen from, and what of it: so wide a picture at that place. */
 	void Seen(const FVector& From, const FVector& Middle, double Wide);
 	/** This happens then. */
@@ -87,6 +95,8 @@ private:
 	UPROPERTY(Transient)
 	TObjectPtr<ADirectionalLight> Sun;
 	UPROPERTY(Transient)
+	TObjectPtr<ASkyLight> Sky;
+	UPROPERTY(Transient)
 	TObjectPtr<AActor> Camera;
 	/** Whatever hangs on nothing else in the room, such as a spout. */
 	UPROPERTY(Transient)
@@ -95,6 +105,8 @@ private:
 	FString Scene = TEXT("honey");
 	FString Instead;
 	FString Folder;
+	/** The seconds at which there is a picture, if not of every second frame. */
+	TArray<double> Stills;
 	int64 Frame = 0;
 	int32 Pictures = 0;
 	/** The first pictures of a film that runs round. */

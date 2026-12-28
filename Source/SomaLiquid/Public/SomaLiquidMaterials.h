@@ -56,6 +56,22 @@ enum class ESomaLiquidSurface : uint8
 	MetalPool,
 	/** Experimental. The same for the skin of a creature (M_SomaLiquidWornMetal): Worn, solid, and pushed out and cut as that is. MakeMaterial takes it in place of Worn. Where the plugin's content has none: Worn. */
 	WornMetal,
+	/**
+	 * Experimental. The surface of a column (M_SomaLiquidColumn; USomaLiquidColumnComponent): Loose with short waves and foam, for a mesh that says where on the column its points are (SomaLiquidColumn.ush). The numbers "ColumnRuns" (speed of the flow, cm/s),
+	 * "ColumnRipples" and "ColumnFoams" set the waves and the foam, and "ColumnWide" is the radius of a column whose mesh bulges (cm; 0: by the mesh). A wide straight column (USomaLiquidPillarComponent) also says by "ColumnAt", "ColumnUp" and "ColumnSize" where the middle of its foot
+	 * is, which way its axis goes, and its radius, height and the height of its rounded top (cm); and by "LitEnds" how many times as bright its own light ("LitIn", "LitDeep") is at its foot and at its top, and over what height that is lost (cm). Where the plugin's content has none: Loose.
+	 */
+	Column,
+	/**
+	 * Experimental. An air bubble in a column that glows by itself (M_SomaLiquidBubble; USomaLiquidPillarComponent): solid, for whatever is in the engine's water is seen through its surface only if it is. "BubbleLit" and "BubbleDeep": the column's own light, colour and depth;
+	 * "BubbleAt", "BubbleUp", "BubbleSize" and "BubbleEnds": the same as a column's "ColumnAt", "ColumnUp", "ColumnSize" and "LitEnds", by which a bubble's middle looks as the liquid behind it does. Not one to give a liquid.
+	 */
+	Bubble,
+	/**
+	 * Experimental. What a camera sees that is inside a wide column (M_SomaLiquidWithin; USomaLiquidPillarComponent): for the picture as a whole (a blendable of a post process volume), since the engine draws its water from outside only. It takes the same numbers
+	 * as Column does ("ColumnAt", "ColumnUp", "ColumnSize", "LitEnds", "LitIn", "LitDeep", "ColumnRuns", "ColumnRipples"), and changes nothing in a picture whose camera is outside the column. Not one to give a liquid.
+	 */
+	Within,
 };
 
 /** Experimental. A joint of somebody who is inside a creature made of liquid, for the skin that its mesh wears (USomaLiquidMaterials::PushWorn). All of it in the mesh's own space, as its bones are in it. */

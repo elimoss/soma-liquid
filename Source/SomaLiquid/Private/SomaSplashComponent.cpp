@@ -177,10 +177,17 @@ void USomaSplashComponent::Finds()
 		State->Guests.RemoveAll([](const FSomaLiquidGuest& Each) { return !Each.bTold || !Each.Is.IsValid(); });
 		return;
 	}
-	if (USomaFluidComponent* To = MakeDrops())
+	if (MakeDrops())
 	{
-		// (What leaves in this frame is stepped in this frame.)
-		To->AddTickPrerequisiteComponent(this);
+		// (What leaves in this frame is stepped in this frame. Loose liquid that takes none of it waits for it as well: the first of all to tick has what is solid to each of them found, side by side (USomaFluidComponent::GathersTogether),
+		// and one that had a splash to wait for still was left out of that and had to do it alone after the others.)
+		for (TObjectIterator<USomaFluidComponent> It; It; ++It)
+		{
+			if (IsValid(*It) && It->GetWorld() == World && It->IsRegistered())
+			{
+				It->AddTickPrerequisiteComponent(this);
+			}
+		}
 	}
 	FindsGuests();
 }

@@ -43,10 +43,12 @@ static const float SomaDropLets = 0.6;
  * What leaves a point of the skin of the light that lamps send in elsewhere, before the liquid's colour. Faces: the way the skin faces there; Cm: how thick the liquid is there (cm);
  * Takes, Scatters: how much of the light a cm of it takes, and throws about; ScattersOn: how much of what is thrown about goes on nearly the way it came; Vein: how much of the
  * point is a vein (0 to 1).
+ * Foot, Up, Size: an upright body of the liquid that has lamps in itself and shows their light in its own way (USomaLiquidPillarComponent): from the point to its foot, the way it goes up (1 long), its radius and its height (cm). No lamp in there is counted.
+ * Size of 0: there is none.
  * And Glints: what is seen through it there of the lamps themselves, before what the liquid takes of that. Looks: the way to the eye (1 long); Through: which way one looks on out of it on its other side (SomaThroughDrop); Spread: over how wide a part of all ways that goes within a point of the picture (one over how
  * sharply a lamp is seen; 0: none are); Behind: so far behind the skin something solid is seen (cm), and no lamp behind that is.
  */
-float3 SomaLiquidLamps(FMaterialPixelParameters Parameters, float3 Faces, float Cm, float3 Takes, float3 Scatters, float ScattersOn, float Vein, float3 Looks, float3 Through, float Spread, float Behind, out float3 Glints)
+float3 SomaLiquidLamps(FMaterialPixelParameters Parameters, float3 Faces, float Cm, float3 Takes, float3 Scatters, float ScattersOn, float Vein, float3 Looks, float3 Through, float Spread, float Behind, float3 Foot, float3 Up, float2 Size, out float3 Glints)
 {
 	float3 Comes = 0.0;
 	Glints = 0.0;
@@ -61,6 +63,15 @@ float3 SomaLiquidLamps(FMaterialPixelParameters Parameters, float3 Faces, float 
 	{
 		const FLocalLightData Lamp = GetLocalLightDataFromGrid(Lamps.DataStartIndex + n, 0);
 		const float3 To = UnpackLightTranslatedWorldPosition(Lamp) - At;
+		if (Size.x > 0.0)
+		{
+			const float3 From = To - Foot;
+			const float High = dot(From, Up);
+			if (High > 0.0 && High < Size.y && dot(From, From) - High * High < Size.x * Size.x)
+			{
+				continue;
+			}
+		}
 		const float Far = max(dot(To, To), 1.0);
 		const float3 Way = To * rsqrt(Far);
 		const float Reach = UnpackLightInvRadius(Lamp), Part = Far * Reach * Reach, Power = UnpackLightFalloffExponent(Lamp);
@@ -80,7 +91,8 @@ float3 SomaLiquidLamps(FMaterialPixelParameters Parameters, float3 Faces, float 
 		Comes += UnpackLightColor(Lamp) * (Falls * saturate((0.3 - Turned) / 0.8)) * exp(-Dark * Goes) / (1.0 + 0.75 * Cloudy * Goes);
 		if (Spread > 0.0)
 		{
-			Glints += UnpackLightColor(Lamp) * (Falls * exp((dot(Through, Way) - 1.0) / Spread) * step(-dot(Looks, Way) * sqrt(Far), Behind));
+			// (a lamp that stands for something large and dim, and says so by its specular scale, is no bright point in a drop)
+			Glints += UnpackLightColor(Lamp) * (UnpackLightSpecularScale(Lamp) * Falls * exp((dot(Through, Way) - 1.0) / Spread) * step(-dot(Looks, Way) * sqrt(Far), Behind));
 		}
 	}
 	// (all ways together make 1, however wide the spread: so drops that are smaller than a point of the picture are as bright as they are on the whole)
@@ -90,6 +102,12 @@ float3 SomaLiquidLamps(FMaterialPixelParameters Parameters, float3 Faces, float 
 	Comes *= (1.0 - exp((ScattersOn - 1.0) * Cloudy * Cm)) / PI * lerp(1.0, SomaVeinLets, Vein);
 #endif
 	return Comes;
+}
+
+/** Of a liquid that has no lamps in itself. */
+float3 SomaLiquidLamps(FMaterialPixelParameters Parameters, float3 Faces, float Cm, float3 Takes, float3 Scatters, float ScattersOn, float Vein, float3 Looks, float3 Through, float Spread, float Behind, out float3 Glints)
+{
+	return SomaLiquidLamps(Parameters, Faces, Cm, Takes, Scatters, ScattersOn, Vein, Looks, Through, Spread, Behind, 0.0, 0.0, 0.0, Glints);
 }
 
 /** Without the lamps themselves. */

@@ -1,0 +1,156 @@
+#include "SomaColumnBodies.h"
+
+#include "Components/SkeletalMeshComponent.h"
+#include "Engine/OverlapResult.h"
+#include "Engine/SkeletalMesh.h"
+#include "Engine/World.h"
+#include "GameFramework/Pawn.h"
+#include "PhysicsEngine/PhysicsAsset.h"
+#include "SomaFluidComponent.h"
+#include "SomaLiquidColumnComponent.h"
+
+namespace
+{
+	/** Somebody who isn't near any more is forgotten after so long (s). */
+	constexpr double SomaColumnForgets = 0.8;
+}
+
+FSomaColumnBodies::FWho& FSomaColumnBodies::Knows(UActorComponent& For, USceneComponent& Is, AActor* Of, double Clock)
+{
+	const USkeletalMeshComponent* const Mesh = Cast<USkeletalMeshComponent>(&Is);
+	const UObject* const Asset = Mesh ? Mesh->GetSkeletalMeshAsset() : nullptr;
+	const UObject* const Physics = Mesh ? Mesh->GetPhysicsAsset() : nullptr;
+	FWho* Its = Who.FindByPredicate([&Is](const FWho& Each) { return Each.Is.Is == &Is; });
+	if (!Its || Its->Is.Of[0] != Asset || Its->Is.Of[1] != Physics)
+	{
+		if (!Its)
+		{
+			Its = &Who.AddDefaulted_GetRef();
+			For.AddTickPrerequisiteComponent(&Is);
+		}
+		Its->Is.Takes(Is);
+		Its->WasA.Reset();
+		Its->WasB.Reset();
+	}
+	Its->Who = Of;
+	Its->Seen = Clock;
+	return *Its;
+}
+
+void FSomaColumnBodies::Looks(UActorComponent& For, const FTransform& In, TConstArrayView<FBoxed> Boxes, double Far, double Clock)
+{
+	const UWorld* const World = For.GetWorld();
+	const AActor* const Own = For.GetOwner();
+	TArray<const AActor*, TInlineAllocator<8>> Asked;
+	for (const FBoxed& Box : Boxes)
+	{
+		TArray<FOverlapResult> Hits;
+		const FTransform At = Box.In * In;
+		World->OverlapMultiByObjectType(Hits, At.GetLocation(), At.GetRotation(), FCollisionObjectQueryParams(FCollisionObjectQueryParams::AllDynamicObjects), FCollisionShape::MakeBox(Box.Half + FVector(Far)));
+		for (const FOverlapResult& Hit : Hits)
+		{
+			UPrimitiveComponent* const Comp = Hit.GetComponent();
+			AActor* const Whose = Comp ? Comp->GetOwner() : nullptr;
+			if (!Whose || Whose == Own || Comp->ComponentHasTag(USomaFluidComponent::PoursThroughTag))
+			{
+				continue;
+			}
+			if (Whose->IsA<APawn>() || Comp->IsA<USkinnedMeshComponent>())
+			{
+				// (whatever hangs on a character counts as the character: whoever it hangs on in the end)
+				AActor* Most = Whose;
+				while (AActor* const Above = Most->GetAttachParentActor())
+				{
+					Most = Above;
+				}
+				if (!Asked.Contains(Most))
+				{
+					Asked.Add(Most);
+					if (USkeletalMeshComponent* const Mesh = SomaLiquidGuests::Of(*Most))
+					{
+						Knows(For, *Mesh, Most, Clock);
+					}
+				}
+			}
+			else if (Comp->IsSimulatingPhysics())
+			{
+				Knows(For, *Comp, Whose, Clock);
+			}
+		}
+	}
+}
+
+bool FSomaColumnBodies::Gathers(const FTransform& In, double Dt, double Clock, double Far, double Close, TFunctionRef<double(const FVector&)> Off, TArray<FRod>& Rods)
+{
+	Rods.Reset();
+	bool bNear = false;
+	Who.RemoveAllSwap([Clock](const FWho& Each)
+	{
+		return !Each.Is.Is.IsValid() || !Each.Who.IsValid() || Clock - Each.Seen > SomaColumnForgets;
+	});
+	for (int32 n = 0; n < Who.Num(); ++n)
+	{
+		FWho& Each = Who[n];
+		const FSphere Round = Each.Is.Round();
+		if (!Each.Is.IsThere() || Off(In.InverseTransformPosition(Round.Center)) > Round.W + Far)
+		{
+			Each.WasA.Reset();
+			Each.WasB.Reset();
+			continue;
+		}
+		Each.Seen = Clock;
+		bNear = true;
+		const int32 Num = Each.Is.Shapes.Num();
+		const bool bKnown = Each.WasA.Num() == Num;
+		if (!bKnown)
+		{
+			Each.WasA.SetNumZeroed(Num);
+			Each.WasB.SetNumZeroed(Num);
+		}
+		for (int32 k = 0; k < Num; ++k)
+		{
+			const FSomaLiquidGuest::FShape& One = Each.Is.Shapes[k];
+			FVector A, B;
+			if (!Each.Is.Places(One, A, B))
+			{
+				continue;
+			}
+			FRod Rod;
+			Rod.A = In.InverseTransformPosition(A);
+			Rod.B = In.InverseTransformPosition(B);
+			Rod.Radius = One.Radius;
+			Rod.Whose = n;
+			Rod.Shape = k;
+			// (all velocities are those in the world, along the axes of the component)
+			Rod.GoesA = bKnown ? In.InverseTransformVectorNoScale(A - Each.WasA[k]) / Dt : FVector::ZeroVector;
+			Rod.GoesB = bKnown ? In.InverseTransformVectorNoScale(B - Each.WasB[k]) / Dt : FVector::ZeroVector;
+			Each.WasA[k] = A;
+			Each.WasB[k] = B;
+			if (!bKnown || FMath::Max(Rod.GoesA.SizeSquared(), Rod.GoesB.SizeSquared()) > FMath::Square(SomaLiquidGuests::Fastest))
+			{
+				// (seen for the first time, or put there: only what physics moves says by itself how fast it goes)
+				FVector GoesA = FVector::ZeroVector, GoesB = FVector::ZeroVector;
+				const bool bSays = Each.Is.Moves(One, A, B, GoesA, GoesB);
+				Rod.GoesA = bSays ? In.InverseTransformVectorNoScale(GoesA) : FVector::ZeroVector;
+				Rod.GoesB = bSays ? In.InverseTransformVectorNoScale(GoesB) : FVector::ZeroVector;
+			}
+			// (only those that may be in the column within this frame)
+			const double Went = FMath::Max(Rod.GoesA.Size(), Rod.GoesB.Size()) * Dt;
+			const FVector Middle = (Rod.A + Rod.B) * 0.5;
+			if (Off(Middle) < 0.5 * FVector::Dist(Rod.A, Rod.B) + Rod.Radius + Went + Close)
+			{
+				Rods.Add(Rod);
+			}
+		}
+	}
+	return bNear;
+}
+
+void FSomaColumnBodies::Names(const FRod& Rod, FSomaColumnTouch& Out) const
+{
+	const FWho& Whose = Who[Rod.Whose];
+	Out.Who = Whose.Who.Get();
+	const USkeletalMeshComponent* const Mesh = Cast<USkeletalMeshComponent>(Whose.Is.Is.Get());
+	const int32 Bone = Whose.Is.Shapes[Rod.Shape].Bone;
+	Out.Bone = Mesh && Bone != INDEX_NONE ? Mesh->GetBoneName(Bone) : NAME_None;
+}

@@ -16,6 +16,8 @@ Soma Liquid is an experimental C++ plugin for Unreal Engine 5.8 and 5.9 that sim
 | `USomaColds`, `FSomaCold`, `ISomaChills` | Freezing within a cone or sphere, and the interface for objects that react to cold |
 | `USomaPoolIceComponent` | Ice on a pool, with collision, a limited duration, cracking and melting |
 | `USomaUprightPoolComponent` | Vertical pool in a doorway or frame, without collision |
+| `USomaLiquidColumnComponent` | Narrow column of liquid along any path, with gravity toward the path instead of down |
+| `USomaLiquidPillarComponent` | Wide, straight column of liquid with gravity toward its axis, large enough for a body |
 | `USomaLiquids`, `FSomaLiquid` | Definition of a liquid: name, physical properties and visual properties. The plugin includes eleven presets. |
 | `USomaLiquidAsset` | Data asset with the definition of a liquid, for pools and spouts |
 | `USomaFluidBudgetComponent` | Upper limit for the amount of particle liquid in a level |
@@ -48,7 +50,7 @@ The sections below use the following terms:
 `python3 Tools/try.py` builds it in an empty project of its own and runs its tests there (`--at-once 5`: all five side by side, 14 minutes for 25 with four cores and 15 GB); `python3 Tools/try.py game` compiles it as a finished game has it.
 
 **To look at it first**, there is a bare room with seven scenes in it (honey that is poured, five liquids side by side, a splash, ice, something that melts, a pool on its side, and the plugin's name in letters of honey that fall into a pool and melt), which are the moving pictures of [README.md](README.md). In any project that has the plugin:
-`UnrealEditor <project> "/Engine/Maps/Entry?game=/Script/SomaLiquidLab.SomaLiquidLab" -game -LiquidLab=honey` (or `kinds`, `splash`, `ice`, `melt`, `upright`, `title`). Each is a function of a few lines in `Source/SomaLiquidLab/Private/SomaLiquidLab.cpp`
+`UnrealEditor <project> "/Engine/Maps/Entry?game=/Script/SomaLiquidLab.SomaLiquidLab" -game -LiquidLab=honey` (or `kinds`, `splash`, `ice`, `melt`, `upright`, `title`). Four more scenes show the columns with radial gravity: `column` (three narrow columns, balls thrown through them), `tube` (a column whose path swings), `pillar` (a wide column) and `streams` (for measuring; `-LiquidLabMany=<n>` columns). `-LiquidLabStills=<s>,...` together with `-LiquidLabFilm=<folder>` renders single pictures at the given seconds. Each scene is a function of a few lines in `Source/SomaLiquidLab/Private/SomaLiquidLab.cpp`
 that uses the plugin as a game does, so they are examples too. `-LiquidLabOf=pearl` shows one with another liquid (`kinds` keeps its five). `python3 Tools/try.py build film` films them. The module is loaded only where a game runs uncooked, and nothing else needs it: to be rid of it, take it out of `SomaLiquid.uplugin` and delete its folder.
 
 The first liquid, in any actor of a running game (one with a root component: an actor that is only code has none until you make one, and is at 0, 0, 0 wherever it was put):
@@ -343,6 +345,76 @@ Pool->Fill();                                                   // it wells up f
   takes up to 0.6 ms a frame while somebody goes through, 0.2 as long as it swings after them (`GetCostMs()`), and 0.4 more for its picture. In a gel as thick as honey each step takes more than twice as long. Drops of its own cost what so much loose liquid does: somebody at a walk
   struck 3,700 out of one and 5,100 out of another, 4,500 of them in the air at the most, and the last were gone two and a half seconds later. `Strikes`, `DropSize` and `MostDrops` make them fewer.
 
+## Columns with radial gravity: `USomaLiquidColumnComponent`, `USomaLiquidPillarComponent` (experimental)
+
+Both components simulate a column of liquid whose gravity points to the axis of the column from all sides instead of down. The column needs no container and can stand, lie or hang at any angle. Bodies and physics objects displace the liquid; the displaced volume leaves the surface as particles, which the radial gravity returns to the column. Neither component has collision or exerts forces on a body.
+
+| | `USomaLiquidColumnComponent` | `USomaLiquidPillarComponent` |
+|---|---|---|
+| Axis | Any path: a list of points or a spline component of the actor, open or closed, fixed or moved every frame | Straight: Z of the component |
+| Radius | 1 to 10 cm | 20 to 100 cm, wide enough for a body |
+| Simulation | One-dimensional shallow-water equations for a round cross-section along the path, plus the displacement of the axis and Fourier modes of the cross-section | Height field on the lateral surface and on the rounded top (linear potential flow, solved per mode), a coarse 3D flow inside, air bubbles |
+| Particles | A `USomaFluidComponent` with an `FSomaFluidPull` toward the axis, shared by all columns of a world with the same `DropSize` | The same |
+| Application | Trigger lines, swinging tubes, strands of a viscous liquid, decoration | Tanks without glass, decoration |
+
+The material of both is `M_SomaLiquidColumn`. Clear water is invisible in a dark room, because the room offers nothing to refract or reflect. Set `Glow` in such a room: the liquid then emits light in proportion to its depth along the line of sight.
+
+### Narrow columns along a path
+
+```cpp
+#include "SomaLiquidColumnComponent.h"
+
+USomaLiquidColumnComponent* Line = NewObject<USomaLiquidColumnComponent>(Wall);
+Line->Points = { FVector(0, 0, 30), FVector(140, 40, 55), FVector(280, 0, 30) };   // component space, cm
+Line->Radius = 2.4f;
+Line->Runs = 90.f;                                   // flow speed along the path, cm/s
+Line->Glow = FLinearColor(0.045f, 0.115f, 0.135f);   // for a dark room
+Line->bLetsGoWhenTouched = true;                     // a trigger line. Default: the liquid closes again behind the body
+Line->SetupAttachment(Wall->GetRootComponent());
+Line->OnTouched.AddDynamic(this, &AMine::OnLine);    // FSomaColumnTouch: actor, bone, place, velocities
+Line->RegisterComponent();
+...
+Line->Fill();                                        // the liquid runs in again from the first point
+```
+
+- **Path.** `Points` are connected by a smooth curve, or by straight lines with `bSmooth` off. `bRing` closes the path. `bAlongSpline` reads a spline component instead. `Radii` sets one radius per point.
+- **Ends.** An end is assumed to lie inside a wall or another object, where the column widens by `Flares` over `FlaresOver`. `bOpenStart` and `bOpenEnd` round an end that lies in the open, for example the lower end of a tube that hangs from a ceiling.
+- **Moving paths.** Call `SetPoints` every frame, or move the component. The liquid has inertia and lags behind its axis. `Pulls` is the radial gravity and determines the lag. A pendulum of 3 m needs 1500 to 2500 cm/s²; at the default of 600 the column loses a part of its liquid.
+- **Interruption.** `LetGo(From)` removes the radial gravity, starting at the point of the path nearest to `From` and spreading at `LetsGoAt`. The column breaks up into particles, which fall. `Falls` limits the share of the volume that is converted into particles; a thick column otherwise produces thousands. `Fill` lets the liquid run in from the first point, or from both ends toward the middle with `bFillsFromBoth`. `Empty` removes the liquid at once.
+- **Viscous liquids.** Ripples, foam and unevenness decrease with the viscosity of the preset. Honey is smooth and opaque and needs no `Glow`. Suggested values for a hanging strand of honey: `Runs` 10 to 20, `Splashes` 0.3, `Pulls` 1500 if the path moves.
+- **Detection.** A body displaces the liquid, so a point inside a body is never inside the liquid. For contact tests use `OnTouched`, or compare the distance to the axis (`GetPlaceAt`, `GetLiquidAt`), not `GetDistance`.
+- **Particles.** `DropSize` is the edge length of the cube of liquid that one particle represents. `Splashes` multiplies the displaced volume. The radial gravity acts on particles within `Reach` of the axis and fades over the last third; particles beyond it fall to the floor and evaporate within 1.3 s. They leave no film on a body.
+- **Cost**, measured on one core of a cloud machine without a GPU, six columns of 4 m in view: 0.05 to 0.07 ms per column and frame at rest, 0.24 to 0.35 ms while a body displaces the liquid, excluding particles. Not measured on a Mac yet. `soma.ColumnTrace=1` logs the cost, `GetCostMs()` returns it.
+
+### A wide column
+
+```cpp
+#include "SomaLiquidPillarComponent.h"
+
+USomaLiquidPillarComponent* Column = NewObject<USomaLiquidPillarComponent>(Hall);
+Column->Radius = 46.f; Column->Height = 215.f; Column->RoundedTop = 34.f;
+Column->Glow = FLinearColor(0.005f, 0.036f, 0.054f); Column->GlowDeep = 130.f;     // dim in the middle ...
+Column->GlowAtFoot = 14.f; Column->GlowAtTop = 11.f; Column->GlowEndsOver = 32.f;  // ... and bright at both ends
+Column->Shines = 2.4f;                               // light on the surroundings and on a body inside, lux
+Column->SetupAttachment(Hall->GetRootComponent());   // origin: centre of the foot
+Column->RegisterComponent();
+...
+Column->ReachFor(Hand);                              // an arm of liquid extends to a place; call it again as the place moves
+Column->Engulf(Somebody, Hand);                      // the liquid spreads over a body and follows it
+Column->EndReach(); Column->LetOff(Somebody);
+```
+
+- **Appearance.** With an even glow the column looks like gel. The values above give the appearance of lit water: little light in the middle, bright ends, light shafts, and the reflection of both ends in the waves on the far side of the surface.
+- **A camera in the column.** The engine draws the surface of water from outside only. While the camera of a player is in the column or within 70 cm of it, a post-process material (`M_SomaLiquidWithin`, `ESomaLiquidSurface::Within`) therefore adds the view from within to the picture: the haze and the glow of the liquid along the line of sight, and on the far side the waves, the refraction of what is outside and the reflection of both lamps. It takes the column for a cylinder with a rounded top; an arm or a bulge is not part of it. `bSeenFromWithin` turns it off. For anybody farther away it costs nothing.
+- **Lights.** `Shines` places two point lights without shadows on the axis. Their light decreases gradually to zero at `ShinesFar` and not with the square of the distance, because the whole column represents the light source. For the same reason their soft source radius is 0.8 times that of the column: a pool beside the column reflects a point light as a glaring spot, and a light with `SourceRadius` as a white disc. Place other lights inside a column the same way (`SetUseInverseSquaredFalloff(false)`, `SetSoftSourceRadius`), otherwise a body next to such a light is overexposed. Lights inside the column do not contribute to the light that the material scatters.
+- **Bodies.** The component moves nobody. The forces on a body in the column, for example buoyancy, are the task of the game; the scene `pillar` of the test room contains an example. `GetShareInside` returns the submerged share of a body, `GetFlowAt` the velocity of the liquid.
+- **Splashes.** `Splash` produces a crown of particles at a place on the surface, for a body that enters or leaves faster than the simulation resolves. Limbs that cut the surface strike out particles without such a call.
+- **Bubbles.** `Bubbles` and `BubbleSize` define a plume from the foot to the top. The bubbles drive the flow in the column (`bBubblesDrive`) and disturb the surface where they leave it (`Seethes`). `Breathe` adds bubbles at a place, for example at a mouth. A bubble has 42 corners for a camera within 220 cm of the column and 12 for any other; right before a camera, closer than 14 cm, none is drawn.
+- **Filling.** `Fill(Share, Over)` changes the volume within `Over` seconds. The column loses radius and height.
+- **Cost**, measured on one core of a cloud machine without a GPU, excluding particles: 0.1 ms per frame at rest at the most, 0.25 to 0.45 ms with a body inside, 0.65 ms while an arm reaches out and draws a body in. Bubbles add 0.15 ms on average with `bBubblesDrive`, 0.02 ms without. Not measured on a Mac yet. `soma.PillarTrace=1` logs the cost, `GetCostMs()` returns it.
+
+The scenes `column`, `tube`, `pillar` and `streams` of the test room show both components (`-LiquidLab=pillar`).
+
 ## Liquid that runs, pours and clings: `USomaFluidComponent`, `USomaSpoutComponent`
 
 **Experimental.** The loose liquid of a world: all of it that is not standing in a pool. It is a simulation of
@@ -590,7 +662,7 @@ there already keeps the look that it was made with. `SomaLiquids.h` says what ea
 
 | For | Numbers |
 |---|---|
-| Everything | `Iridescence` (0 to 2: how much of a sheen of colours, as a film of oil on water has, on the liquid, on what it leaves on skin, on a pool of it and on its beads alike; the pearl 1, oil 0.5, the slime 0.3, the others 0), `SheenOwn` (0 to 1: how much of that sheen goes over into shades between the liquid's `Colour` and its `RimColour`, in the same bands. The sheen has pale colours of its own, and beside a warm lamp a deep blue liquid with much of it was pink, yellow and green, and so is one whose `RimColour` has much red; the slime 0.8, the others 0. Materials that were made before 2026-12-26 pass over it), `Glows` (how much it glows, against what its kind does), `Metal` (experimental: 1, it mirrors as quicksilver does, in its own colour. With more than 0.5 it is drawn as a solid metal, loose, in a pool and as a creature's skin, in materials of their own: nothing is seen through it, and it mirrors right up to the floor that it lies on and to whoever stands in it. The film that it leaves on somebody is that metal too, as far as it hides them. How bright a metal is is how much of what is round it its colour throws back: in a room lit by a few lamps a deep blue one (0.10/0.32/0.95) is dark lacquer, and silver (0.72/0.73/0.75) a mirror. A mirror in a dark place is dark however bright its colour is, for there is little to be seen in it. A bead, and what is drawn as one with other liquids (`bDrawnAsOne`), is a metal by seven tenths. Give it `Shows` and `PoolCovers` 1 with it), `Gleam` (experimental, for a metal in a dark place, loose, in a pool and as a creature's skin: a bright sky with a level edge and a few tall windows that only it sees, under what is truly round it, so that it is seen to be polished where there is hardly any light. 1 is as bright as white stone there: it goes by the level's sky light, and is nothing where there is none. What of it lies level, as a puddle or a pool does, stays an honest mirror: an even sky in it looks like pale paint. Every look comes with 0). |
+| Everything | `Iridescence` (0 to 2: how much of a sheen of colours, as a film of oil on water has, on the liquid, on what it leaves on skin, on a pool of it and on its beads alike; the pearl 1, oil 0.5, the slime 0.3, the others 0), `SheenOwn` (0 to 1: how much of that sheen goes over into shades between the liquid's `Colour` and its `RimColour`, in the same bands. The sheen has pale colours of its own, and beside a warm lamp a deep blue liquid with much of it was pink, yellow and green, and so is one whose `RimColour` has much red; the slime 0.8, the others 0. Materials that were made before 2026-12-26 pass over it), `Glows` (how much it glows, against what its kind does), `Metal` (experimental: 1, it mirrors as quicksilver does, in its own colour. With more than 0.5 it is drawn as a solid metal, loose, in a pool and as a creature's skin, in materials of their own: nothing is seen through it, and it mirrors right up to the floor that it lies on and to whoever stands in it. The film that it leaves on somebody is that metal too, as far as it hides them. How bright a metal is is how much of what is round it its colour throws back: in a room lit by a few lamps a deep blue one (0.10/0.32/0.95) is dark lacquer, and silver (0.72/0.73/0.75) a mirror. A mirror in a dark place is dark however bright its colour is, for there is little to be seen in it. A bead, and what is drawn as one with other liquids (`bDrawnAsOne`), is a metal by seven tenths. Give it `Shows` and `PoolCovers` 1 with it), `Gleam` (experimental, for a metal in a dark place, loose, in a pool and as a creature's skin: a bright sky with a level edge and a few tall windows that only it sees, under what is truly round it, so that it is seen to be polished where there is hardly any light. 1 is as bright as white stone there: it goes by the level's sky light, with a quarter of that light's colour, and is nothing where there is none. What of it lies level, as a puddle or a pool does, stays an honest mirror: an even sky in it looks like pale paint. Every look comes with 0). |
 | The liquid where it runs, pours and lies | `Colour`, `RimColour`, `RimBy` (its own colour straight on and slantwise); `Takes`, `Scatters` (what a cm of it takes and scatters of red, green and blue: clear or cloudy, and of what colour in depth); `ScattersOn` (how much of that goes on nearly the way it came: 0 as it comes, the alabaster 0.84. The more, the less it glows in the air with a lamp behind it, and least where it is thin, a splash or a drop); `Shows`, `ShowsInAir`, `ShowsThin` (how much of its own colour shows over what is seen through it: 0, only what the light it takes leaves; 1, paint. `ShowsThin` is for what is thin and round, a drop or a thread; what is thin and flat goes by `ShowsInAir`. For a liquid that is to be clear leave the first two next to nothing, as water has them, 0.015: the engine lights that colour without shadows, and in a dark room a twentieth of a pale one is white paper. What is clear and round in the air, a drop or a strand, shows the lamps behind it as well, as a lens does: the less of its own colour it has there, the more); `Roughness`, `Shine`, `ShineInAir`; `SheenStraight`, `SheenSlant`, `SheenPower`, `SheenInAir` (how the sheen lies on it); `DeepensInAir`. |
 | What it leaves on skin | `CoatColour` (black: only wet, darker and glossy), `CoatShows` (how much a pool's coat hides of the skin), `CoatShowsLeft` (the same where loose liquid has run), `CoatTints` (how many cm of the liquid the skin is seen through: honey's 0.3 tints it golden and hides next to nothing; 0, the coat only paints), `CoatRoughness`, `CoatRoughnessOnCloth` (no smoother than this on what is worn: a film there follows the weave; 0.35 as it comes, thick liquids less), `CoatShine`, `CoatSheen`, `CoatGlow`; `CoatSpreads` (how far a drop of it goes: 1, as far as the drop wets; glue 10, for it is pressed out flat where it lies), `CoatSplat` (how thick, in cm, what an orb of it leaves where it bursts lies; glue 0.4; 0, only what its drops come to). |
 | The surface of a pool | `PoolColour`, `PoolRimColour`, `PoolRimByRides`, `PoolRimBySlant`, `PoolBrokenColour`, `PoolBrokenBy`; `PoolSheenStraight`, `PoolSheenSlant`, `PoolSheenPower`, `PoolSheenLevel`, `PoolPatchy`; `PoolGlowColour`, `PoolGlowStraight`, `PoolGlow`; `PoolRoughness`, `PoolShine`; `PoolCovers`, `PoolCoversShallow`, `PoolCoversBroken`, `PoolCoversBrokenShallow` (how much of the surface's own colour shows over what is seen down through it); `PoolSeenInto`, `PoolSeenIntoShallow` (how far one sees down into it, cm), `PoolTakes`, `PoolScatters`; `PoolShimmer`; and, experimental: `PoolNet` (0 to 4: how strongly small ripples run all over it, always and from every side; 0 as it comes, 0.4 a surface at rest that is alive; from 0.5 on they hide the rings that somebody strikes in it), `PoolNetWide` (how wide the widest of them are, cm; 22 as it comes), `PoolGlowDeep` (cm: so far behind the surface lies the light that it glows with, `PoolGlow`, as in a pool with its lamps on, seen through every wave; 0 as it comes, in the surface itself. For a pool that stands on its side: one in a floor glows evenly whatever this says). Materials that were made before 2026-12-26, 19:00 UTC, pass over these three. |

@@ -3,7 +3,7 @@
  *
  * A mirror shows what is round it, and in a dark hall that is dark: quicksilver there is black glass with a few sparks in it, however well it is polished. So that a metal can be told to be one in the dark too, there is, as far as its
  * look asks for that (Gleam), a bright sky round it over a level edge, with dark ground below and a few tall windows. It stands still in the world, so it runs over a body that turns or walks as what is truly there does, and what is
- * truly there is seen on top of it. It is as bright as the light that comes from all round there (the sky light of the level), and goes out where that does.
+ * truly there is seen on top of it. It is as bright as the light that comes from all round there (the sky light of the level), with a quarter of its colour, and goes out where that does.
  *
  * Read by the liquids' materials (SomaLiquidLooksCommandlet.cpp).
  */
@@ -32,7 +32,9 @@ float3 SomaLiquidGleam(FMaterialPixelParameters Parameters, float3 Colour, float
 		// (a lacquer over a metal throws a little of the brightest back as it is, and at a slant any metal throws back all colours alike)
 		const float Slant = pow(1.0 - saturate(dot(Parameters.WorldNormal, Parameters.CameraVector)), 5.0);
 		Is = lerp(Colour, 1.0, Slant) * lerp(Ground, Sky, smoothstep(-Blur, Blur, Goes.z)) + lerp(Colour, 1.0, 0.3) * (1.8 * Windows);
-		Is *= ResolvedView.SkyLightColor.rgb * Gleam;
+		// (as bright as the light from all round, with a quarter of its colour: a mirror under a sky of one strong colour takes that on whole, and silver in a blue-green light was turquoise)
+		const float3 Light = ResolvedView.SkyLightColor.rgb;
+		Is *= lerp(dot(Light, float3(0.2126, 0.7152, 0.0722)).xxx, Light, 0.25) * Gleam;
 	}
 	return Is;
 }

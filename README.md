@@ -107,6 +107,8 @@ All classes are available in C++ and Blueprint. [AGENTS.md](AGENTS.md) documents
 | `USomaLiquidComponent` | Pool with a wave simulation. |
 | `USomaSplashComponent` | Emits particles where a body enters or leaves a pool. |
 | `USomaUprightPoolComponent` | Vertical pool in a doorway or frame, without collision. Characters can pass through the surface. |
+| `USomaLiquidColumnComponent` | Narrow column of liquid along any path, with gravity toward the path (experimental). |
+| `USomaLiquidPillarComponent` | Wide upright column of liquid with gravity toward its axis, with bubbles and lamps, large enough for a body (experimental). |
 | `USomaMeltComponent` | Replaces a mesh with particles of the same shape and colour. |
 | `USomaColds` | Freezes particles and pools within a cone or sphere for a specified time. |
 | `USomaPoolIceComponent` | Collision for the frozen part of a pool. |

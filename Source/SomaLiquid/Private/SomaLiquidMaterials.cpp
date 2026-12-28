@@ -36,11 +36,14 @@ UMaterialInterface* USomaLiquidMaterials::BaseMaterial(ESomaLiquidSurface Surfac
 		TEXT("/SomaLiquid/Liquid/M_SomaLiquidMetal.M_SomaLiquidMetal"),
 		TEXT("/SomaLiquid/Liquid/M_SomaLiquidMetalPool.M_SomaLiquidMetalPool"),
 		TEXT("/SomaLiquid/Liquid/M_SomaLiquidWornMetal.M_SomaLiquidWornMetal"),
+		TEXT("/SomaLiquid/Liquid/M_SomaLiquidColumn.M_SomaLiquidColumn"),
+		TEXT("/SomaLiquid/Liquid/M_SomaLiquidBubble.M_SomaLiquidBubble"),
+		TEXT("/SomaLiquid/Liquid/M_SomaLiquidWithin.M_SomaLiquidWithin"),
 	};
 	static TWeakObjectPtr<UMaterialInterface> Loaded[UE_ARRAY_COUNT(Paths)];
 	const int32 Which = FMath::Clamp(int32(Surface), 0, int32(UE_ARRAY_COUNT(Paths)) - 1);
 	// (in content from before these were there, what does it as well as it can)
-	const ESomaLiquidSurface Instead = Surface == ESomaLiquidSurface::WornMetal ? ESomaLiquidSurface::Worn : Surface == ESomaLiquidSurface::Worn || Surface == ESomaLiquidSurface::Metal ? ESomaLiquidSurface::Loose
+	const ESomaLiquidSurface Instead = Surface == ESomaLiquidSurface::WornMetal ? ESomaLiquidSurface::Worn : Surface == ESomaLiquidSurface::Worn || Surface == ESomaLiquidSurface::Metal || Surface == ESomaLiquidSurface::Column ? ESomaLiquidSurface::Loose
 		: Surface == ESomaLiquidSurface::MetalPool ? ESomaLiquidSurface::Pool : Surface;
 	if (Instead != Surface)
 	{
@@ -70,7 +73,7 @@ UMaterialInterface* USomaLiquidMaterials::MaterialFor(ESomaLiquidSurface Surface
 {
 	if (Look.Metal > 0.5f)
 	{
-		Surface = Surface == ESomaLiquidSurface::Loose ? ESomaLiquidSurface::Metal : Surface == ESomaLiquidSurface::Pool ? ESomaLiquidSurface::MetalPool : Surface == ESomaLiquidSurface::Worn ? ESomaLiquidSurface::WornMetal : Surface;
+		Surface = Surface == ESomaLiquidSurface::Loose || Surface == ESomaLiquidSurface::Column ? ESomaLiquidSurface::Metal : Surface == ESomaLiquidSurface::Pool ? ESomaLiquidSurface::MetalPool : Surface == ESomaLiquidSurface::Worn ? ESomaLiquidSurface::WornMetal : Surface;
 	}
 	return BaseMaterial(Surface);
 }

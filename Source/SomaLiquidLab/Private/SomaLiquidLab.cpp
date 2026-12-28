@@ -31,6 +31,8 @@
 #include "SomaMeltComponent.h"
 #include "SomaSplashComponent.h"
 #include "SomaSpoutComponent.h"
+#include "SomaLiquidColumnComponent.h"
+#include "SomaLiquidPillarComponent.h"
 #include "SomaUprightPoolComponent.h"
 #include "UnrealClient.h"
 
@@ -245,6 +247,245 @@ void ASomaLiquidLab::Upright()
 	// (it mirrors the place all round and not what the picture has of the ball, which would be a smear)
 	CastChecked<ACameraActor>(Camera)->GetCameraComponent()->PostProcessSettings.ReflectionMethod = EReflectionMethod::None;
 	Lasts = 6.0;
+}
+
+void ASomaLiquidLab::Column()
+{
+	// Three columns whose gravity points to their own axes: a straight one from post to post, one that comes up out of the floor and winds round a pipe, and a ring. Balls go through all three, and the straight one lets go at the last touch and runs in again.
+	const auto Lays = [this](const TArray<FVector>& Through, float Radius, float Runs, bool bRing)
+	{
+		USomaLiquidColumnComponent* Is = NewObject<USomaLiquidColumnComponent>(Holds);
+		Is->Preset = ESomaLiquidPreset::Custom;
+		Is->Liquid = Of(ESomaLiquidPreset::Water);
+		Is->Points = Through;
+		Is->Radius = Radius;
+		Is->Runs = Runs;
+		Is->bRing = bRing;
+		Is->RegisterComponent();
+		return Is;
+	};
+	for (const double Side : { -1.0, 1.0 })
+	{
+		Put(SomaLiquidLab::Block, FVector(0.0, Side * 172.0, 70.0), FVector(24.0, 24.0, 140.0), SomaLiquidLab::Clay);
+	}
+	USomaLiquidColumnComponent* const Straight = Lays({ FVector(0.0, -162.0, 58.0), FVector(0.0, 162.0, 104.0) }, 2.4f, 90.f, false);
+	const FVector Pipe(110.0, 78.0, 0.0);
+	Put(SomaLiquidLab::Pipe, Pipe + FVector(0.0, 0.0, 95.0), FVector(18.0, 18.0, 190.0), SomaLiquidLab::Clay);
+	TArray<FVector> Winds = { Pipe + FVector(-34.0, 0.0, -4.0) };
+	for (int32 k = 0; k <= 20; ++k)
+	{
+		const double Turn = UE_DOUBLE_PI + 0.25 * UE_DOUBLE_PI * double(k);
+		Winds.Add(Pipe + FVector(24.0 * FMath::Cos(Turn), 24.0 * FMath::Sin(Turn), 20.0 + 7.0 * double(k)));
+	}
+	Winds.Add(Pipe + FVector(-4.0, 0.0, 176.0));
+	Lays(Winds, 2.8f, 120.f, false);
+	TArray<FVector> Round;
+	for (int32 k = 0; k < 8; ++k)
+	{
+		const double Turn = 0.25 * UE_DOUBLE_PI * double(k);
+		Round.Add(FVector(105.0 + 14.0 * FMath::Sin(Turn), -82.0 + 44.0 * FMath::Cos(Turn), 112.0 + 42.0 * FMath::Sin(Turn)));
+	}
+	Lays(Round, 3.f, 110.f, true);
+	// (thrown so that each meets the water: at that place, so long after it is let go)
+	const auto Meets = [this](const FVector& From, const FVector& There, double In, double Size, const FLinearColor& Colour)
+	{
+		Throws(From, (There - From) / In + FVector(0.0, 0.0, 490.0 * In), Size, Colour);
+	};
+	At(0.5, [Meets] { Meets(FVector(-190.0, -70.0, 60.0), FVector(0.0, -58.0, 73.0), 0.36, 16.0, SomaLiquidLab::Coral); });
+	At(1.6, [Meets] { Meets(FVector(-150.0, 130.0, 110.0), FVector(86.0, 88.0, 78.0), 0.5, 20.0, SomaLiquidLab::Sand); });
+	At(2.4, [Meets] { Meets(FVector(-170.0, -140.0, 90.0), FVector(95.0, -113.0, 84.0), 0.55, 18.0, SomaLiquidLab::Coral); });
+	At(3.8, [Straight] { Straight->bLetsGoWhenTouched = true; });
+	At(3.9, [Meets] { Meets(FVector(-190.0, -20.0, 60.0), FVector(0.0, -10.0, 80.0), 0.36, 16.0, SomaLiquidLab::Coral); });
+	At(5.7, [Straight] { Straight->bLetsGoWhenTouched = false; Straight->Fill(); });
+	Seen(FVector(-430.0, -70.0, 125.0), FVector(20.0, 0.0, 82.0), 385.0);
+	Lasts = 8.0;
+}
+
+void ASomaLiquidLab::Tube()
+{
+	// Columns whose paths move. A thick tube of water hangs from a beam with its lower end in the open and swings through three skittles: its axis is a pendulum of six masses that is worked out here, and the water is pulled after it.
+	// A ring turns beside it, for its component does.
+	const FVector Top(0.0, -10.0, 212.0);
+	constexpr int32 Links = 6;
+	constexpr double Link = 29.0;
+	Put(SomaLiquidLab::Block, Top + FVector(0.0, 0.0, 10.0), FVector(26.0, 90.0, 20.0), SomaLiquidLab::Clay);
+	struct FPendulum
+	{
+		TArray<FVector> At, Goes;
+		bool bHeld = true;
+	};
+	const TSharedRef<FPendulum> Axis = MakeShared<FPendulum>();
+	const double Raised = FMath::DegreesToRadians(62.0);
+	for (int32 k = 0; k <= Links; ++k)
+	{
+		Axis->At.Add(Top + FVector(0.0, -FMath::Sin(Raised), -FMath::Cos(Raised)) * (Link * double(k)));
+		Axis->Goes.Add(FVector::ZeroVector);
+	}
+	USomaLiquidColumnComponent* const Hangs = NewObject<USomaLiquidColumnComponent>(Holds);
+	Hangs->Preset = ESomaLiquidPreset::Custom;
+	Hangs->Liquid = Of(ESomaLiquidPreset::Water);
+	Hangs->Radius = 8.f;
+	Hangs->bOpenEnd = true;
+	Hangs->Pulls = 1500.f;
+	Hangs->Runs = 30.f;
+	Hangs->FlaresOver = 14.f;
+	Hangs->DropSize = 1.6f;
+	Hangs->Splashes = 0.8f;
+	Hangs->SetPoints(Axis->At, true);
+	Hangs->RegisterComponent();
+
+	USomaLiquidColumnComponent* const Ring = NewObject<USomaLiquidColumnComponent>(Holds);
+	Ring->Preset = ESomaLiquidPreset::Custom;
+	Ring->Liquid = Of(ESomaLiquidPreset::Water);
+	Ring->Points.Reset();
+	for (int32 k = 0; k < 8; ++k)
+	{
+		const double Turn = 0.25 * UE_DOUBLE_PI * double(k);
+		Ring->Points.Add(FVector(0.0, 38.0 * FMath::Cos(Turn), 38.0 * FMath::Sin(Turn)));
+	}
+	Ring->Radius = 3.f;
+	Ring->bRing = true;
+	Ring->SetWorldLocation(FVector(140.0, -150.0, 120.0));
+	Ring->RegisterComponent();
+
+	for (int32 k = 0; k < 3; ++k)
+	{
+		UStaticMeshComponent* const Skittle = Put(SomaLiquidLab::Pipe, FVector(0.0, -8.0 + 26.0 * double(k), 34.0 + 6.0 * double(k)), FVector(15.0, 15.0, 68.0 + 12.0 * double(k)), k == 1 ? SomaLiquidLab::Sand : SomaLiquidLab::Coral);
+		Skittle->SetSimulatePhysics(true);
+	}
+	At(0.4, [Axis] { Axis->bHeld = false; });
+	Always = [Axis, Hangs, Ring, Top](double Dt)
+	{
+		Ring->AddWorldRotation(FRotator(0.0, 100.0 * Dt, 0.0));
+		if (Axis->bHeld)
+		{
+			return;
+		}
+		constexpr int32 Steps = 8;
+		const double Each = Dt / double(Steps);
+		for (int32 n = 0; n < Steps; ++n)
+		{
+			const TArray<FVector> Was = Axis->At;
+			for (int32 k = 1; k <= Links; ++k)
+			{
+				Axis->Goes[k].Z -= 980.0 * Each;
+				Axis->At[k] += Axis->Goes[k] * Each;
+			}
+			for (int32 Round = 0; Round < 12; ++Round)
+			{
+				for (int32 k = 1; k <= Links; ++k)
+				{
+					const FVector Along = Axis->At[k] - Axis->At[k - 1];
+					const FVector Off = Along * (1.0 - Link / FMath::Max(Along.Size(), 1.0));
+					Axis->At[k] -= k == 1 ? Off : Off * 0.5;
+					Axis->At[k - 1] += k == 1 ? FVector::ZeroVector : Off * 0.5;
+				}
+			}
+			for (int32 k = 1; k <= Links; ++k)
+			{
+				Axis->Goes[k] = (Axis->At[k] - Was[k]) / Each * (1.0 - 0.15 * Each);
+			}
+		}
+		Hangs->SetPoints(Axis->At, true);
+	};
+	Seen(FVector(-430.0, 60.0, 120.0), FVector(0.0, -10.0, 108.0), 400.0);
+	Lasts = 6.0;
+}
+
+void ASomaLiquidLab::Pillar()
+{
+	// A wide column of water that stands in the open and is lit by itself, with air bubbles that rise in it and drive its flow. A ball goes right through. For a second one, which flies past, the water stretches out, spreads over the ball and draws it in, and there it floats:
+	// the component moves nobody, so the forces on the ball are this scene's own.
+	Dims(0.1f, 0.12f);
+	const FVector Foot(30.0, 0.0, 12.0);
+	Put(SomaLiquidLab::Pipe, Foot - FVector(0.0, 0.0, 6.0), FVector(132.0, 132.0, 12.0), SomaLiquidLab::Clay);
+	USomaLiquidPillarComponent* const Stands = NewObject<USomaLiquidPillarComponent>(Holds);
+	Stands->Preset = ESomaLiquidPreset::Custom;
+	Stands->Liquid = Of(ESomaLiquidPreset::Water);
+	Stands->Radius = 42.f;
+	Stands->Height = 205.f;
+	Stands->RoundedTop = 32.f;
+	Stands->Glow = FLinearColor(0.005f, 0.036f, 0.054f);
+	Stands->GlowDeep = 130.f;
+	Stands->GlowAtFoot = 14.f;
+	Stands->GlowAtTop = 11.f;
+	Stands->GlowEndsOver = 32.f;
+	Stands->Shines = 2.4f;
+	Stands->Ripples = 1.2f;
+	Stands->Swells = 1.6f;
+	Stands->SetWorldLocation(Foot);
+	Stands->RegisterComponent();
+	const TSharedRef<TWeakObjectPtr<UStaticMeshComponent>> Second = MakeShared<TWeakObjectPtr<UStaticMeshComponent>>();
+	At(0.6, [this, Foot]
+	{
+		const FVector From(-230.0, -60.0, 100.0), There = Foot + FVector(0.0, 6.0, 118.0);
+		Throws(From, (There - From) / 0.45 + FVector(0.0, 0.0, 490.0 * 0.45), 24.0, SomaLiquidLab::Coral);
+	});
+	At(2.6, [this, Second] { *Second = Throws(FVector(-62.0, -300.0, 95.0), FVector(0.0, 390.0, 330.0), 26.0, SomaLiquidLab::Sand); });
+	Always = [Stands, Second, Foot, bHas = false](double Dt) mutable
+	{
+		UStaticMeshComponent* const Ball = Second->Get();
+		if (!Ball)
+		{
+			return;
+		}
+		const FVector P = Ball->GetComponentLocation(), Goes = Ball->GetPhysicsLinearVelocity(), Off(P.X - Foot.X, P.Y - Foot.Y, 0.0);
+		if (!bHas && Off.Size() < 150.0)
+		{
+			// (to where the ball will be when the water is there)
+			Stands->ReachFor(P + Goes * 0.12, 24.f, 13.f);
+			FVector Out;
+			if (Stands->GetDistance(P, Out) < 14.f)
+			{
+				bHas = true;
+				Stands->Engulf(Ball->GetOwner(), P - Off.GetSafeNormal() * 13.0, 400.f);
+			}
+		}
+		if (bHas)
+		{
+			const FVector Want = -Off.GetClampedToMaxSize(20.0) * 10.0 + FVector(0.0, 0.0, 1.5 * (Foot.Z + 118.0 + 8.0 * FMath::Sin(1.7 * Stands->GetWorld()->GetTimeSeconds()) - P.Z));
+			Ball->AddForce(FVector(0.0, 0.0, 980.0) + (Want - Goes) * 9.0, NAME_None, true);
+			if (Stands->GetShareInside(Ball->GetOwner()) > 0.95f)
+			{
+				Stands->EndReach();
+				Stands->LetOff(Ball->GetOwner());
+			}
+		}
+	};
+	Seen(FVector(-430.0, -90.0, 130.0), FVector(10.0, 0.0, 112.0), 400.0);
+	Lasts = 7.0;
+}
+
+void ASomaLiquidLab::Streams()
+{
+	// For measuring: as many thin columns as asked for (-LiquidLabMany=<n>, 6 if it isn't), each 4 m long, one behind the other. They stand undisturbed for the first two seconds, and then a ball goes through each of them. With soma.ColumnTrace=1 the log says what
+	// each one costs.
+	int32 Many = 6;
+	FParse::Value(FCommandLine::Get(), TEXT("LiquidLabMany="), Many);
+	Many = FMath::Clamp(Many, 0, 40);
+	for (const double Side : { -1.0, 1.0 })
+	{
+		Put(SomaLiquidLab::Block, FVector(150.0, Side * 210.0, 70.0), FVector(340.0, 20.0, 140.0), SomaLiquidLab::Clay);
+	}
+	for (int32 k = 0; k < Many; ++k)
+	{
+		const double Ahead = 300.0 * (double(k) + 0.5) / double(Many), High = 24.0 + 92.0 * FMath::Frac(0.618 * double(k));
+		USomaLiquidColumnComponent* const Is = NewObject<USomaLiquidColumnComponent>(Holds);
+		Is->Preset = ESomaLiquidPreset::Custom;
+		Is->Liquid = Of(ESomaLiquidPreset::Water);
+		Is->Points = { FVector(Ahead, -202.0, High), FVector(Ahead, 202.0, High) };
+		Is->Radius = 2.6f;
+		Is->DropSize = 1.6f;
+		Is->RegisterComponent();
+		At(2.0 + 0.05 * double(k), [this, Ahead, High, k]
+		{
+			const FVector There(Ahead, -120.0 + 240.0 * FMath::Frac(0.382 * double(k)), High);
+			const FVector From = There + FVector(-60.0, 0.0, 50.0);
+			Throws(From, (There - From) / 0.2 + FVector(0.0, 0.0, 98.0), 16.0, k % 2 == 0 ? SomaLiquidLab::Coral : SomaLiquidLab::Sand);
+		});
+	}
+	Seen(FVector(-330.0, -40.0, 150.0), FVector(120.0, 0.0, 66.0), 430.0);
+	Lasts = 5.0;
 }
 
 void ASomaLiquidLab::Title()
@@ -583,12 +824,19 @@ USomaLiquidComponent* ASomaLiquidLab::Basin(ESomaLiquidPreset Preset, const FVec
 	return Pool;
 }
 
-void ASomaLiquidLab::Throws(const FVector& From, const FVector& Going, double Size, const FLinearColor& Colour)
+UStaticMeshComponent* ASomaLiquidLab::Throws(const FVector& From, const FVector& Going, double Size, const FLinearColor& Colour)
 {
 	UStaticMeshComponent* Its = Put(SomaLiquidLab::Ball, From, FVector(Size), Colour);
 	Its->SetCollisionProfileName(TEXT("PhysicsActor"));
 	Its->SetSimulatePhysics(true);
 	Its->SetPhysicsLinearVelocity(Going);
+	return Its;
+}
+
+void ASomaLiquidLab::Dims(float Sunlight, float Skylight)
+{
+	Sun->GetLightComponent()->SetIntensity(5.f * Sunlight);
+	Sky->GetLightComponent()->SetIntensity(Skylight);
 }
 
 void ASomaLiquidLab::Seen(const FVector& From, const FVector& Middle, double Wide)
@@ -636,7 +884,8 @@ void ASomaLiquidLab::Room()
 	Sun->GetLightComponent()->SetMobility(EComponentMobility::Movable);
 	Sun->GetLightComponent()->SetIntensity(5.f);
 	Sun->SetActorRotation(Shines);
-	if (ASkyLight* Sky = World->SpawnActorDeferred<ASkyLight>(ASkyLight::StaticClass(), FTransform::Identity))
+	Sky = World->SpawnActorDeferred<ASkyLight>(ASkyLight::StaticClass(), FTransform::Identity);
+	if (Sky)
 	{
 		// (a real place all round, that nobody sees but in what mirrors it: the one that Unreal shows its materials in)
 		USkyLightComponent* Its = Sky->GetLightComponent();
@@ -690,13 +939,22 @@ void ASomaLiquidLab::StartPlay()
 			Sets(Name, Value);
 		}
 	}
+	All.Reset();
+	FParse::Value(Told, TEXT("LiquidLabStills="), All, false);
+	All.ParseIntoArray(Each, TEXT(","));
+	for (const FString& One : Each)
+	{
+		Stills.Add(FCString::Atod(*One));
+	}
+	Stills.Sort();
 	GAreScreenMessagesEnabled = false;
 
 	Super::StartPlay();
 	Room();
 	const TPair<const TCHAR*, void (ASomaLiquidLab::*)()> Scenes[] = {
 		{ TEXT("honey"), &ASomaLiquidLab::Honey }, { TEXT("kinds"), &ASomaLiquidLab::Kinds }, { TEXT("splash"), &ASomaLiquidLab::Splash },
-		{ TEXT("ice"), &ASomaLiquidLab::Ice }, { TEXT("melt"), &ASomaLiquidLab::Melt }, { TEXT("upright"), &ASomaLiquidLab::Upright }, { TEXT("title"), &ASomaLiquidLab::Title } };
+		{ TEXT("ice"), &ASomaLiquidLab::Ice }, { TEXT("melt"), &ASomaLiquidLab::Melt }, { TEXT("upright"), &ASomaLiquidLab::Upright }, { TEXT("title"), &ASomaLiquidLab::Title },
+		{ TEXT("column"), &ASomaLiquidLab::Column }, { TEXT("tube"), &ASomaLiquidLab::Tube }, { TEXT("pillar"), &ASomaLiquidLab::Pillar }, { TEXT("streams"), &ASomaLiquidLab::Streams } };
 	for (const auto& Is : Scenes)
 	{
 		if (Scene.Equals(Is.Key, ESearchCase::IgnoreCase))
@@ -708,6 +966,10 @@ void ASomaLiquidLab::StartPlay()
 	{
 		UE_LOG(LogSomaLiquidLab, Error, TEXT("there is no scene '%s'"), *Scene);
 		FPlatformMisc::RequestExit(false);
+	}
+	if (Stills.Num() > 0)
+	{
+		Lasts = Stills.Last() + 1.0 / SomaLiquidLab::Rate;
 	}
 	// (a mesh that this Unreal has not prepared before is neither solid nor seen until it has)
 	FAssetCompilingManager::Get().FinishAllCompilation();
@@ -744,7 +1006,8 @@ void ASomaLiquidLab::Tick(float DeltaSeconds)
 	if (bFilm && GEngine->GameViewport)
 	{
 		// Only what is kept is drawn, and before the first picture a few, for light and shadow to be there.
-		const bool bKept = Now > -0.5 * Dt && Now < Lasts + (Joins > 0.0 ? Joins - 0.5 * Dt : 0.0) && Frame % 2 == 0;
+		const bool bStill = Stills.IsValidIndex(Pictures) && Now > Stills[Pictures] - 0.5 * Dt;
+		const bool bKept = Stills.Num() > 0 ? bStill : Now > -0.5 * Dt && Now < Lasts + (Joins > 0.0 ? Joins - 0.5 * Dt : 0.0) && Frame % 2 == 0;
 		GEngine->GameViewport->bDisableWorldRendering = !bKept && !(Now < 0.0 && Frame % 10 == 0);
 		if (bKept)
 		{
