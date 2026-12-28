@@ -3746,7 +3746,7 @@ void FSomaFluidSolver::Substep(float Dt, const FSomaFluidSolids& Solids, int32 W
 	Spend(7);
 }
 
-float FSomaFluidSolver::HowOften(float Dt) const
+float FSomaFluidSolver::HowOften(float Dt, bool bCarried) const
 {
 	// (slow liquid: a step may be so much longer than it is given, for that saves most frames a whole one)
 	const float Slowest = StepsASecond / (1.f + StepStretch);
@@ -3759,18 +3759,28 @@ float FSomaFluidSolver::HowOften(float Dt) const
 	// in this frame: then it is given those.)
 	const int32 Num = At.Num(), Few = FMath::FloorToInt32(FMath::Clamp(MayBeQuick, 0.f, 1.f) * float(Num));
 	const bool bBeside = Rides.Num() == Num && RideGoing.Num() == Num;
-	const float TooFast = FMath::Square(float(FMath::Max(FMath::CeilToInt32(Dt * Slowest), 1)) / FMath::Max(Dt, 1.e-6f) * GoesAtMost * Spacing);
+	// (how long such a step is in this frame: longer than an even share of it for each, where the frame takes more than MostSteps)
+	const float Often = FMath::Max(Slowest, 1.f), Each = FMath::Max(WillGo(Dt, Often) / float(StepsFor(Dt, Often)), 1.e-6f);
+	// (and not one may go further in it than by all the short hops there are: what is left of its way it goes at once, and through a hand or a sheet that is in it)
+	const float TooFast = FMath::Square(GoesAtMost * Spacing / Each), TooFar = FMath::Square(float(MostHops) * Spacing / Each);
 	float Quickest = 0.f;
 	int32 TooQuick = 0;
+	bool bTooFar = false;
 	for (int32 i = 0; i < Num; ++i)
 	{
 		if (Neighbours[i] >= 8 || Age[i] == 0.f)
 		{
 			Quickest = FMath::Max(Quickest, Going[i].SizeSquared());
-			TooQuick += Few > 0 && (bBeside ? Going[i] - RideGoing[i] * Rides[i] : Going[i]).SizeSquared() > TooFast ? 1 : 0;
+			if (Few > 0)
+			{
+				// (by what carries it now, where that is known: a coat on a limb that has just stopped goes on past it as the limb went)
+				const float Past = (bCarried ? Going[i] - Carried[i] : bBeside ? Going[i] - RideGoing[i] * Rides[i] : Going[i]).SizeSquared();
+				TooQuick += Past > TooFast ? 1 : 0;
+				bTooFar |= Past > TooFar;
+			}
 		}
 	}
-	return Few > 0 && TooQuick <= Few ? FMath::Max(Slowest, 1.f) : FMath::Max3(Slowest, FMath::Sqrt(Quickest) / (GoesAtMost * Spacing), 1.f);
+	return Few > 0 && TooQuick <= Few && !bTooFar ? Often : FMath::Max3(Slowest, FMath::Sqrt(Quickest) / (GoesAtMost * Spacing), 1.f);
 }
 
 int32 FSomaFluidSolver::StepsFor(float Dt) const
@@ -3780,7 +3790,9 @@ int32 FSomaFluidSolver::StepsFor(float Dt) const
 
 int32 FSomaFluidSolver::StepsFor(float Dt, float Often) const
 {
-	return FMath::Clamp(FMath::CeilToInt32(Dt * Often), 1, FMath::Max(MostSteps, 1));
+	// (a frame that is a little longer than the steps of slow liquid cover is long because there is much to do in it: rather than be worked out once more, that liquid falls behind by the little, WillGo)
+	const float Lags = Often <= FMath::Max(StepsASecond / (1.f + StepStretch), 1.f) ? 1.f - MayLag : 1.f;
+	return FMath::Clamp(FMath::CeilToInt32(Dt * Often * Lags), 1, FMath::Max(MostSteps, 1));
 }
 
 float FSomaFluidSolver::WillGo(float Dt) const
@@ -3802,6 +3814,7 @@ void FSomaFluidSolver::Step(float Dt, const FSomaFluidSolids& Solids)
 	LastDt = Dt;
 	LastSteps = 0;
 	LastRounds = 0;
+	LastWent = 0.f;
 	if (Num() == 0 || Dt <= 1.e-6f)
 	{
 		PushOf.Reset();
@@ -4005,7 +4018,7 @@ void FSomaFluidSolver::Step(float Dt, const FSomaFluidSolids& Solids)
 	}
 	RodeLastFastest = FMath::Sqrt(LastFastest);
 	JumpedLast = JumpedNow.load(std::memory_order_relaxed);
-	const float Often = HowOften(Dt);
+	const float Often = HowOften(Dt, true);
 	const int32 Steps = StepsFor(Dt, Often);
 	// A step is never longer than the liquid is made for. (A frame that is long, a game going at fewer frames a
 	// second than MostSteps steps cover, used to be cut into MostSteps longer steps: and at steps twice as long a

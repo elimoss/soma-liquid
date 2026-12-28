@@ -1438,6 +1438,72 @@ namespace
 		return SomaLiquidLooksSave(Graph);
 	}
 
+	/** The map of the films of up to four liquids on a mesh, and how each of the four looks (SomaLiquidLooksFilmMap says which numbers those are), for a material's nodes. */
+	struct FSomaLiquidLooksMap
+	{
+		UMaterialExpressionTextureSampleParameter2D* Map = nullptr;
+		UMaterialExpression* Looks[12] = {};
+
+		/** A node of code reads all of it: "Map", and of each of the four, by its number, "C0" its colour, "K0" its coat and "D0" its tint. */
+		void ReadBy(UMaterialExpressionCustom* Node) const
+		{
+			const auto Reads = [Node](const TCHAR* As, UMaterialExpression* From)
+			{
+				// (all four of its numbers: the sixth of its outputs)
+				FCustomInput& Input = Node->Inputs.AddDefaulted_GetRef();
+				Input.InputName = As;
+				Input.Input.Connect(5, From);
+			};
+			Reads(TEXT("Map"), Map);
+			static const TCHAR* const Names[12] = { TEXT("C0"), TEXT("K0"), TEXT("D0"), TEXT("C1"), TEXT("K1"), TEXT("D1"), TEXT("C2"), TEXT("K2"), TEXT("D2"), TEXT("C3"), TEXT("K3"), TEXT("D3") };
+			for (int32 k = 0; k < 12; ++k)
+			{
+				Reads(Names[k], Looks[k]);
+			}
+		}
+	};
+
+	FSomaLiquidLooksMap SomaLiquidLooksMapped(FSomaLiquidLooksGraph& Graph)
+	{
+		FSomaLiquidLooksMap Is;
+		Is.Map = Graph.Add<UMaterialExpressionTextureSampleParameter2D>();
+		Is.Map->ParameterName = TEXT("WetMap");
+		Is.Map->Group = TEXT("Drawn");
+		// (Where a place of the texture is in the map: there as well, or on the page that this material of the mesh has for a texture that lies this way round. FSomaWetMapGpu::PlaceOn. The first texture coordinates of the mesh, whatever else a material has under the name "Said".)
+		UMaterialExpression** const Said = Graph.Nodes.Find(TEXT("Said"));
+		UMaterialExpression* const Told = Said ? *Said : nullptr;
+		Graph.Nodes.Remove(TEXT("Said"));
+		UMaterialExpressionCustom* Place = Graph.Code(CMOT_Float2, { TEXT("UV=Said") }, TEXT(
+			"float4 Page = Parameters.UnMirrored < 0.0 ? WetPageMirrored : WetPage;\n"
+			"float2 Half = 0.5 * WetTexel.xy;\n"
+			"return all(Page.zw > 0.999) ? UV : Page.xy + clamp(frac(UV) * Page.zw, Half, Page.zw - Half);"));
+		if (Told)
+		{
+			Graph.Nodes.Add(TEXT("Said"), Told);
+		}
+		for (const TCHAR* const Name : { TEXT("WetPage"), TEXT("WetPageMirrored"), TEXT("WetTexel") })
+		{
+			UMaterialExpressionVectorParameter* Given = Graph.Add<UMaterialExpressionVectorParameter>();
+			Given->ParameterName = Name;
+			Given->DefaultValue = FLinearColor(0.f, 0.f, 1.f, 1.f);
+			Given->Group = TEXT("Drawn");
+			FCustomInput& Input = Place->Inputs.AddDefaulted_GetRef();
+			Input.InputName = Name;
+			Input.Input.Connect(5, Given);
+		}
+		Is.Map->Coordinates.Connect(0, Place);
+		Is.Map->AutoSetSampleType();
+		for (int32 k = 0; k < 12; ++k)
+		{
+			UMaterialExpressionVectorParameter* Given = Graph.Add<UMaterialExpressionVectorParameter>();
+			Given->ParameterName = FName(*FString::Printf(TEXT("Film%d%s"), k / 3, k % 3 == 0 ? TEXT("Colour") : k % 3 == 1 ? TEXT("Coat") : TEXT("Tint")));
+			Given->DefaultValue = FLinearColor(0.f, 0.f, 0.f, 0.f);
+			Given->Group = TEXT("Drawn");
+			Is.Looks[k] = Given;
+		}
+		return Is;
+	}
+
 	/**
 	 * What up to four liquids leave on a mesh, by a map over its texture space (FSomaWetMap): "WetMap" says how much
 	 * of each there is at each point (its red, green, blue and alpha); "Film0Colour" to "Film3Colour" are their
@@ -1454,51 +1520,11 @@ namespace
 		Material->TwoSided = false;
 		Graph.UsedWith(TEXT("bUsedWithSkeletalMesh"));
 		Graph.UsedWith(TEXT("bUsedWithMorphTargets"));
-		UMaterialExpressionTextureSampleParameter2D* Map = Graph.Add<UMaterialExpressionTextureSampleParameter2D>();
-		Map->ParameterName = TEXT("WetMap");
-		Map->Group = TEXT("Drawn");
-		// (Where a place of the texture is in the map: there as well, or on the page that this material of the mesh has for a texture that lies this way round. FSomaWetMapGpu::PlaceOn.)
-		UMaterialExpressionCustom* Place = Graph.Code(CMOT_Float2, { TEXT("UV=Said") }, TEXT(
-			"float4 Page = Parameters.UnMirrored < 0.0 ? WetPageMirrored : WetPage;\n"
-			"float2 Half = 0.5 * WetTexel.xy;\n"
-			"return all(Page.zw > 0.999) ? UV : Page.xy + clamp(frac(UV) * Page.zw, Half, Page.zw - Half);"));
-		for (const TCHAR* const Name : { TEXT("WetPage"), TEXT("WetPageMirrored"), TEXT("WetTexel") })
-		{
-			UMaterialExpressionVectorParameter* Given = Graph.Add<UMaterialExpressionVectorParameter>();
-			Given->ParameterName = Name;
-			Given->DefaultValue = FLinearColor(0.f, 0.f, 1.f, 1.f);
-			Given->Group = TEXT("Drawn");
-			FCustomInput& Input = Place->Inputs.AddDefaulted_GetRef();
-			Input.InputName = Name;
-			Input.Input.Connect(5, Given);
-		}
-		Map->Coordinates.Connect(0, Place);
-		Map->AutoSetSampleType();
-		UMaterialExpression* Looks[12] = {};
-		for (int32 k = 0; k < 12; ++k)
-		{
-			UMaterialExpressionVectorParameter* Given = Graph.Add<UMaterialExpressionVectorParameter>();
-			Given->ParameterName = FName(*FString::Printf(TEXT("Film%d%s"), k / 3, k % 3 == 0 ? TEXT("Colour") : k % 3 == 1 ? TEXT("Coat") : TEXT("Tint")));
-			Given->DefaultValue = FLinearColor(0.f, 0.f, 0.f, 0.f);
-			Given->Group = TEXT("Drawn");
-			Looks[k] = Given;
-		}
-		const auto Node = [&Graph, Map, &Looks](ECustomMaterialOutputType Type, bool bSheen, const TCHAR* Text)
+		const FSomaLiquidLooksMap Films = SomaLiquidLooksMapped(Graph);
+		const auto Node = [&Graph, &Films](ECustomMaterialOutputType Type, bool bSheen, const TCHAR* Text)
 		{
 			UMaterialExpressionCustom* Made = bSheen ? Graph.Code(Type, { TEXT("Faces"), TEXT("Looks"), TEXT("At=World"), TEXT("T") }, FString()) : Graph.Code(Type, {}, FString());
-			const auto Reads = [Made](const TCHAR* As, UMaterialExpression* From)
-			{
-				// (all four of its numbers: the sixth of its outputs)
-				FCustomInput& Input = Made->Inputs.AddDefaulted_GetRef();
-				Input.InputName = As;
-				Input.Input.Connect(5, From);
-			};
-			Reads(TEXT("Map"), Map);
-			static const TCHAR* const Names[12] = { TEXT("C0"), TEXT("K0"), TEXT("D0"), TEXT("C1"), TEXT("K1"), TEXT("D1"), TEXT("C2"), TEXT("K2"), TEXT("D2"), TEXT("C3"), TEXT("K3"), TEXT("D3") };
-			for (int32 k = 0; k < 12; ++k)
-			{
-				Reads(Names[k], Looks[k]);
-			}
+			Films.ReadBy(Made);
 			Made->Code = FString(TEXT(
 				"float4 W = saturate(Map);\n"
 				"float All = dot(W, 1.0);\n"
@@ -1524,6 +1550,178 @@ namespace
 		Material->GetEditorOnlyData()->Roughness.Connect(0, Roughness);
 		Material->GetEditorOnlyData()->Specular.Connect(0, Shines);
 		Material->GetEditorOnlyData()->Opacity.Connect(0, Hides);
+		return SomaLiquidLooksSave(Graph);
+	}
+
+	/**
+	 * The films of up to four liquids on a skinned mesh, as M_SomaLiquidFilmMap draws them, and on top of them the thick coat that a viscous liquid leaves (ESomaLiquidSurface::Thick, FSomaLiquidLook::CoatThick): an overlay on the mesh whose vertices stand out by as much as the coat
+	 * is thick. A mesh's material has room for one overlay, so films and coat are drawn by this one. "ThickMap" is the volume texture that says how thick the coat is over the mesh's reference pose, "ThickFrom" where that volume begins (xyz) and how wide a voxel is (w), "ThickSize" how large
+	 * it is (all in cm); "Thick0Colour" to "Thick3Colour" are the colours of a thick coat of each of the four, with how much of them shows as the alpha; "Thick0Coat" to "Thick3Coat", how rough it is, how much it throws back, how much of the rim's colour it has at a slant, and whether that
+	 * liquid leaves a thick coat at all. The rest of the numbers are those of M_SomaLiquidFilmMap, and what light does inside the coat goes by the look that is set with USomaLiquidMaterials::ApplyLook. (SomaLiquidThick.ush.)
+	 */
+	bool SomaLiquidLooksThick()
+	{
+		FSomaLiquidLooksGraph Graph = SomaLiquidLooksBegin(TEXT("M_SomaLiquidThick"));
+		UMaterial* Material = Graph.Material;
+		Material->TwoSided = false;
+		Material->SetShadingModel(MSM_SingleLayerWater);
+		Material->BlendMode = BLEND_Masked;
+		Material->OpacityMaskClipValue = 0.5f;
+		Material->bTangentSpaceNormal = false;
+		Graph.UsedWith(TEXT("bUsedWithSkeletalMesh"));
+		Graph.UsedWith(TEXT("bUsedWithMorphTargets"));
+		const auto Four = [&Graph](const TCHAR* Name, const FLinearColor& AsItComes = FLinearColor(0.f, 0.f, 0.f, 0.f))
+		{
+			UMaterialExpressionVectorParameter* Given = Graph.Add<UMaterialExpressionVectorParameter>();
+			Given->ParameterName = Name;
+			Given->DefaultValue = AsItComes;
+			Given->Group = TEXT("Drawn");
+			return Given;
+		};
+		// (All four numbers of a vector parameter are the sixth of its outputs.)
+		const auto Reads = [](UMaterialExpressionCustom* Node, const TCHAR* As, UMaterialExpression* From, int32 Output = 0)
+		{
+			FCustomInput& Input = Node->Inputs.AddDefaulted_GetRef();
+			Input.InputName = As;
+			Input.Input.Connect(Output, From);
+		};
+		const auto Code = [&Graph](ECustomMaterialOutputType Type, std::initializer_list<const TCHAR*> Names, const FString& Text)
+		{
+			UMaterialExpressionCustom* Made = Graph.Code(Type, Names, Text);
+			Made->IncludeFilePaths.Add(TEXT("/Plugin/SomaLiquid/Private/SomaLiquidThick.ush"));
+			return Made;
+		};
+
+		// How thick the coat is: read at each vertex, to move it out, and at each pixel, with how that changes round it. Where a vertex is in the reference pose is known in the vertex shader only, and goes on to the pixels from there.
+		UMaterialExpressionTextureObjectParameter* Volume = Graph.Add<UMaterialExpressionTextureObjectParameter>();
+		Volume->ParameterName = TEXT("ThickMap");
+		Volume->Group = TEXT("Drawn");
+		Volume->Texture = LoadObject<UTexture>(nullptr, TEXT("/Engine/EngineResources/DefaultVolumeTexture.DefaultVolumeTexture"));
+		Volume->AutoSetSampleType();
+		UMaterialExpressionVectorParameter* From = Four(TEXT("ThickFrom"), FLinearColor(0.f, 0.f, 0.f, 1.f));
+		UMaterialExpressionVectorParameter* Size = Four(TEXT("ThickSize"), FLinearColor(1.f, 1.f, 1.f, 0.f));
+		const auto Number = [&Graph](const TCHAR* Name, float AsItComes)
+		{
+			CastChecked<UMaterialExpressionScalarParameter>(Graph.Parameter(Name))->DefaultValue = AsItComes;
+		};
+		Number(TEXT("ThickEdge"), 0.05f);
+		Number(TEXT("ThickRound"), 0.35f);
+		Number(TEXT("ThickLifts"), 0.04f);
+		UMaterialExpressionPreSkinnedPosition* Rest = Graph.Add<UMaterialExpressionPreSkinnedPosition>();
+		UMaterialExpressionVertexNormalWS* Out = Graph.Add<UMaterialExpressionVertexNormalWS>();
+		UMaterialExpressionCustom* Stands = Code(CMOT_Float3, { TEXT("ThickEdge"), TEXT("ThickRound"), TEXT("ThickLifts") },
+			TEXT("const float2 Is = SomaThickAt(Volume, VolumeSampler, Rest, From, Size);\n"
+				"return normalize(Out) * (ThickLifts + SomaThickRise(Is.x, Is.y, ThickEdge, ThickRound).x);"));
+		Reads(Stands, TEXT("Volume"), Volume);
+		Reads(Stands, TEXT("Rest"), Rest);
+		Reads(Stands, TEXT("From"), From, 5);
+		Reads(Stands, TEXT("Size"), Size);
+		Reads(Stands, TEXT("Out"), Out);
+		UMaterialExpressionVertexInterpolator* Carried = Graph.Add<UMaterialExpressionVertexInterpolator>();
+		Carried->Input.Connect(0, Rest);
+		UMaterialExpressionCustom* Seen = Code(CMOT_Float4, { TEXT("ThickEdge"), TEXT("ThickRound") }, TEXT("return SomaThickSeen(Volume, VolumeSampler, Rest, From, Size, ThickEdge, ThickRound);"));
+		Reads(Seen, TEXT("Volume"), Volume);
+		Reads(Seen, TEXT("Rest"), Carried);
+		Reads(Seen, TEXT("From"), From, 5);
+		Reads(Seen, TEXT("Size"), Size);
+		Graph.Nodes.Add(TEXT("Seen"), Seen);
+		UMaterialExpressionWorldPosition* Near = Graph.Add<UMaterialExpressionWorldPosition>();
+		Near->WorldPositionShaderOffset = WPT_CameraRelative;
+		UMaterialExpressionCustom* Faces = Code(CMOT_Float3, { TEXT("Seen") }, TEXT("return SomaThickFaces(Seen, Out, At, Rest);"));
+		Reads(Faces, TEXT("Out"), Out);
+		Reads(Faces, TEXT("At"), Near);
+		Reads(Faces, TEXT("Rest"), Carried);
+		Graph.Nodes.Add(TEXT("Faces"), Faces);
+
+		// The films under it, and how all of it looks: one node, with an output for each thing that the material asks for.
+		const FSomaLiquidLooksMap Films = SomaLiquidLooksMapped(Graph);
+		UMaterialExpressionCustom* Looks = Code(CMOT_Float3, { TEXT("Seen"), TEXT("Faces"), TEXT("Looks"), TEXT("At=World"), TEXT("T"), TEXT("RimColour"), TEXT("Takes") }, FString(SomaLiquidLooksFilmSheen) + TEXT(
+			"const float4 Films[4] = { C0, C1, C2, C3 }, Coats[4] = { K0, K1, K2, K3 }, Tints[4] = { D0, D1, D2, D3 }, Thicks[4] = { T0, T1, T2, T3 }, Bodies[4] = { B0, B1, B2, B3 };\n"
+			"const FSomaThickLook Is = SomaThickLooks(Map, Seen.w, SomaThickAt(Volume, VolumeSampler, Rest, From, Size).y, Films, Coats, Tints, Thicks, Bodies, RimColour, Takes, Faces, Looks, Rainbow, Much);\n"
+			"Glows = Is.Glows;\n"
+			"Stops = Is.Stops;\n"
+			"Covers = Is.Covers;\n"
+			"Rough = Is.Roughness;\n"
+			"Shines = Is.Shines;\n"
+			"Metal = Is.Metal;\n"
+			"return Is.Colour;"));
+		Films.ReadBy(Looks);
+		Reads(Looks, TEXT("Volume"), Volume);
+		Reads(Looks, TEXT("Rest"), Carried);
+		Reads(Looks, TEXT("From"), From, 5);
+		Reads(Looks, TEXT("Size"), Size);
+		for (int32 k = 0; k < 4; ++k)
+		{
+			Reads(Looks, *FString::Printf(TEXT("T%d"), k), Four(*FString::Printf(TEXT("Thick%dColour"), k)), 5);
+			Reads(Looks, *FString::Printf(TEXT("B%d"), k), Four(*FString::Printf(TEXT("Thick%dCoat"), k)), 5);
+		}
+		for (const TPair<const TCHAR*, ECustomMaterialOutputType>& Each : { TPair<const TCHAR*, ECustomMaterialOutputType>(TEXT("Glows"), CMOT_Float3), TPair<const TCHAR*, ECustomMaterialOutputType>(TEXT("Stops"), CMOT_Float3), TPair<const TCHAR*, ECustomMaterialOutputType>(TEXT("Covers"), CMOT_Float1),
+			TPair<const TCHAR*, ECustomMaterialOutputType>(TEXT("Rough"), CMOT_Float1), TPair<const TCHAR*, ECustomMaterialOutputType>(TEXT("Shines"), CMOT_Float1), TPair<const TCHAR*, ECustomMaterialOutputType>(TEXT("Metal"), CMOT_Float1) })
+		{
+			FCustomOutput& Output = Looks->AdditionalOutputs.AddDefaulted_GetRef();
+			Output.OutputName = Each.Key;
+			Output.OutputType = Each.Value;
+		}
+		Looks->RebuildOutputs();
+		const int32 Glows = 1, Stops = 2, Covers = 3, Rough = 4, Shines = 5, Metal = 6;
+
+		// How far behind it the nearest thing is that is seen through it: the mesh, or past the mesh's outline whatever is behind that.
+		UClass* const DepthKind = FindFirstObject<UClass>(TEXT("MaterialExpressionSceneDepthWithoutWater"), EFindFirstObjectOptions::NativeFirst);
+		if (!DepthKind)
+		{
+			UE_LOG(LogSomaLiquid, Error, TEXT("SomaLiquidLooks: this engine has no node for the depth behind its water"));
+			return false;
+		}
+		UMaterialExpression* BehindIt = NewObject<UMaterialExpression>(Material, DepthKind);
+		Material->GetExpressionCollection().AddExpression(BehindIt);
+		Graph.Nodes.Add(TEXT("BehindIt"), BehindIt);
+		Graph.Nodes.Add(TEXT("ToIt"), Graph.Add<UMaterialExpressionPixelDepth>());
+
+		// What it takes and scatters of the light: the engine's water does that all the way from the surface to what is behind, so it is told less for each cm by as much as the liquid is less than that way (as in M_SomaLiquidLayer).
+		UMaterialExpressionCustom* Part = Code(CMOT_Float1, { TEXT("Seen"), TEXT("Faces"), TEXT("Looks"), TEXT("BehindIt"), TEXT("ToIt") },
+			TEXT("const float C = saturate(abs(dot(normalize(Faces), normalize(Looks))));\n"
+				"return min(Seen.w / sqrt(1.0 - (1.0 - C * C) / (1.45 * 1.45)) / max(BehindIt - ToIt, 0.01), 1.0);"));
+		Graph.Nodes.Add(TEXT("Part"), Part);
+		UMaterialExpressionCustom* Absorbs = Code(CMOT_Float3, { TEXT("Takes"), TEXT("Part"), TEXT("BehindIt"), TEXT("ToIt") }, TEXT("return Takes * Part + Films / max(BehindIt - ToIt, 0.01);"));
+		Reads(Absorbs, TEXT("Films"), Looks, Stops);
+		Graph.Nodes.Add(TEXT("Absorbs"), Absorbs);
+		UMaterialExpressionCustom* ScattersHere = Code(CMOT_Float3, { TEXT("Scatters"), TEXT("Part") }, TEXT("return Scatters * Part;"));
+		Graph.Nodes.Add(TEXT("ScattersHere"), ScattersHere);
+		UMaterialExpressionSingleLayerWaterMaterialOutput* Water = Graph.Add<UMaterialExpressionSingleLayerWaterMaterialOutput>();
+		Water->AbsorptionCoefficients.Connect(0, Absorbs);
+		Water->ScatteringCoefficients.Connect(0, ScattersHere);
+		// (The mist between it and what is seen past the mesh's outline: SomaLiquidMist.ush.)
+		UMaterialExpressionCustom* Mist = Code(CMOT_Float4, { TEXT("BehindIt"), TEXT("ToIt") }, TEXT("return SomaLiquidMist(Parameters, ToIt, BehindIt);"));
+		Mist->IncludeFilePaths.Add(TEXT("/Plugin/SomaLiquid/Private/SomaLiquidMist.ush"));
+		Graph.Nodes.Add(TEXT("Mist"), Mist);
+		Water->ColorScaleBehindWater.Connect(0, Graph.Code(CMOT_Float3, { TEXT("Mist") }, TEXT("return Mist.aaa;")));
+		// The light that lamps send through it, as through the loose liquid (SomaLiquidLamps.ush), which stands for the light from the walls round it as well: the engine gives its water none of that, and the side of a coat that is turned away from the lamps was much darker than a film on
+		// skin beside it. It is reckoned as if what the coat lies on were of the liquid, too, 12 cm of it, and not by the coat's own thickness: past the mesh's outline that is only a few points of the picture wide, and what a lamp sent through it from behind drew a bright line all round.
+		// "ThickThrough": how much of it there is. (All of it is what a limb of nothing but glue would let through, and a coat that lets as much through glows.)
+		Number(TEXT("ThickThrough"), 0.15f);
+		UMaterialExpressionCustom* Lamps = Code(CMOT_Float3, { TEXT("Faces"), TEXT("Takes"), TEXT("Scatters"), TEXT("ScattersOn"), TEXT("ThickThrough") },
+			TEXT("return SomaLiquidLamps(Parameters, normalize(Faces), 12.0, Takes, Scatters, ScattersOn, 0.0) * Its * (Covers * ThickThrough);"));
+		Lamps->IncludeFilePaths.Add(TEXT("/Plugin/SomaLiquid/Private/SomaLiquidLamps.ush"));
+		Reads(Lamps, TEXT("Its"), Looks);
+		Reads(Lamps, TEXT("Covers"), Looks, Covers);
+		Graph.Nodes.Add(TEXT("Lamps"), Lamps);
+		UMaterialExpressionCustom* Light = Code(CMOT_Float3, { TEXT("Lamps"), TEXT("Mist"), TEXT("Absorbs"), TEXT("ScattersHere"), TEXT("BehindIt"), TEXT("ToIt") },
+			TEXT("return Glows + Lamps + Mist.rgb * (1.0 - Covers) * exp(-(Absorbs + ScattersHere) * max(BehindIt - ToIt, 0.0));"));
+		Reads(Light, TEXT("Glows"), Looks, Glows);
+		Reads(Light, TEXT("Covers"), Looks, Covers);
+
+		UMaterialExpressionCustom* There = Code(CMOT_Float1, { TEXT("Seen") }, TEXT("return Seen.w > 0.0 || dot(saturate(Map), 1.0) > 0.2 ? 1.0 : 0.0;"));
+		Reads(There, TEXT("Map"), Films.Map, 5);
+		UMaterialEditorOnlyData* const Has = Material->GetEditorOnlyData();
+		Has->OpacityMask.Connect(0, There);
+		Has->Normal.Connect(0, Faces);
+		Has->WorldPositionOffset.Connect(0, Stands);
+		Has->BaseColor.Connect(0, Looks);
+		Has->EmissiveColor.Connect(0, Light);
+		Has->Metallic.Connect(Metal, Looks);
+		Has->Roughness.Connect(Rough, Looks);
+		Has->Specular.Connect(Shines, Looks);
+		Has->Opacity.Connect(Covers, Looks);
 		return SomaLiquidLooksSave(Graph);
 	}
 
@@ -2142,6 +2340,7 @@ int32 USomaLiquidLooksCommandlet::Main(const FString& Params)
 		{ TEXT("Film"), [] { return SomaLiquidLooksFilm(false); } },
 		{ TEXT("FilmOver"), [] { return SomaLiquidLooksFilm(true); } },
 		{ TEXT("FilmMap"), [] { return SomaLiquidLooksFilmMap(); } },
+		{ TEXT("Thick"), [] { return SomaLiquidLooksThick(); } },
 		{ TEXT("Pool"), [] { return SomaLiquidLooksPool(false); } },
 		{ TEXT("Bead"), [] { return SomaLiquidLooksBead(); } },
 		{ TEXT("Bubble"), [] { return SomaLiquidLooksBubble(); } },

@@ -396,6 +396,10 @@ FSomaLiquid USomaLiquids::PresetAsItComes(ESomaLiquidPreset Which)
 		L.CoatRoughness = 0.1f;
 		L.CoatRoughnessOnCloth = 0.15f;
 		L.CoatShine = 0.7f;
+		// (somebody drawn out of a liquid of 10 Pa s has some 2 cm of it on them. That runs off within a few seconds; this one thickens where it lies, and runs a third as fast.)
+		L.CoatThick = 1.3f;
+		L.CoatRuns = 1.8f;
+		L.CoatRests = 0.36f;
 		L.PoolColour = FLinearColor(0.88f, 0.70f, 0.24f);
 		L.PoolRimColour = FLinearColor(0.97f, 0.90f, 0.58f);
 		L.PoolRimByRides = 0.6f;

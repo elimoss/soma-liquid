@@ -497,6 +497,34 @@ struct SOMALIQUID_API FSomaLiquidLook
 
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Soma|Pool", meta = (ClampMin = "1", ClampMax = "500"))
 	float PoolNetWide = 22.f;
+
+	// ---- A thick coat on skin
+
+	/**
+	 * Experimental. How thick a coat the liquid leaves on a skinned mesh, on top of its film (cm; 0: a film only). The coat runs down the mesh, gathers in runs with round ends, and gets thinner as the film dries. It is computed and drawn on the graphics chip
+	 * alone: it takes no particles, and what a game reads of the film (how much of somebody is wet, GetFilm) is the same with and without it. For viscous liquids: 0.5 to 2. The number is a mean: between the runs the coat is thinner, in a run up to three times as thick.
+	 * FSomaThickCoats tells which parts of a mesh are to have less of it or none. The console variable soma.FluidThickCoat switches all such coats off.
+	 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Soma|On skin", meta = (ClampMin = "0", ClampMax = "3"))
+	float CoatThick = 0.f;
+
+	/** Experimental. How fast a coat of 1 cm runs down an upright wall (cm/s). The speed goes with the square of the thickness. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Soma|On skin", meta = (ClampMin = "0", ClampMax = "50"))
+	float CoatRuns = 5.f;
+
+	/** Experimental. Which part of the coat's thickness stays where it is and doesn't run off, on average: it lies in streaks that go along the limbs. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Soma|On skin", meta = (ClampMin = "0", ClampMax = "1"))
+	float CoatRests = 0.3f;
+
+	/**
+	 * Experimental. How rough the surface of that coat is, and how much it throws back, in place of Roughness and Shine, by which loose liquid goes. A coat has ridges and runs one or two centimetres wide. On those the highlight of a lamp is narrower than a pixel at a
+	 * roughness below 0.2: it isn't seen, and a glossy coat looks like dull wax.
+	 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Soma|On skin", meta = (ClampMin = "0.02", ClampMax = "1"))
+	float CoatRoughnessThick = 0.28f;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Soma|On skin", meta = (ClampMin = "0", ClampMax = "1"))
+	float CoatShineThick = 0.9f;
 };
 
 /**

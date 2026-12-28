@@ -72,6 +72,11 @@ enum class ESomaLiquidSurface : uint8
 	 * as Column does ("ColumnAt", "ColumnUp", "ColumnSize", "LitEnds", "LitIn", "LitDeep", "ColumnRuns", "ColumnRipples"), and changes nothing in a picture whose camera is outside the column. Not one to give a liquid.
 	 */
 	Within,
+	/**
+	 * Experimental. The films of up to four liquids on a mesh, as FilmMap draws them, and on top of them the thick coat that a viscous liquid leaves (M_SomaLiquidThick; FSomaLiquidLook::CoatThick): "ThickMap", a volume texture with the thickness of the coat (red, cm) over the mesh's
+	 * reference pose, "ThickFrom" and "ThickSize", where that volume begins and how large it is (cm), and "Thick0Colour" to "Thick3Coat", how a thick coat of each of the four looks. The plugin draws its own liquids' coats in it. Not one to give a liquid.
+	 */
+	Thick,
 };
 
 /** Experimental. A joint of somebody who is inside a creature made of liquid, for the skin that its mesh wears (USomaLiquidMaterials::PushWorn). All of it in the mesh's own space, as its bones are in it. */

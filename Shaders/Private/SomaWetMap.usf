@@ -39,12 +39,18 @@ uint4 Less;
 uint GroupsAcross;
 // A copy of a map of the same lay, that is taken over as it is.
 Texture2D<float4> Copied;
+// The cells of a thick coat on the mesh (SomaThickCoat.usf), three numbers each as a texel has: the second is the first corner of the triangle that the cell's middle lies on, the third its place in that. How thick a fresh coat of each of the map's four
+// is (cm; 0: a film only).
+StructuredBuffer<uint> CellOn;
+uint NumCells;
+float4 Thick;
 
 RWStructuredBuffer<uint> Active;
 RWBuffer<uint> ActiveArgs;
 StructuredBuffer<uint> ActiveRead;
 RWStructuredBuffer<uint> Kept;
 RWTexture2D<float4> Map;
+RWStructuredBuffer<float> Touched;
 
 uint BucketOf(int3 Cell)
 {
@@ -57,15 +63,19 @@ float3 PlaceOf(uint Corner)
 	return float3(Places[v], Places[v + 1], Places[v + 2]);
 }
 
-float3 TexelAt(uint Texel, out float3 N)
+float3 SkinAt(uint First, uint Packed, out float3 N)
 {
-	const uint First = Texels[3 * Texel + 1], Packed = Texels[3 * Texel + 2];
 	const float2 Shares = float2(Packed & 0xFFFFu, Packed >> 16) / 65535.f;
 	const float3 A = PlaceOf(First), B = PlaceOf(First + 1), C = PlaceOf(First + 2);
 	const float3 Raw = cross(B - A, C - A) * Side;
 	const float Squared = dot(Raw, Raw);
 	N = Squared > 1.e-16f ? Raw / sqrt(Squared) : float3(0.f, 0.f, 1.f);
 	return A + (B - A) * Shares.x + (C - A) * Shares.y;
+}
+
+float3 TexelAt(uint Texel, out float3 N)
+{
+	return SkinAt(Texels[3 * Texel + 1], Texels[3 * Texel + 2], N);
 }
 
 /** The tiles that anything lies near. */
@@ -156,6 +166,33 @@ float4 Covers(uint Foot, float3 P, float3 N)
 	return (1.f - Far) * (1.f - Far) * (1.f - Far) * Faces.w * float4(Channel == 0, Channel == 1, Channel == 2, Channel == 3);
 }
 
+/** What all that lies near a place on the surface covers of it. */
+float4 CoverAt(float3 P, float3 N)
+{
+	float4 Cover = 0.f;
+	const int3 Here = int3(floor(P / Radius));
+	for (uint n = 0; n < 27; ++n)
+	{
+		const int3 Cell = Here + int3(n % 3, n / 3 % 3, n / 9) - 1;
+		const uint Bucket = BucketOf(Cell) & FeetMask, Ends = FeetStart[Bucket + 1];
+		for (uint f = FeetStart[Bucket]; f < Ends; ++f)
+		{
+			if (all(int3(floor(FeetAt[f].xyz / Radius)) == Cell))
+			{
+				Cover += Covers(f, P, N);
+			}
+		}
+	}
+	return Cover;
+}
+
+/** How wet a place gets by that. (One particle by itself wets about its own width; where they lie side by side the edge of them all is one line.) */
+float4 WetsBy(float4 Cover)
+{
+	const float4 Wets = saturate((Cover - 0.3f) / 0.6f);
+	return Wets * Wets * (3.f - 2.f * Wets);
+}
+
 // What the threads of a group find out together about their tile: how far its furthest texel lies from the one in its midst (cm, as
 // bits: the greater the number the further); which things lie in reach of it, and which of the four they are. And how many cells
 // of the grid they look through for that at the most.
@@ -231,23 +268,9 @@ void WetPaintCS(uint3 Group : SV_GroupID, uint k : SV_GroupIndex)
 	}
 	else
 	{
-		const int3 Here = int3(floor(P / Radius));
-		for (uint n = 0; n < 27; ++n)
-		{
-			const int3 Cell = Here + int3(n % 3, n / 3 % 3, n / 9) - 1;
-			const uint Bucket = BucketOf(Cell) & FeetMask, Ends = FeetStart[Bucket + 1];
-			for (uint f = FeetStart[Bucket]; f < Ends; ++f)
-			{
-				if (all(int3(floor(FeetAt[f].xyz / Radius)) == Cell))
-				{
-					Cover += Covers(f, P, N);
-				}
-			}
-		}
+		Cover = CoverAt(P, N);
 	}
-	// (one particle by itself wets about its own width; where they lie side by side the edge of them all is one line)
-	float4 Wets = saturate((Cover - 0.3f) / 0.6f);
-	Wets = Wets * Wets * (3.f - 2.f * Wets);
+	const float4 Wets = WetsBy(Cover);
 	const float All = Wets.x + Wets.y + Wets.z + Wets.w;
 	if (All <= 0.f)
 	{
@@ -304,5 +327,23 @@ void WetDryCS(uint3 Group : SV_GroupID, uint k : SV_GroupIndex)
 	if (Was != 0)
 	{
 		Keep(Texel, Was, max(Opened(Was) - Less / 255.f, 0.f));
+	}
+}
+
+/** How thick a fresh coat is of what touches each cell of a thick coat now (cm). The coat's own passes let it fade again. */
+[numthreads(64, 1, 1)]
+void WetTouchCS(uint3 Group : SV_GroupID, uint k : SV_GroupIndex)
+{
+	const uint i = (Group.x + Group.y * GroupsAcross) * 64 + k;
+	if (i >= NumCells)
+	{
+		return;
+	}
+	float3 N;
+	const float3 P = SkinAt(CellOn[3 * i + 1], CellOn[3 * i + 2], N);
+	const float Is = dot(WetsBy(CoverAt(P, N)), Thick);
+	if (Is > Touched[i])
+	{
+		Touched[i] = Is;
 	}
 }

@@ -302,8 +302,22 @@ Since 2026-12-27 (experimental) a few of them do not set it either: `MayBeQuick 
 `soma.FluidMayBeQuick` for every component at once). A frame gets the steps of slow liquid for as long as no more than 0.5 % of all
 particles would go further than `GoesAtMost` in one of those. Particles with fewer neighbours are left out as before, and each
 counts by how much faster it goes than what carries it (`Going - RideGoing * Rides`): what lies on a limb is taken along by the limb
-and goes past nothing. As soon as more of them are that quick, the rule above holds to the last bit, so a thrown lump, a jet or a
-stream gets every step that it got before. 0 is the rule above at all times; the solver by itself has 0.
+and goes past nothing. As soon as more of them are that quick, the rule above holds to the last bit: a jet, a stream or a thrown lump
+of more than 0.5 % of all gets every step that it got before. A smaller lump doesn't: one of 39 particles beside 16,000 is worked out
+in one step and spreads to 8 cm instead of 15. 0 is the rule above at all times; the solver by itself has 0.
+
+Three things belong to it, found in its first reading (2026-12-27, the solver's processor version outside Unreal) and mended right after:
+
+- The rule above holds as soon as a single one of them would go further than `MostHops * Spacing` in such a step (8.6 m/s at 6 mm and
+  60 frames a second, 11.5 at 8 mm). So far its way is looked at bit by bit; what is left of it a particle goes at once, and at
+  13 m/s a quarter of a small lump went through a hand 2 cm thick.
+- Within `Step`, what carries a particle goes as it does in this very frame (`Carried`), not as it did in the one before: a thin coat
+  of water on a limb that stops short counted as slow in just that frame, and splashed to 44 cm instead of 31.
+- How far "too far" is goes by how long such a step really is (`WillGo / StepsFor`). In a frame that takes more than `MostSteps` that
+  is longer than an even share of it, and a whole lump could count as slow at 5.8 widths a step (densest 5.8 at the impact, not 4.5).
+
+`HowOften(Dt)` asked before the step can say something else than within it, for only there it is known how fast everything goes that
+carries liquid. The component puts its clock right by `LastWent`.
 
 Why: a step costs the graphics chip much the same however little liquid there is (on an M2 Max 1.8 ms for 16,000 particles that lie on
 somebody, 0.6 to 0.8 for 4,000), and at 6 mm and 60 frames a second a single drop over 1.5 m/s used to ask for a second one. With
@@ -319,6 +333,32 @@ widths, which is slow liquid. Without it liquid of 5 mm took two steps a frame a
 twenty-fifth of one. Now one step does for a frame of up to 17.1 ms at 4 mm, 19.2 at 5, 21 at 6 and 27 at 1 cm. The edge lies
 there on purpose: a frame just over it gets twice the work and stays late, so it must not lie where a game's frames do (a tenth
 would put it at 17.6 ms for 5 mm). What falls, runs or is thrown takes as many steps as it did.
+
+`MayLag = 0` (since 2026-12-28, experimental; `FSomaFluidSolver`, `USomaFluidComponent`; `soma.FluidMayLag` for every component at once): by
+how large a share of a frame slow liquid may fall behind before it takes one step more in it. That edge lies where a game's frames do as
+soon as the game can't keep up: at 6.3 mm a frame of 22 ms asks for a second step, is longer still by that, and the game stays slow
+because it is slow. With 0.2 slow liquid takes one step until the frame is a quarter longer than the step may be (26.9 ms at 6.3 mm), and
+goes on for less time than the frame took (`WillGo`), as any liquid does in frames that take more than `MostSteps`: 14 % slower at 40
+frames a second, 20 % at 37. A stream, a jet or whatever else is quick takes the steps that it needs. It is not for a game whose frames
+are always that long. Timed on a Mac (M2 Max) with glue on somebody, switched to and fro in one play: with 16,000 particles at 51 frames
+a second 0.30 ± 0.08 ms a frame less in the mean, and 12 frames in 100 longer than 21.5 ms instead of 17 (a step spared is 1.8 ms of the
+graphics chip there); with 9,000 particles 0.15 ± 0.04 ms. Glue and water at 25 to 42 frames a second came out alike with 0 and with 0.2:
+41 cases of being poured over, falling into it, running through it and washing it off, on the processor.
+It counts wherever a frame would take one step more, so between two and three as well. Particles under about 3.8 mm take two steps at 60
+frames a second already, and are slower all the time with it (3 mm: by 11 %). And water that stands deep has no rest with it (next).
+
+**Thin liquid that stands deep doesn't come to rest in long steps** (found on 2026-12-28, and as old as the solver; not mended yet). Water
+of 6 mm, laid into a tank 20 cm wide and left alone at 60 frames a second with one step in each: 4 and 6 cm deep it was at rest within
+3 s, 8 cm deep within 5, and 10 cm deep not at all. Half of its particles went faster than 1.8 cm/s and the quickest 1.0 to 1.5 m/s, and it
+cost all its work in every frame. With two steps a frame it was at rest within 3 s, and cost nothing from then on. The longer the
+step, the less deep it may be: at 47 to 50 frames a second, one step in each, it begins at 6 cm. At 40 there are two steps, and even
+10 cm lie still, but with `MayLag` 0.2 there is one, and it begins at 6 cm as well. `MayBeQuick` makes it up to 2.6 times stronger, since the
+few quick ones in such a pool no longer have all of it take a second step. Oil, syrup and glue come to rest at 8 and at 14 cm. More rounds for the
+pressure don't help, nor does a finer answer. That was the processor's version. On a graphics chip (a Mac's) water that is laid in and left alone lies
+still within 3 s at such depths too. But stirred by a stream for a second it has no rest there either: 6 s later the quickest still went 0.3 m/s
+(6 mm, 9 cm deep) and 0.6 to 1.3 m/s (4 mm, 6 cm). All of it goes by one number, `g * depth * step² / Spacing²`: calm up
+to 5.5, restless from 5.9 on. So before you fill a tank or a basin with loose water, work that number out; above 5 leave `MayBeQuick` and `MayLag` at 0
+and take more steps a second (`soma.FluidStepRate 120`), or use a pool that is a surface (`USomaLiquidComponent`).
 
 Tried by the processor's version, outside Unreal, one step a frame against two of half the length. Water has to have "Nothing
 late" (below) for it, or it rocks by itself (mean speed, cm/s, after 14 s of standing or 10 after it was poured):

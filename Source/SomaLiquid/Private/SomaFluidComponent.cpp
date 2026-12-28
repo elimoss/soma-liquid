@@ -193,6 +193,8 @@ static TAutoConsoleVariable<int32> CVarSomaFluidMostSteps(TEXT("soma.FluidMostSt
 	TEXT("The most steps the loose liquid takes in a frame, whatever its component says (USomaFluidComponent::MostSteps). 0: as that says."));
 static TAutoConsoleVariable<float> CVarSomaFluidMayBeQuick(TEXT("soma.FluidMayBeQuick"), -1.f,
 	TEXT("While no more than so large a share of the loose liquid would go further than four of its particles are wide in one step, all of it takes no more than slow liquid does, whatever its component says (USomaFluidComponent::MayBeQuick). 0: the quickest decides. Under 0: as that says."));
+static TAutoConsoleVariable<float> CVarSomaFluidMayLag(TEXT("soma.FluidMayLag"), -1.f,
+	TEXT("By so large a share of a long frame slow loose liquid falls behind rather than take one step more in it, whatever its component says (USomaFluidComponent::MayLag). 0: it takes the step. -1: as the component says."));
 static TAutoConsoleVariable<int32> CVarSomaFluidGpuTimes(TEXT("soma.FluidGpuTimes"), 0,
 	TEXT("Fault finding. 1: with soma.FluidTrace, when the loose liquid's work for the graphics chip is sent, begun and done is written to the log once a second (a task looks every tenth of a millisecond)."));
 static TAutoConsoleVariable<float> CVarSomaFluidStepRate(TEXT("soma.FluidStepRate"), 0.f,
@@ -3021,6 +3023,7 @@ void USomaFluidComponent::FindThings()
 	{
 		Begun += Is.Skinned[Index].LearnsAhead(SomaFluidApart * Covers, CVarSomaFluidSpeaks.GetValueOnGameThread() * Covers, true) ? 1 : 0;
 	}
+	PreparesCoats();
 	Is.Pools.Reset();
 	for (TObjectIterator<USomaLiquidComponent> It; It; ++It)
 	{
@@ -4694,6 +4697,49 @@ static void SomaFluidLayMap(FSomaFluidSkinned& Each, USkinnedMeshComponent* Mesh
 	}
 }
 
+/** Whether the film on a skin is painted into a map of its own: on a body's skin, on what the liquid poses itself, and on what is worn once it is known where that is (NumPlaces). */
+static bool SomaFluidHasMap(const FSomaFluidSkinned& Each, int32 NumPlaces)
+{
+	return Each.bOwn || (Each.Owner.IsValid() && (Each.Owner->IsSkin() || (Each.Owner->IsWorn() && NumPlaces > 0)));
+}
+
+void USomaFluidComponent::PreparesCoats()
+{
+	FSomaFluidState& Is = *State;
+	Is.bCoatsToCome = false;
+	bool bAny = false;
+	for (int32 k = 0; k < Liquids.Num() && !bAny; ++k)
+	{
+		// (a pool shows what it leaves on skin itself, coat and all, and its loose liquid leaves nothing of its own there: bOnFilm)
+		bAny = Liquids[k].Look.CoatThick > 0.f && (FilmByMap(k) || (Liquids[k].bOnFilm && FSomaWetMap::CanBe()));
+	}
+	if (!bAny)
+	{
+		return;
+	}
+	// It takes a second or so for each mesh, on threads beside the game: so it is begun as soon as somebody is known, however far off. The film's map comes first, which the coat is laid out over. Both have the mesh read on the game's thread, some milliseconds at worst:
+	// what would take more than one millisecond in one look is left for the next.
+	const double Until = FPlatformTime::Seconds() + 0.001;
+	for (FSomaFluidSkinned& Each : Is.Skinned)
+	{
+		USkinnedMeshComponent* const Mesh = Each.Mesh.Get();
+		const int32 NumPlaces = Each.NumVerts > 0 ? Each.NumVerts : Each.Made().At.Num();
+		if (!Mesh || NumPlaces == 0 || !SomaFluidHasMap(Each, NumPlaces))
+		{
+			continue;
+		}
+		if (FPlatformTime::Seconds() < Until)
+		{
+			SomaFluidLayMap(Each, Mesh, NumPlaces);
+			if (Each.Map.IsValid())
+			{
+				Each.Map->Prepares();
+			}
+		}
+		Is.bCoatsToCome |= Each.Map.IsValid() ? !Each.Map->IsPrepared() : !Each.bMapTried;
+	}
+}
+
 void USomaFluidComponent::PaintWet()
 {
 	// The film the liquid leaves on skin, by a map for each mesh: each place on it is as wet as what lies there makes
@@ -4725,9 +4771,7 @@ void USomaFluidComponent::PaintWet()
 	for (FSomaFluidSkinned& Each : Is.Skinned)
 	{
 		USkinnedMeshComponent* Mesh = Each.Mesh.Get();
-		const bool bSkin = Each.Owner.IsValid() && Each.Owner->IsSkin(), bWorn = !Each.bOwn && Each.Owner.IsValid() && Each.Owner->IsWorn();
-		// (what is worn is known by where it is: until it has been fitted there is nothing to lay a map out by)
-		if (!Mesh || (!bSkin && !Each.bOwn && !(bWorn && Each.NumVerts > 0)))
+		if (!Mesh || !SomaFluidHasMap(Each, Each.NumVerts))
 		{
 			continue;
 		}
@@ -7016,7 +7060,7 @@ void USomaFluidComponent::TickComponent(float DeltaTime, ELevelTick TickType, FA
 			// (who is about is to be known for what is put away as well)
 			Finds();
 		}
-		else if (const bool bAll = Is.Skinned.Num() > 0 && !Is.Skinned.ContainsByPredicate([](const FSomaFluidSkinned& Each) { return !Each.WasRead(); }); Now - Is.FoundAt > (bAll ? 2.0 : 0.5) || Now < Is.FoundAt)
+		else if (const bool bAll = Is.Skinned.Num() > 0 && !Is.bCoatsToCome && !Is.Skinned.ContainsByPredicate([](const FSomaFluidSkinned& Each) { return !Each.WasRead(); }); Now - Is.FoundAt > (bAll ? 2.0 : 0.5) || Now < Is.FoundAt)
 		{
 			// (and beforehand for the first drop of it that is to come: FindThings has their skins read)
 			Is.FoundAt = Now;
@@ -7158,16 +7202,21 @@ void USomaFluidComponent::TickComponent(float DeltaTime, ELevelTick TickType, FA
 		}
 		const float MayBe = CVarSomaFluidMayBeQuick.GetValueOnGameThread();
 		Sim.MayBeQuick = MayBe >= 0.f ? MayBe : MayBeQuick;
+		const float Lags = CVarSomaFluidMayLag.GetValueOnGameThread();
+		Sim.MayLag = FMath::Clamp(Lags >= 0.f ? Lags : MayLag, 0.f, 0.5f);
 		Sim.bOnChip = CVarSomaFluidGpu.GetValueOnGameThread() != 0;
 		Sim.ChecksChipEvery = CVarSomaFluidGpuCheck.GetValueOnGameThread();
 		Sim.bPartByPart = CVarSomaFluidGpuParts.GetValueOnGameThread() != 0;
 		Sim.bTimesChip = CVarSomaFluidGpuTimes.GetValueOnGameThread() != 0;
-		Is.Clock += double(Sim.WillGo(Dt));
+		const double Reckoned = double(Sim.WillGo(Dt));
+		Is.Clock += Reckoned;
 		const double StepFrom = FPlatformTime::Seconds();
 		AskChipSkins();
 		// (sent and not waited for only if all of what is drawn of it is made there too)
 		Sim.bChipAhead = Is.bChipSkins && CVarSomaFluidGpuWaits.GetValueOnGameThread() == 0;
 		Sim.Step(Dt, Is.Solids);
+		// (as far as it has gone on: how fast it is beside what carries it is known only in there)
+		Is.Clock += double(Sim.LastWent) - Reckoned;
 		if (!Sim.HasOnChip())
 		{
 			MendChipSkins();

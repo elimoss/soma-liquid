@@ -6,6 +6,7 @@
 
 class FRDGPooledBuffer;
 class FRHITexture;
+class FSomaThickCoatGpu;
 
 /** What wets surfaces in a frame: the places under what lies on something, sorted for the chip to look through (SomaWetMap.usf). */
 struct SOMALIQUIDSHADERS_API FSomaWetFeet
@@ -95,8 +96,10 @@ public:
 	 * Paints what lies on it into a texture that shaders can write to (Target, asked for on the drawing thread).
 	 * Places: where each vertex is now. ChannelOf: which of the map's four each liquid is (four bits each; 15: none).
 	 * bTurned: the mesh is mirrored where it stands (scaled by a number below zero), so that its triangles go round the other way.
+	 * Coat: a thick coat on the same mesh, which what lies there feeds as well; Thick: how thick a fresh coat of each of the four is (cm; 0: a film only).
 	 */
-	void Paint(TFunction<FRHITexture*()>&& Target, TArray<FVector3f>&& Places, const TSharedRef<const FSomaWetFeet, ESPMode::ThreadSafe>& Feet, const FUintVector2& ChannelOf, bool bTurned);
+	void Paint(TFunction<FRHITexture*()>&& Target, TArray<FVector3f>&& Places, const TSharedRef<const FSomaWetFeet, ESPMode::ThreadSafe>& Feet, const FUintVector2& ChannelOf, bool bTurned,
+		const TSharedPtr<FSomaThickCoatGpu, ESPMode::ThreadSafe>& Coat = nullptr, const FVector4f& Thick = FVector4f(0.f, 0.f, 0.f, 0.f));
 	/** Hands its lay over to the chip and sets aside there what it keeps for each texel: 16 bytes a texel, 40 MB for all of a body's skin. Left until something is painted, the chip stands still for that in the very frame that the first drop lies on it. */
 	void MakesReady(TFunction<FRHITexture*()>&& Target);
 	/** Wets it with one of its four (Channel) as wet as each vertex is said to be (0 to 1). */

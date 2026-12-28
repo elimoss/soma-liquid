@@ -4,9 +4,12 @@
 #include "Engine/SkinnedAsset.h"
 #include "Engine/SkinnedAssetCommon.h"
 #include "Engine/TextureRenderTarget2D.h"
+#include "Engine/TextureRenderTargetVolume.h"
+#include "Engine/World.h"
 #include "HAL/IConsoleManager.h"
 #include "Materials/MaterialInstanceDynamic.h"
 #include "Materials/MaterialInterface.h"
+#include "Misc/App.h"
 #include "RHI.h"
 #include "Rendering/SkeletalMeshLODRenderData.h"
 #include "Rendering/SkeletalMeshRenderData.h"
@@ -15,6 +18,8 @@
 #include "SomaLiquids.h"
 #include "SomaLiquidLog.h"
 #include "SomaOwnMesh.h"
+#include "SomaThickCoat.h"
+#include "SomaThickCoatGpu.h"
 #include "SomaWetMapGpu.h"
 #include "SomaWetSeams.h"
 #include "TextureResource.h"
@@ -162,6 +167,24 @@ namespace
 	const TCHAR* const SomaWetMapColours[4] = { TEXT("Film0Colour"), TEXT("Film1Colour"), TEXT("Film2Colour"), TEXT("Film3Colour") };
 	const TCHAR* const SomaWetMapCoats[4] = { TEXT("Film0Coat"), TEXT("Film1Coat"), TEXT("Film2Coat"), TEXT("Film3Coat") };
 	const TCHAR* const SomaWetMapTints[4] = { TEXT("Film0Tint"), TEXT("Film1Tint"), TEXT("Film2Tint"), TEXT("Film3Tint") };
+	/** Of a thick coat of each: its colour, with how much of it shows; how rough it is, how much it throws back, how much of the rim's colour it has seen at a slant, and whether there is one at all. */
+	const TCHAR* const SomaWetMapThickColours[4] = { TEXT("Thick0Colour"), TEXT("Thick1Colour"), TEXT("Thick2Colour"), TEXT("Thick3Colour") };
+	const TCHAR* const SomaWetMapThickCoats[4] = { TEXT("Thick0Coat"), TEXT("Thick1Coat"), TEXT("Thick2Coat"), TEXT("Thick3Coat") };
+}
+
+bool FSomaWetMap::FCoat::Has(const UMaterialInterface* Material) const
+{
+	return Material && (Material == Is.Get() || Material == Thick.Get());
+}
+
+TSharedPtr<const FSomaLiquidLook> FSomaWetMap::ThickLook(const FSomaLiquidLook& Look, const TSharedPtr<const FSomaLiquidLook>& Had)
+{
+	if (Look.CoatThick <= 0.f)
+	{
+		return nullptr;
+	}
+	// (a look is numbers and colours and nothing else, so it can be compared as a whole)
+	return Had.IsValid() && FMemory::Memcmp(Had.Get(), &Look, sizeof(FSomaLiquidLook)) == 0 ? Had : MakeShared<const FSomaLiquidLook>(Look);
 }
 
 bool FSomaWetMap::CanBe()
@@ -206,23 +229,26 @@ TSharedPtr<FSomaWetMap> FSomaWetMap::Of(USkinnedMeshComponent* Mesh, int32 Lod, 
 			It.RemoveCurrent();
 		}
 	}
-	FSomaWetMapMesh Read;
-	if (!SomaWetMapRead(*Mesh, Lod, Rest, Faces, Triangles, VertexOf, Read))
+	const TSharedRef<FSomaWetMapMesh, ESPMode::ThreadSafe> Read = MakeShared<FSomaWetMapMesh, ESPMode::ThreadSafe>();
+	if (!SomaWetMapRead(*Mesh, Lod, Rest, Faces, Triangles, VertexOf, *Read))
 	{
 		return nullptr;
 	}
 	const TSharedPtr<FSomaWetMap> Made = MakeShared<FSomaWetMap>();
 	Made->Mesh = Mesh;
 	Made->Drew = Mesh->GetSkinnedAsset();
-	Made->SlotAt.Init(INDEX_NONE, Read.Rest.Num());
-	for (int32 i = 0; i < Read.Triangles.Num(); ++i)
+	Made->Read = Read;
+	Made->LodOf = Lod;
+	Made->VertexIs = TArray<int32>(VertexOf);
+	Made->SlotAt.Init(INDEX_NONE, Read->Rest.Num());
+	for (int32 i = 0; i < Read->Triangles.Num(); ++i)
 	{
-		Made->SlotAt[int32(Read.Triangles[i])] = Read.SlotOf[i / 3];
+		Made->SlotAt[int32(Read->Triangles[i])] = Read->SlotOf[i / 3];
 	}
 	Made->bOnCloth = bCloth;
 	if (!bCloth)
 	{
-		SomaWetSeams::Notes(*Mesh, Read);
+		SomaWetSeams::Notes(*Mesh, *Read);
 	}
 	for (const TPair<TWeakObjectPtr<const USkinnedMeshComponent>, TWeakPtr<FSomaWetMap>>& Other : SomaWetMapsOn())
 	{
@@ -243,8 +269,15 @@ TSharedPtr<FSomaWetMap> FSomaWetMap::Of(USkinnedMeshComponent* Mesh, int32 Lod, 
 	// (A material that was made before there were pages reads the whole map: with that one it has one page.)
 	FLinearColor Page;
 	const bool bPages = CVarSomaFluidFilmPages.GetValueOnGameThread() != 0 && USomaLiquidMaterials::BaseMaterial(ESomaLiquidSurface::FilmMap)->GetVectorParameterValue(FHashedMaterialParameterInfo(TEXT("WetPage")), Page);
-	Made->Laying = UE::Tasks::Launch(TEXT("SomaWetMapLay"), [Of = Made->Gpu, Read = MoveTemp(Read), Texel = CVarSomaWetTexel.GetValueOnGameThread(), bPages]() { return Of->Lay(Read, Texel, bPages); });
+	Made->Laying = UE::Tasks::Launch(TEXT("SomaWetMapLay"), [Of = Made->Gpu, Read, Texel = CVarSomaWetTexel.GetValueOnGameThread(), bPages]() { return Of->Lay(*Read, Texel, bPages); });
 	SomaWetMapsOn().Add(Mesh, Made);
+	static const FDelegateHandle Each = FWorldDelegates::OnWorldPostActorTick.AddLambda([](UWorld* World, ELevelTick Kind, float DeltaTime)
+	{
+		if (World && Kind != LEVELTICK_TimeOnly && Kind != LEVELTICK_PauseTick)
+		{
+			ThickenAll(World, DeltaTime);
+		}
+	});
 	return Made;
 }
 
@@ -297,6 +330,20 @@ void FSomaWetMap::Dresses(int32 Channel)
 		Coat.Is->SetVectorParameterValue(SomaWetMapColours[Channel], Is.Colour);
 		Coat.Is->SetVectorParameterValue(SomaWetMapCoats[Channel], Is.Coat);
 		Coat.Is->SetVectorParameterValue(SomaWetMapTints[Channel], Is.Tint);
+		if (UMaterialInstanceDynamic* const Its = Coat.Thick.Get())
+		{
+			// (what light does inside a coat goes by the first liquid that has one, and how its surface looks by each)
+			const FSomaLiquidLook* const Look = Is.Thick.Get();
+			if (Look && &Is == Four->Each.FindByPredicate([](const FFour::FChannel& One) { return One.Thick.IsValid(); }))
+			{
+				USomaLiquidMaterials::ApplyLook(Its, *Look);
+			}
+			Its->SetVectorParameterValue(SomaWetMapColours[Channel], Is.Colour);
+			Its->SetVectorParameterValue(SomaWetMapCoats[Channel], Is.Coat);
+			Its->SetVectorParameterValue(SomaWetMapTints[Channel], Is.Tint);
+			Its->SetVectorParameterValue(SomaWetMapThickColours[Channel], Look ? FLinearColor(Look->Colour.R, Look->Colour.G, Look->Colour.B, FMath::Clamp(Look->Shows, 0.f, 1.f)) : FLinearColor(0.f, 0.f, 0.f, 0.f));
+			Its->SetVectorParameterValue(SomaWetMapThickCoats[Channel], Look ? FLinearColor(FMath::Clamp(Look->CoatRoughnessThick, 0.02f, 1.f), FMath::Clamp(Look->CoatShineThick, 0.f, 1.f), FMath::Clamp(Look->RimBy, 0.f, 1.f), 1.f) : FLinearColor(0.f, 0.f, 0.f, 0.f));
+		}
 	}
 }
 
@@ -305,15 +352,21 @@ void FSomaWetMap::Turns()
 	for (const FCoat& Coat : Coats)
 	{
 		const FVector4f &Plain = Coat.Pages[bTurned ? 1 : 0], &Mirrored = Coat.Pages[bTurned ? 0 : 1];
-		Coat.Is->SetVectorParameterValue(TEXT("WetPage"), FLinearColor(Plain.X, Plain.Y, Plain.Z, Plain.W));
-		Coat.Is->SetVectorParameterValue(TEXT("WetPageMirrored"), FLinearColor(Mirrored.X, Mirrored.Y, Mirrored.Z, Mirrored.W));
+		for (UMaterialInstanceDynamic* const Its : { Coat.Is.Get(), Coat.Thick.Get() })
+		{
+			if (Its)
+			{
+				Its->SetVectorParameterValue(TEXT("WetPage"), FLinearColor(Plain.X, Plain.Y, Plain.Z, Plain.W));
+				Its->SetVectorParameterValue(TEXT("WetPageMirrored"), FLinearColor(Mirrored.X, Mirrored.Y, Mirrored.Z, Mirrored.W));
+			}
+		}
 	}
 }
 
 UMaterialInstanceDynamic* FSomaWetMap::CoatOf(int32 Slot) const
 {
 	const FCoat* Its = Coats.FindByPredicate([Plain = Gpu->PageOf(Slot, false), Mirrored = Gpu->PageOf(Slot, true)](const FCoat& Coat) { return Coat.Pages[0] == Plain && Coat.Pages[1] == Mirrored; });
-	return Its ? Its->Is.Get() : nullptr;
+	return Its ? Its->Drawn() : nullptr;
 }
 
 FVector2f FSomaWetMap::PlaceOf(int32 Slot, bool bMirrored, const FVector2f& UV) const
@@ -327,7 +380,7 @@ void FSomaWetMap::TakeOff()
 	for (const int32 Slot : On)
 	{
 		const UMaterialInterface* Over = Theirs ? Theirs->GetOverlayMaterial(true, Slot) : nullptr;
-		if (Over && Coats.ContainsByPredicate([Over](const FCoat& Coat) { return Coat.Is.Get() == Over; }))
+		if (Over && Coats.ContainsByPredicate([Over](const FCoat& Coat) { return Coat.Has(Over); }))
 		{
 			Theirs->SetOverlayMaterial(nullptr, true, Slot);
 		}
@@ -335,21 +388,31 @@ void FSomaWetMap::TakeOff()
 	On.Reset();
 }
 
-bool FSomaWetMap::IsReady()
+bool FSomaWetMap::IsLaid()
 {
-	if (bReady || bFailed || !bAsked || !Laying.IsCompleted())
+	// (with a fixed time step, as in a test or a film, the frame waits for it: the same run then gives the same result every time)
+	if (bLaid || bFailed || !bAsked || (!Laying.IsCompleted() && !FApp::UseFixedTimeStep()))
 	{
-		return bReady;
+		return bLaid;
 	}
-	const bool bLaid = Laying.GetResult();
+	bLaid = Laying.GetResult(); // (waits for the task)
 	UE_LOG(LogSomaLiquid, Log, TEXT("%s: a map of what wets it, %d by %d%s, %d texels of %.2f cm in %d tiles that reach %.2f cm, %.1f%% of it twice; shown by %d of its %d materials%s"), Mesh.IsValid() ? *Mesh->GetPathName() : TEXT("(gone)"),
 		Gpu->Size().X, Gpu->Size().Y, Gpu->NumPages() > 1 ? *FString::Printf(TEXT(" in %d pages"), Gpu->NumPages()) : TEXT(""), Gpu->NumTexels(), Gpu->TexelWide(), Gpu->NumTiles(), Gpu->Reaches(), 100.f * Gpu->Doubled(), Gpu->Slots().Num(), Mesh.IsValid() ? Mesh->GetNumMaterials() : 0,
 		bLaid ? TEXT("") : TEXT(": it can have none"));
 	if (!bLaid || Gpu->Slots().Num() == 0)
 	{
+		bLaid = false;
 		bFailed = true;
 		Gpu.Reset();
-		return false;
+	}
+	return bLaid;
+}
+
+bool FSomaWetMap::IsReady()
+{
+	if (bReady || bFailed || !IsLaid())
+	{
+		return bReady;
 	}
 	UTextureRenderTarget2D* Made = NewObject<UTextureRenderTarget2D>(GetTransientPackage(), NAME_None, RF_Transient);
 	Made->bCanCreateUAV = true;
@@ -384,8 +447,24 @@ bool FSomaWetMap::IsReady()
 
 bool FSomaWetMap::Fails()
 {
-	IsReady();
+	IsLaid();
 	return bFailed;
+}
+
+bool FSomaWetMap::Prepares()
+{
+	const USkinnedMeshComponent* const Theirs = Mesh.Get();
+	if (!IsLaid() || !Theirs || Drew.Get() != Theirs->GetSkinnedAsset() || !FSomaThickCoat::CanBe() || !FSomaThickCoat::GoesAhead() || (Thick.IsValid() && (!bThin || Thick->Fits(*Theirs))))
+	{
+		return false;
+	}
+	Thick = MakeShared<FSomaThickCoat>(*Theirs, LodOf, VertexIs, Read.ToSharedRef(), Gpu.ToSharedRef());
+	return true;
+}
+
+bool FSomaWetMap::IsPrepared()
+{
+	return Thick.IsValid() ? !Thick->IsComing() : Fails() || !FSomaThickCoat::CanBe() || !FSomaThickCoat::GoesAhead();
 }
 
 float FSomaWetMap::Reaches() const
@@ -411,8 +490,9 @@ bool FSomaWetMap::Shows(int32 Vertex) const
 uint32 FSomaWetMap::ChannelOf(const void* Who, int32 Liquid, const FSomaLiquidLook& Look, bool bLeft, float DriesIn)
 {
 	const FLinearColor Colour = SomaWetMapColour(Look, bLeft), Coated = SomaWetMapCoat(Look, bOnCloth), Tint = SomaWetMapTint(Look);
+	const bool bThick = Look.CoatThick > 0.f;
 	const auto IsIts = [Who, Liquid](const FFour::FUser& User) { return User.Who == Who && User.Liquid == Liquid; };
-	const auto Alike = [&Colour, &Coated, &Tint](const FFour::FChannel& Each) { return Each.Colour.Equals(Colour, 1.e-3f) && Each.Coat.Equals(Coated, 1.e-3f) && Each.Tint.Equals(Tint, 1.e-3f); };
+	const auto Alike = [&Colour, &Coated, &Tint, bThick](const FFour::FChannel& Each) { return Each.Colour.Equals(Colour, 1.e-3f) && Each.Coat.Equals(Coated, 1.e-3f) && Each.Tint.Equals(Tint, 1.e-3f) && Each.Thick.IsValid() == bThick; };
 	TArray<FFour::FChannel, TInlineAllocator<4>>& All = Four->Each;
 	int32 Which = All.IndexOfByPredicate([&IsIts](const FFour::FChannel& Each) { return Each.Users.ContainsByPredicate(IsIts); });
 	if (Which != INDEX_NONE && !IsIts(All[Which].Users[0]) && !Alike(All[Which]))
@@ -465,11 +545,13 @@ uint32 FSomaWetMap::ChannelOf(const void* Who, int32 Liquid, const FSomaLiquidLo
 		Is.Users.Add({ Who, Liquid, this });
 	}
 	Is.DriesIn = IsIts(Is.Users[0]) ? DriesIn : Is.DriesIn;
-	if (IsIts(Is.Users[0]) && (Is.Colour != Colour || Is.Coat != Coated || Is.Tint != Tint))
+	const TSharedPtr<const FSomaLiquidLook> ItsThick = IsIts(Is.Users[0]) ? ThickLook(Look, Is.Thick) : Is.Thick;
+	if (IsIts(Is.Users[0]) && (Is.Colour != Colour || Is.Coat != Coated || Is.Tint != Tint || Is.Thick != ItsThick))
 	{
 		Is.Colour = Colour;
 		Is.Coat = Coated;
 		Is.Tint = Tint;
+		Is.Thick = ItsThick;
 		for (FSomaWetMap* Each : Four->Maps)
 		{
 			Each->Dresses(Which);
@@ -504,11 +586,11 @@ void FSomaWetMap::Show()
 		}
 		UMaterialInstanceDynamic* const Coat = CoatOf(Slot);
 		const UMaterialInterface* Over = Theirs->GetOverlayMaterial(true, Slot);
-		if (Over && Over != Coat)
+		if (Over && !Coats.ContainsByPredicate([Over](const FCoat& Its) { return Its.Has(Over); }))
 		{
 			continue;
 		}
-		if (!Over)
+		if (Over != Coat)
 		{
 			Theirs->SetOverlayMaterial(Coat, true, Slot);
 		}
@@ -558,17 +640,27 @@ USomaFilmCopy* FSomaWetMap::Copies() const
 	Made->Picture->InitCustomFormat(uint32(Gpu->Size().X), uint32(Gpu->Size().Y), PF_R8G8B8A8, true);
 	Made->Picture->UpdateResourceImmediate(true);
 	FSomaWetMapGpu::Copies(Target(), TextureOf(Made->Picture));
+	const bool bThick = Thick.IsValid() && Coats[0].Thick.IsValid() && Thick->IsReady();
+	if (bThick)
+	{
+		Made->Volume = FSomaThickCoat::MakeVolume(Made, FIntVector(Thick->GetVolume()->SizeX, Thick->GetVolume()->SizeY, Thick->GetVolume()->SizeZ));
+		FSomaThickCoatGpu::Copies(FSomaThickCoat::TextureOf(Thick->GetVolume()), FSomaThickCoat::TextureOf(Made->Volume));
+	}
 	for (const FCoat& Coat : Coats)
 	{
-		UMaterialInstanceDynamic* const Is = UMaterialInstanceDynamic::Create(Coat.Is->Parent, Made);
-		Is->CopyParameterOverrides(Coat.Is.Get());
+		UMaterialInstanceDynamic* const Is = UMaterialInstanceDynamic::Create(Coat.Drawn()->Parent, Made);
+		Is->CopyParameterOverrides(Coat.Drawn());
 		Is->SetTextureParameterValue(TEXT("WetMap"), Made->Picture);
+		if (bThick)
+		{
+			Is->SetTextureParameterValue(TEXT("ThickMap"), Made->Volume);
+		}
 		Made->Coats.Add(Is);
 	}
 	for (const int32 Slot : On)
 	{
 		const UMaterialInstanceDynamic* const Its = CoatOf(Slot);
-		if (const int32 Which = Coats.IndexOfByPredicate([Its](const FCoat& Coat) { return Coat.Is.Get() == Its; }); Which != INDEX_NONE)
+		if (const int32 Which = Coats.IndexOfByPredicate([Its](const FCoat& Coat) { return Coat.Drawn() == Its; }); Which != INDEX_NONE)
 		{
 			Made->Slots.Add(FIntPoint(Slot, Which));
 		}
@@ -577,6 +669,7 @@ USomaFilmCopy* FSomaWetMap::Copies() const
 	{
 		Made->Looks.Append({ Each.Colour, Each.Coat, Each.Tint });
 		Made->DriesIn.Add(Lies(Each) ? Each.DriesIn : -1.f);
+		Made->Thick.Add(Each.Thick);
 	}
 	return Made;
 }
@@ -609,12 +702,18 @@ bool FSomaWetMap::TakesOver(const void* Who, const USomaFilmCopy& Is)
 		Its.Coat = Is.Looks[3 * k + 1];
 		Its.Tint = Is.Looks[3 * k + 2];
 		Its.DriesIn = Is.DriesIn[k];
+		Its.Thick = Is.Thick.IsValidIndex(k) ? Is.Thick[k] : nullptr;
 		for (FSomaWetMap* Each : Four->Maps)
 		{
 			Each->Dresses(k);
 		}
 	}
 	Gpu->TakesOver(Target(), TextureOf(Is.Picture));
+	Thickens(0.f);
+	if (Thick.IsValid() && Is.Volume)
+	{
+		Thick->TakesOver(Is.Volume);
+	}
 	ShownAt = -1.e9;
 	Show();
 	return true;
@@ -626,7 +725,13 @@ void FSomaWetMap::Paint(TArray<FVector3f>&& Places, const TSharedRef<const FSoma
 	{
 		// (Shown first: that is where it is seen which way round the mesh stands.)
 		Show();
-		Gpu->Paint(Target(), MoveTemp(Places), Feet, Channels, bTurned);
+		const FVector4f Each = Thicks();
+		const bool bFeeds = Each.X + Each.Y + Each.Z + Each.W > 0.f && Thick.IsValid() && Thick->IsReady();
+		Gpu->Paint(Target(), MoveTemp(Places), Feet, Channels, bTurned, bFeeds ? Thick->GetGpu() : nullptr, Each);
+		if (bFeeds)
+		{
+			Thick->Stirs();
+		}
 	}
 }
 
@@ -636,6 +741,18 @@ void FSomaWetMap::PaintVertices(TArray<float>&& HowWet, uint32 Channel)
 	{
 		Gpu->PaintVertices(Target(), MoveTemp(HowWet), Channel);
 		Show();
+		if (Thick.IsValid())
+		{
+			Thick->Stirs();
+		}
+	}
+}
+
+void FSomaWetMap::Dips(double Surface)
+{
+	if (Thick.IsValid())
+	{
+		Thick->Dips(Surface);
 	}
 }
 
@@ -657,6 +774,10 @@ bool FSomaWetMap::Dries(const void* Who, float Much, int32 Liquid)
 	if (bAny && bReady)
 	{
 		Gpu->Dries(Target(), FUintVector4(Less[0], Less[1], Less[2], Less[3]));
+		if (Thick.IsValid())
+		{
+			Thick->Stirs();
+		}
 	}
 	return bAny;
 }
@@ -681,5 +802,93 @@ void FSomaWetMap::Dry(const void* Who, int32 Liquid, bool bButShared)
 		{
 			Owes[k] = 0.f;
 		}
+	}
+}
+
+FVector4f FSomaWetMap::Thicks() const
+{
+	FVector4f Is(0.f, 0.f, 0.f, 0.f);
+	for (int32 k = 0; k < FMath::Min(Four->Each.Num(), 4); ++k)
+	{
+		const FFour::FChannel& Each = Four->Each[k];
+		if (Each.Thick.IsValid() && Each.Users.ContainsByPredicate([this](const FFour::FUser& User) { return User.On == this; }))
+		{
+			Is[k] = Each.Thick->CoatThick;
+		}
+	}
+	return Is;
+}
+
+void FSomaWetMap::ThickenAll(const UWorld* World, float DeltaTime)
+{
+	for (const TPair<TWeakObjectPtr<const USkinnedMeshComponent>, TWeakPtr<FSomaWetMap>>& Each : SomaWetMapsOn())
+	{
+		const USkinnedMeshComponent* const Theirs = Each.Key.Get();
+		const TSharedPtr<FSomaWetMap> Its = Theirs && Theirs->GetWorld() == World ? Each.Value.Pin() : nullptr;
+		if (Its.IsValid() && Its->bReady && Its->Drew.Get() == Theirs->GetSkinnedAsset())
+		{
+			Its->Thickens(DeltaTime);
+		}
+	}
+}
+
+void FSomaWetMap::Thickens(float DeltaTime)
+{
+	const FVector4f Each = Thicks();
+	if (Each.X + Each.Y + Each.Z + Each.W <= 0.f || !FSomaThickCoat::CanBe())
+	{
+		// (The last of it has dried or been washed off, or none has come yet. It is gone from the picture at once, and the graphics chip has its memory back after half a minute without any.)
+		if (Thick.IsValid() && !Coats.IsEmpty() && Coats[0].Thick.IsValid())
+		{
+			TakeOff();
+			for (FCoat& Coat : Coats)
+			{
+				Coat.Thick.Reset();
+			}
+			ShownAt = -1.e9;
+			Show();
+		}
+		bThin = true;
+		ThinFor += DeltaTime;
+		if (ThinFor > 30.f && Thick.IsValid())
+		{
+			Thick->LetsGo();
+		}
+		return;
+	}
+	ThinFor = 0.f;
+	USkinnedMeshComponent* const Theirs = Mesh.Get();
+	if (!Theirs || !Read.IsValid())
+	{
+		return;
+	}
+	if (!Thick.IsValid() || (bThin && !Thick->Fits(*Theirs)))
+	{
+		Thick = MakeShared<FSomaThickCoat>(*Theirs, LodOf, VertexIs, Read.ToSharedRef(), Gpu.ToSharedRef());
+	}
+	bThin = false;
+	if (!Thick->IsReady())
+	{
+		return;
+	}
+	const int32 First = Each.X > 0.f ? 0 : Each.Y > 0.f ? 1 : Each.Z > 0.f ? 2 : 3;
+	Thick->Steps(*Theirs, Target(), Each, Four->Each[First].Thick->CoatRuns, Four->Each[First].Thick->CoatRests, DeltaTime);
+	if (!Coats.IsEmpty() && !Coats[0].Thick.IsValid())
+	{
+		TakeOff();
+		for (FCoat& Coat : Coats)
+		{
+			Coat.Thick.Reset(UMaterialInstanceDynamic::Create(USomaLiquidMaterials::BaseMaterial(ESomaLiquidSurface::Thick), GetTransientPackage()));
+			Coat.Thick->SetTextureParameterValue(TEXT("WetMap"), Map.Get());
+			Coat.Thick->SetVectorParameterValue(TEXT("WetTexel"), FLinearColor(1.f / float(Gpu->Size().X), 1.f / float(Gpu->Size().Y), 0.f, 0.f));
+			Thick->Dresses(*Coat.Thick);
+		}
+		Turns();
+		for (int32 k = 0; k < Four->Each.Num(); ++k)
+		{
+			Dresses(k);
+		}
+		ShownAt = -1.e9;
+		Show();
 	}
 }

@@ -5,6 +5,7 @@
 #include "Engine/World.h"
 #include "GameFramework/Pawn.h"
 #include "HAL/IConsoleManager.h"
+#include "Misc/App.h"
 #include "PhysicsEngine/BodyInstance.h"
 #include "PhysicsEngine/BodySetup.h"
 #include "SomaFluidComponent.h"
@@ -244,7 +245,8 @@ void USomaFluidFootingComponent::TickComponent(float DeltaTime, ELevelTick TickT
 	Super::TickComponent(DeltaTime, TickType, ThisTickFunction);
 	if (Found.IsValid())
 	{
-		if (Finds.IsCompleted())
+		// (with a fixed time step, as in a test or a film, the frame waits for it: the same run then gives the same result every time)
+		if (Finds.IsCompleted() || (FApp::UseFixedTimeStep() && Finds.Wait()))
 		{
 			Takes();
 		}

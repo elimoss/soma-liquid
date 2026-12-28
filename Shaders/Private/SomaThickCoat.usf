@@ -1,0 +1,320 @@
+// A coat of a viscous liquid on a skinned mesh that is some millimetres to a centimetre thick and runs down it, computed on the graphics chip (SomaThickCoatGpu.h).
+// The mesh's surface is divided into cells about 8 mm wide, some 25,000 on a person, whose positions are those of the mesh's reference pose. Each frame has two passes. ThickFlowCS
+// takes how wet each cell is from the map of the mesh's film (SomaWetMap.usf), and lets the coat there run to the cells below it, by which way is down for that part of the mesh in its
+// current pose. ThickRunsCS moves the runs that such a coat gathers into: strands some 4 cm wide with a round front, each on a way down the surface that was laid out for it. ThickFillCS writes the thickness of both into a volume texture over the reference
+// pose, by which M_SomaLiquidThick draws them. (The runs are drawn by the volume's voxels, 6 mm wide, and not moved from cell to cell, for the cells are too coarse for their edges.)
+
+#include "/Engine/Public/Platform.ush"
+
+#define NEXT_MOST 8
+#define TEXELS_MOST 8
+#define NONE 0xFFFFFFFFu
+#define RUN_CELLS 64
+#define RUN_STEP 1.25
+#define RUN_NONE 255u
+#define HOLLOW_MOST 1.6
+
+// The cells. CellAt: position in the reference pose (xyz, cm), and how much of its thickness the coat may have there (w, 0 to 1). Where that is less than all of it the coat is also more even: from a third of its thickness down it has no lumps, runs or drops.
+// CellOf: which way the surface faces in the reference pose (x: octahedral, 16 bits each); the two bones that move the cell most, by their places in Downs, and the share of the first
+// (y: 12, 12 and 8 bits); three random numbers (z, 8 bits each: how much of the coat stays, how much comes, and one that is not used).
+// CellNext: up to eight neighbours of each cell. Each of two neighbours has the other in its list.
+// CellTexels: up to eight texels of the film's map that lie in the cell (across, and down in the upper 16 bits).
+StructuredBuffer<float4> CellAt;
+StructuredBuffer<uint4> CellOf;
+StructuredBuffer<uint> CellNext;
+StructuredBuffer<uint> CellTexels;
+uint NumCells;
+/** The mean distance between neighbouring cells (cm). */
+float Apart;
+
+// For each bone that moves a cell: which way is down now, in the reference pose (xyz), and how deep the origin of the reference pose lies under the surface of a pool that the mesh is in (w, cm; far below zero without one). So the depth of a place P is
+// dot(xyz, P) + w.
+StructuredBuffer<float4> Downs;
+// The film: how much of each of four liquids there is (0 to 1). Thick: how thick a fresh coat of each of them is (cm; 0: this liquid leaves a film only).
+Texture2D<float4> Film;
+float4 Thick;
+float DeltaTime;
+/** How fast a coat of 1 cm runs down an upright wall (cm/s): the speed goes with the square of the thickness. RunsMost: the highest speed (cm/s). */
+float Runs;
+float RunsMost;
+/** Rests: which part of a fresh coat's thickness doesn't run off. Levels: how fast bumps even out (cm2/s in a coat of 1 cm). Gathers: how fast a coat draws together into runs on a wall, and into drops under an overhang (cm2/s). Piles, Hangs: the greatest thickness on a wall and under
+ * an overhang, in thicknesses of a fresh coat. Collars: how thick the liquid is round the mesh at the surface of a pool that the mesh stands in, in the same. */
+float Rests;
+float Levels;
+float Gathers;
+float Piles;
+float Hangs;
+float Collars;
+
+// Per cell: the coat's thickness (x, cm); the thickness of a fresh coat of what the film has there (y, cm); how much of that has not come yet (z, cm); the thickness smoothed over the cells around it, a frame before (w, cm).
+StructuredBuffer<float4> Had;
+RWStructuredBuffer<float4> Has;
+// Per cell: how thick a fresh coat is of the loose liquid that touches the cell now (cm; SomaWetMap.usf, WetTouchCS). It fades within a few frames.
+RWStructuredBuffer<float> Touched;
+
+// The volume: the coat's thickness (x, cm), and how much of its thickness it may have (y). VoxelOf: a voxel near the surface (x: its number, 24 bits, and y, 8 bits), four cells near it (y, z: 16 bits each), what
+// the first three of them count for (w: 8 bits each; the fourth has what is left of 255), and how much more of a coat lies there because it is in a hollow (w, the upper 8 bits: 0 to HOLLOW_MOST cm).
+StructuredBuffer<uint4> VoxelOf;
+uint NumVoxels;
+
+// The runs. RunIs: how long the way of each is (x, cm), how wide the run is (y, cm), and two random numbers (z, w; 0 to 1). RunCells: the cells that the way goes over, one for each RUN_STEP cm of it. RunHas: how far the run's front has come (x, cm), how
+// much of the run there is (y, 0 to 1), and for how long there has been some of it (z, s). RunAt: the up to two runs that a voxel may be in: which (8 bits; RUN_NONE: none), how far down its way (10 bits, in 0.08 cm) and how far aside of it (8 bits, in 0.02 cm).
+StructuredBuffer<float4> RunIs;
+StructuredBuffer<uint> RunCells;
+RWStructuredBuffer<float4> RunHas;
+StructuredBuffer<float4> RunHad;
+StructuredBuffer<uint2> RunAt;
+uint NumRuns;
+/** Fronts: how fast a front goes down an upright wall out of a coat as thick as a fresh one, in multiples of Runs. Proud: how far a run stands out of the coat round it at its front, as a part of its width. */
+float Fronts;
+float Proud;
+uint3 VolumeSize;
+float3 VolumeFrom;
+float VoxelWide;
+RWTexture3D<float2> Volume;
+Texture3D<float2> VolumeWas;
+SamplerState VolumeSampler;
+uint GroupsAcross;
+
+float3 FacesOf(uint Packed)
+{
+	const float2 F = float2(Packed & 0xFFFFu, Packed >> 16) * (2.0 / 65535.0) - 1.0;
+	float3 N = float3(F, 1.0 - abs(F.x) - abs(F.y));
+	const float Over = saturate(-N.z);
+	N.xy += float2(N.x >= 0.0 ? -Over : Over, N.y >= 0.0 ? -Over : Over);
+	return normalize(N);
+}
+
+float3 DownOf(uint Packed)
+{
+	const float3 First = Downs[Packed & 0xFFFu].xyz, Second = Downs[(Packed >> 12) & 0xFFFu].xyz;
+	const float3 Is = lerp(Second, First, (Packed >> 24) / 255.0);
+	return Is / max(length(Is), 0.0001);
+}
+
+/** How deep a cell is under the surface of a pool that the mesh is in (cm; below 0: over it, or there is none). */
+float DepthOf(uint Packed, float3 At)
+{
+	const float4 First = Downs[Packed & 0xFFFu], Second = Downs[(Packed >> 12) & 0xFFFu];
+	return lerp(dot(Second.xyz, At) + Second.w, dot(First.xyz, At) + First.w, (Packed >> 24) / 255.0);
+}
+
+float2 ChancesOf(uint Packed)
+{
+	return float2(Packed & 255u, (Packed >> 8) & 255u) / 255.0;
+}
+
+/** Which way a cell's surface goes down (xyz: along the surface, 1 long on an upright wall and 0 on level ground), and how much the cell hangs under something (w: 1 under a ceiling, -1 on a floor). */
+float4 SlopeOf(uint4 Of)
+{
+	const float3 Down = DownOf(Of.y), Faces = FacesOf(Of.x);
+	const float Under = dot(Down, Faces);
+	return float4(Down - Faces * Under, Under);
+}
+
+/** How uneven a coat is where it may have so much of its thickness (0: as even as the film, 1). */
+float UnevenAt(float May)
+{
+	return smoothstep(0.35, 0.95, May);
+}
+
+/** How thick a coat has to be to run at all (cm): from half the mean to one and a half times as much, in streaks along the limb. */
+float StaysAt(float Coat, uint4 Of, float May)
+{
+	return Rests * Coat * May * lerp(1.0, 0.5 + ChancesOf(Of.z).x, UnevenAt(May));
+}
+
+/** How much of a coat comes to a cell, as a multiple of the mean. (Little more in one place than in another: lumps the size of a hand look like muscles. What is to be seen of the liquid's own shape are its runs.) */
+float LumpsAt(uint4 Of, float May)
+{
+	return May * lerp(1.0, 0.8 + 0.4 * ChancesOf(Of.z).y, UnevenAt(May));
+}
+
+/** How much runs down over each cm of a wall's width (cm2/s). Tilt: how steep it is there (0 to 1). */
+float RunsDown(float Is, float Stays, float Tilt)
+{
+	return min(Runs * Is * Is, RunsMost) * max(Is - Stays, 0.0) * Tilt;
+}
+
+/** How thick a fresh coat is of what the film has in a cell (cm). */
+float FreshOn(uint i)
+{
+	float Sum = 0.0, Num = 0.0;
+	for (uint k = 0; k < TEXELS_MOST; ++k)
+	{
+		const uint Texel = CellTexels[TEXELS_MOST * i + k];
+		if (Texel == NONE)
+		{
+			break;
+		}
+		Sum += dot(Film.Load(int3(Texel & 0xFFFFu, Texel >> 16, 0)), Thick);
+		Num += 1.0;
+	}
+	return Sum / max(Num, 1.0);
+}
+
+[numthreads(64, 1, 1)]
+void ThickFlowCS(uint3 Group : SV_GroupID, uint InGroup : SV_GroupIndex)
+{
+	const uint i = (Group.x + Group.y * GroupsAcross) * 64 + InGroup;
+	if (i >= NumCells)
+	{
+		return;
+	}
+	const float4 At = CellAt[i], Was = Had[i];
+	const uint4 Of = CellOf[i];
+	const float Coat = max(max(Thick.x, Thick.y), max(Thick.z, Thick.w)), Lumps = LumpsAt(Of, At.w), Fresh = FreshOn(i);
+	float Is = Was.x, ToCome = Was.z;
+	if (Fresh > Was.y)
+	{
+		// (more film than before: that much more of a coat comes, not all of it in one frame)
+		ToCome += (Fresh - Was.y) * Lumps;
+	}
+	else if (Was.y > 0.0)
+	{
+		// (dried or washed off: the coat loses the same part as the film)
+		const float Left = Fresh / Was.y;
+		Is *= Left;
+		ToCome *= Left;
+	}
+	const float Comes = min(ToCome, 4.0 * DeltaTime);
+	Is += Comes;
+	ToCome -= Comes;
+	// What touches it feeds it. (Out of a body of the liquid more comes along than stays on it.)
+	const float Touch = Touched[i];
+	Touched[i] = Touch > 0.001 ? Touch * exp(-12.0 * DeltaTime) : 0.0;
+	const float Depth = DepthOf(Of.y, At.xyz);
+	Is += max(1.6 * max(Touch, saturate(0.5 * Depth) * Fresh) * Lumps - Is, 0.0) * (1.0 - exp(-4.0 * DeltaTime));
+	// Round whatever stands in a viscous liquid its surface is drawn up into a collar: thickest at the level of the surface, and gone a hand's breadth over and under it.
+	const float Collar = abs(Depth) < 12.0 ? Collars * Fresh * At.w * exp(-abs(Depth) / 3.2) : 0.0;
+	Is += max(Collar - Is, 0.0) * (1.0 - exp(-10.0 * DeltaTime));
+	// Where it has run on to a place without a film it dries by itself.
+	Is = max(Is - (Fresh > 0.0 ? 0.0 : 0.05 * DeltaTime), 0.0);
+
+	// How much runs in and out, all of it by how thick the cells were a frame before.
+	const float4 Slope = SlopeOf(Of);
+	const float Tilt = length(Slope.xyz), Stays = StaysAt(Coat, Of, At.w), Spares = saturate(2.0 * (Was.x - 0.4 * Stays));
+	const float3 Falls = Slope.xyz / max(Tilt, 0.001);
+	float Gets = 0.0, Above = 0.0, Far = 0.0, Weight = 0.0, Num = 1.0;
+	float2 Sum = Was.xw;
+	for (uint k = 0; k < NEXT_MOST; ++k)
+	{
+		const uint j = CellNext[NEXT_MOST * i + k];
+		if (j == NONE)
+		{
+			break;
+		}
+		const float4 Theirs = Had[j];
+		const uint4 OfTheirs = CellOf[j];
+		const float4 SlopeTheirs = SlopeOf(OfTheirs);
+		const float4 AtTheirs = CellAt[j];
+		const float StaysTheirs = StaysAt(Coat, OfTheirs, AtTheirs.w);
+		const float3 To = AtTheirs.xyz - At.xyz;
+		const float Long = length(To);
+		const float3 Way = To / max(Long, 0.001);
+		// Down the wall: what comes is the mean of what runs in the cells above. (To hand on to each cell below its part of what leaves would gather all of it in those few cells that happen to have many above them.)
+		const float Up = max(-dot(Way, Falls), 0.0);
+		Above += Up * Up * RunsDown(Theirs.x, StaysTheirs, length(SlopeTheirs.xyz));
+		Far += Up * Up * Up * Long;
+		Weight += Up * Up;
+		// Across it: a coat draws together into runs, for a thick one falls faster and takes what is beside it along; under an overhang into drops. It goes by the mean of the thickness over some cells, and against that small bumps even out, which is what keeps the runs some 5 cm apart.
+		// What leaves one cell comes to the other, down to what stays.
+		const float3 Between = 0.5 * (Slope.xyz + SlopeTheirs.xyz);
+		const float Steep = length(Between), Along = dot(Way, Between) / max(Steep, 0.001);
+		const float Side = Steep * (1.0 - Along * Along) + 0.5 * saturate(0.5 * (Slope.w + SlopeTheirs.w)), Middle = 0.5 * (Was.x + Theirs.x);
+		const float Draws = Gathers * UnevenAt(min(At.w, AtTheirs.w)) * Side * (Theirs.w - Was.w);
+		// (Where the coat is to be even it levels out quickly, whichever way the surface faces, by how much of what it may have there it has. A thin coat hardly runs, so a place that the film comes to late would stay open in it for seconds.)
+		const float Least = min(At.w, AtTheirs.w), Evens = 3.0 * (1.0 - UnevenAt(Least)) * Least * (Theirs.x / max(AtTheirs.w, 0.05) - Was.x / max(At.w, 0.05));
+		const float Goes = (Draws * (Draws > 0.0 ? Spares : saturate(2.0 * (Theirs.x - 0.4 * StaysTheirs))) - (0.3 * Gathers * max(Side, 0.1) + Levels * Middle * Middle) * (Theirs.x - Was.x) - Evens) * (0.67 / (Apart * Apart)) * DeltaTime;
+		Gets -= clamp(Goes, -0.1 * Theirs.x, 0.1 * Was.x);
+		Sum += Theirs.xw;
+		Num += 1.0;
+	}
+	Above *= saturate(2.5 * Weight) / max(Weight, 1.e-5);
+	Far = Weight > 0.0 ? max(Far / Weight, 0.6 * Apart) : Apart;
+	Gets += clamp((Above - RunsDown(Was.x, Stays, Tilt)) * DeltaTime / Far, -0.5 * Was.x, 1.0);
+	Is = max(Is + Gets, 0.0);
+
+	// It piles up only so high, and to another height where it hangs under something.
+	const float Most = max(Coat * At.w * lerp(Piles, Hangs, saturate(1.5 * Slope.w)), Collar);
+	Is = Is > Most ? lerp(Is, Most, saturate(12.0 * DeltaTime)) : Is;
+	Has[i] = float4(Is * saturate(20.0 * At.w), Fresh, ToCome, dot(Sum, float2(0.8, 0.2)) / Num);
+}
+
+/** The runs' fronts go on. A run is there as long as the coat over its way is, and it goes the faster the thicker the coat is and the steeper its way at the front; the first ones set out at once and the last ones a second later. */
+[numthreads(64, 1, 1)]
+void ThickRunsCS(uint r : SV_DispatchThreadID)
+{
+	if (r >= NumRuns)
+	{
+		return;
+	}
+	const float4 Is = RunIs[r];
+	float4 Now = RunHas[r];
+	const uint First = RUN_CELLS * r, Last = min(uint(Is.x / RUN_STEP + 0.5), RUN_CELLS - 1), Front = min(uint(Now.x / RUN_STEP), Last);
+	float Sum = 0.0;
+	for (uint k = 0; k < 8; ++k)
+	{
+		Sum += Had[RunCells[First + min(max(Front, 6) * k / 7, Last)]].w;
+	}
+	const float Holds = min(Sum / (8.0 * max(max(max(Thick.x, Thick.y), max(Thick.z, Thick.w)), 0.01)), 1.3), Much = smoothstep(0.12, 0.42, Holds);
+	Now.y += (Much - Now.y) * (1.0 - exp((Much > Now.y ? -3.0 : -1.0) * DeltaTime));
+	Now.z = Now.y > 0.3 ? Now.z + DeltaTime : 0.0;
+	const uint Here = RunCells[First + min(Front, Last - 2)], There = RunCells[First + min(Front + 2, Last)];
+	const float3 Way = CellAt[There].xyz - CellAt[Here].xyz;
+	const float Steep = saturate(dot(DownOf(CellOf[Here].y), Way) / max(length(Way), 0.01));
+	Now.x = Now.y < 0.02 ? 0.0 : min(Now.x + (Now.z > Is.w ? Fronts * Runs * Holds * Holds * (0.5 + Is.z) * Steep * DeltaTime : 0.0), Is.x);
+	RunHas[r] = Now;
+}
+
+/** How far a run stands out of the coat at a voxel (cm). Its front is as round as a drop, and what it leaves on its way is narrower and lower. */
+float RunOver(uint Packed)
+{
+	const uint r = Packed & 255u;
+	if (r == RUN_NONE)
+	{
+		return 0.0;
+	}
+	const float4 Is = RunIs[r], Now = RunHad[r];
+	const float Along = ((Packed >> 8) & 1023u) * 0.08, Aside = ((Packed >> 18) & 255u) * 0.02, Up = Now.x - Along, Half = 0.5 * Is.y;
+	const float Round = exp(-max(Up - Half, 0.0) / (1.5 * Is.y));
+	const float Wide = Half * lerp(0.62, 1.0, Round) * clamp((Along + 3.0) / (0.25 * Now.x + 3.0), 0.4, 1.0);
+	const float Off = Up >= 0.0 ? Aside / Wide : length(float2(Aside, Up)) / Half;
+	return Proud * Is.y * sqrt(saturate(1.0 - Off * Off)) * lerp(0.6, 1.0, Round) * saturate((Along + 1.0) / (0.3 * Now.x + 2.0)) * Now.y * pow(saturate(Now.x / 9.0), 0.7);
+}
+
+/** Takes over a coat that was copied from a mesh of the same kind, by the volume of that. Its runs have come all the way. */
+[numthreads(64, 1, 1)]
+void ThickTakeCS(uint3 Group : SV_GroupID, uint InGroup : SV_GroupIndex)
+{
+	const uint i = (Group.x + Group.y * GroupsAcross) * 64 + InGroup;
+	if (i < NumCells)
+	{
+		// (What stands out over a drained coat are the runs.)
+		const float Is = min(VolumeWas.SampleLevel(VolumeSampler, (CellAt[i].xyz - VolumeFrom) / (VoxelWide * float3(VolumeSize)), 0).x, 0.6 * max(max(Thick.x, Thick.y), max(Thick.z, Thick.w)));
+		Has[i] = float4(Is, FreshOn(i), 0.0, Is);
+	}
+	if (i < NumRuns)
+	{
+		RunHas[i] = float4(RunIs[i].x, 1.0, 10.0, 0.0);
+	}
+}
+
+[numthreads(64, 1, 1)]
+void ThickFillCS(uint3 Group : SV_GroupID, uint InGroup : SV_GroupIndex)
+{
+	const uint v = (Group.x + Group.y * GroupsAcross) * 64 + InGroup;
+	if (v >= NumVoxels)
+	{
+		return;
+	}
+	const uint4 Of = VoxelOf[v];
+	const uint Nth = Of.x & 0xFFFFFFu;
+	const float4 Is = float4(Had[Of.y & 0xFFFFu].w, Had[Of.y >> 16].w, Had[Of.z & 0xFFFFu].w, Had[Of.z >> 16].w);
+	const float3 Three = float3(Of.w & 255u, (Of.w >> 8) & 255u, (Of.w >> 16) & 255u) / 255.0;
+	const float May = (Of.x >> 24) / 255.0, Here = dot(Is, float4(Three, 1.0 - dot(Three, 1.0)));
+	// (A hollow is filled as soon as there is two fifths of a fresh coat, and what it is filled with may be there: it is of the same colour as the coat round it.)
+	const float Coat = max(max(max(Thick.x, Thick.y), max(Thick.z, Thick.w)), 0.01), Fills = (Of.w >> 24) * (HOLLOW_MOST / 255.0) * smoothstep(0.0, 1.0, Here / max(0.4 * Coat * May, 0.02));
+	const uint2 Its = RunAt[v];
+	Volume[uint3(Nth % VolumeSize.x, Nth / VolumeSize.x % VolumeSize.y, Nth / (VolumeSize.x * VolumeSize.y))] = float2(Here + Fills + max(RunOver(Its.x), RunOver(Its.y)) * smoothstep(0.7, 0.95, May), min(May + Fills / Coat, 1.0));
+}

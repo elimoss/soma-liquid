@@ -420,7 +420,8 @@ void USomaMeltComponent::Readies(float Dt)
 	{
 		return;
 	}
-	if (!Made->Found.IsCompleted())
+	// (with a fixed time step, as in a test or a film, the frame waits for it: the same run then gives the same result every time)
+	if (!Made->Found.IsCompleted() && !(FApp::UseFixedTimeStep() && Made->Found.Wait()))
 	{
 		return;
 	}

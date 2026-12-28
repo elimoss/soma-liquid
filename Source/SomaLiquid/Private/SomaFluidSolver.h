@@ -627,10 +627,15 @@ public:
 	/**
 	 * While no more than so large a share of the particles would go further than that in a step, all of the liquid takes as many as slow liquid does: a few that
 	 * drip, run off or are struck about beside thousands that lie still would double them. What lies on something that moves counts there by how
-	 * it goes on that, not by how that goes: a coat on somebody who runs is slow liquid. If more are as quick, as soon as anything is thrown or poured, the
-	 * quickest decides for all. 0: it always does.
+	 * it goes on that, not by how that goes: a coat on somebody who runs is slow liquid. If more are as quick, or a single one is so quick that it could
+	 * pass through something thin in such a step (MostHops), the quickest decides for all. 0: it always does.
 	 */
 	float MayBeQuick = 0.f;
+	/**
+	 * By so large a share of a frame slow liquid may fall behind before it takes one step more in it (the second, or any other): it goes on for less time than the frame took, as it does where
+	 * MostSteps are too few, and is the same liquid, a little slower. 0: it takes the step. (Not for thin liquid that stands deep: it doesn't come to rest in steps of that length, LIQUID.md.)
+	 */
+	float MayLag = 0.f;
 	/** The steps are taken on the graphics chip (SomaFluidStep.usf, the same step), and the game waits for them (but for bChipAhead). Only from the game thread; anywhere else, and where there is no such chip, they are taken here. */
 	bool bOnChip = false;
 	/**
@@ -780,8 +785,8 @@ public:
 	float WillGo(float Dt, float Often) const;
 	/** How many steps such a frame is cut into. */
 	int32 StepsFor(float Dt) const;
-	/** How many steps a second it asks for as it is now, in a frame this long: as many as slow liquid is given, and more as it gets quicker. */
-	float HowOften(float Dt) const;
+	/** How many steps a second it asks for as it is now, in a frame this long: as many as slow liquid is given, and more as it gets quicker. (bCarried: how fast what carries each goes in this very frame is known, Carried; before Step has found that, by the frame before.) */
+	float HowOften(float Dt, bool bCarried = false) const;
 	int32 StepsFor(float Dt, float Often) const;
 	/** How many steps a second particles of this size need at the least: none longer than one takes to fall half its own width from rest. */
 	float FewestSteps() const { return FMath::Clamp(FMath::Sqrt(FMath::Max(Gravity.Size(), 1.f) / FMath::Max(0.5f * Spacing, 0.01f)), 30.f, 110.f); }

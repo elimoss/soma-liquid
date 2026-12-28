@@ -5,6 +5,7 @@
 #include "RenderGraphUtils.h"
 #include "RenderingThread.h"
 #include "ShaderParameterStruct.h"
+#include "SomaThickCoatGpu.h"
 
 BEGIN_SHADER_PARAMETER_STRUCT(FSomaWetMapParameters, )
 	SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint>, Texels)
@@ -27,11 +28,15 @@ BEGIN_SHADER_PARAMETER_STRUCT(FSomaWetMapParameters, )
 	SHADER_PARAMETER(FUintVector4, Less)
 	SHADER_PARAMETER(uint32, GroupsAcross)
 	SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float4>, Copied)
+	SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint>, CellOn)
+	SHADER_PARAMETER(uint32, NumCells)
+	SHADER_PARAMETER(FVector4f, Thick)
 	SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<uint>, Active)
 	SHADER_PARAMETER_RDG_BUFFER_UAV(RWBuffer<uint>, ActiveArgs)
 	SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint>, ActiveRead)
 	SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<uint>, Kept)
 	SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<float4>, Map)
+	SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<float>, Touched)
 	RDG_BUFFER_ACCESS(Args, ERHIAccess::IndirectArgs)
 END_SHADER_PARAMETER_STRUCT()
 
@@ -54,6 +59,7 @@ SOMA_WET_PASS(Paint);
 SOMA_WET_PASS(Vertices);
 SOMA_WET_PASS(Dry);
 SOMA_WET_PASS(Take);
+SOMA_WET_PASS(Touch);
 
 // ---- What wets
 
@@ -663,14 +669,15 @@ void FSomaWetMapGpu::MakesReady(TFunction<FRHITexture*()>&& Target)
 	});
 }
 
-void FSomaWetMapGpu::Paint(TFunction<FRHITexture*()>&& Target, TArray<FVector3f>&& Places, const TSharedRef<const FSomaWetFeet, ESPMode::ThreadSafe>& Feet, const FUintVector2& ChannelOf, bool bTurned)
+void FSomaWetMapGpu::Paint(TFunction<FRHITexture*()>&& Target, TArray<FVector3f>&& Places, const TSharedRef<const FSomaWetFeet, ESPMode::ThreadSafe>& Feet, const FUintVector2& ChannelOf, bool bTurned,
+	const TSharedPtr<FSomaThickCoatGpu, ESPMode::ThreadSafe>& Coat, const FVector4f& Thick)
 {
 	check(IsInGameThread());
 	if (Texels.Num() == 0 || Places.Num() != Vertices || Feet->SortedAt.Num() == 0)
 	{
 		return;
 	}
-	ENQUEUE_RENDER_COMMAND(SomaWetMapPaint)([Mine = AsShared(), Target = MoveTemp(Target), Places = MoveTemp(Places), Feet, ChannelOf, bTurned](FRHICommandListImmediate& RHICmdList)
+	ENQUEUE_RENDER_COMMAND(SomaWetMapPaint)([Mine = AsShared(), Target = MoveTemp(Target), Places = MoveTemp(Places), Feet, ChannelOf, bTurned, Coat, Thick](FRHICommandListImmediate& RHICmdList)
 	{
 		FRHITexture* const Texture = Target();
 		if (!Texture)
@@ -708,6 +715,17 @@ void FSomaWetMapGpu::Paint(TFunction<FRHITexture*()>&& Target, TArray<FVector3f>
 			Pass->ActiveRead = GraphBuilder.CreateSRV(Active);
 			Pass->Args = Args;
 			FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("SomaWetPaint"), TShaderMapRef<FSomaWetPaintCS>(Shaders), Pass, Args, 0);
+		}
+		if (Coat.IsValid() && Coat->TouchedThere.IsValid())
+		{
+			const FSomaThickCoatLay& Lay = Coat->GetLay();
+			const int32 NumCells = Lay.At.Num(), Groups = FMath::DivideAndRoundUp(NumCells, 64);
+			FSomaWetMapParameters* Pass = GraphBuilder.AllocParameters<FSomaWetMapParameters>(&By);
+			Pass->CellOn = GraphBuilder.CreateSRV(Of.There(Coat->OnThere, TEXT("SomaThickCoat.On"), 4, Lay.On.Num(), Lay.On.GetData()));
+			Pass->NumCells = uint32(NumCells);
+			Pass->Thick = Thick;
+			Pass->Touched = GraphBuilder.CreateUAV(GraphBuilder.RegisterExternalBuffer(Coat->TouchedThere));
+			FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("SomaWetTouch"), TShaderMapRef<FSomaWetTouchCS>(Shaders), Pass, Groups <= 1024 ? FIntVector(Groups, 1, 1) : FIntVector(1024, FMath::DivideAndRoundUp(Groups, 1024), 1));
 		}
 		Of.Done();
 	});

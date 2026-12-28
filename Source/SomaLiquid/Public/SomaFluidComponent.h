@@ -234,11 +234,21 @@ public:
 	/**
 	 * Experimental. While no more than so large a share of the particles would go too far in one step, all of the liquid takes no more of them than slow liquid: a
 	 * few that drip, run off or are struck about beside thousands that lie still would make it cost twice as much. What lies on something that moves counts
-	 * there by how it goes on that, not by how that goes: a coat on somebody who runs is slow liquid. If more are as quick, as soon as anything is
-	 * thrown or poured, the quickest decides for all of it, as it always does with 0.
+	 * there by how it goes on that, not by how that goes: a coat on somebody who runs is slow liquid. If more are as quick, or a single one is so
+	 * quick that it could pass through a hand or a sheet in such a step, the quickest decides for all of it, as it always does with 0.
 	 */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, AdvancedDisplay, Category = "Soma", meta = (ClampMin = "0", ClampMax = "1"))
 	float MayBeQuick = 0.005f;
+
+	/**
+	 * Experimental, for a game that is meant to run at 60 frames a second and doesn't always. A frame a little longer than one step of slow liquid may be (21.5 ms at a ParticleSize of 0.63 cm)
+	 * takes two of them, just when there is too much to do as it is. With 0.2 it takes one until the frame is a quarter longer than that: what creeps or lies goes on for less time than the
+	 * frame took, and is up to a fifth slower for as long as the game is that slow, and pushes as much less. What is thrown or poured takes the steps that it needs. (Leave it at 0 where such
+	 * frames are the rule, at that size 37 to 46 a second, and with a ParticleSize under 0.38 cm, which takes two steps at 60 a second already: slow liquid would be slower all the time. And
+	 * where loose water stands deeper than about 5 cm: in steps of that length it doesn't come to rest, LIQUID.md.)
+	 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, AdvancedDisplay, Category = "Soma", meta = (ClampMin = "0", ClampMax = "0.5"))
+	float MayLag = 0.f;
 
 	/**
 	 * Experimental. As MostSteps, while a thrown orb strikes (Throw): from the frame that it comes to something until it has
@@ -956,6 +966,8 @@ protected:
 	void DriesOn();
 	void DryFilms(float DeltaTime, double Now);
 	void FindThings();
+	/** Has the coats with a thickness laid out on the skins that are known by now, where there is a liquid that leaves such a coat, before any of it comes to them. */
+	void PreparesCoats();
 	/**
 	 * What is solid to the liquid is found again, in four parts: the second and the last may be done on any thread, as long as the game's thread does nothing else meanwhile.
 	 * Together: so for this one and for every other of the world that is to tick yet in this frame and has steps on the graphics chip, those parts side by side; what the chip

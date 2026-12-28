@@ -3,7 +3,9 @@
 #include "Components/SkinnedMeshComponent.h"
 #include "Engine/SkinnedAsset.h"
 #include "Engine/TextureRenderTarget2D.h"
+#include "Engine/TextureRenderTargetVolume.h"
 #include "Materials/MaterialInstanceDynamic.h"
+#include "SomaLiquids.h"
 #include "SomaWetMap.h"
 
 USomaFilmCopy* USomaFilmCopy::Take(USkinnedMeshComponent* From)

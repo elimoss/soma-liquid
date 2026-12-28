@@ -134,6 +134,7 @@ All classes are available in C++ and Blueprint. [AGENTS.md](AGENTS.md) documents
 | `FSomaLiquidBehaviour::Springs` | 0 cm²/s² | Elastic modulus divided by density. A value of 0 disables elasticity. |
 | `FSomaLiquidBehaviour::Remembers` | 1 s | Relaxation time of the elastic stress |
 | `FSomaLiquidBehaviour::Stretches` | 0 | Maximum extension ratio of an elastic liquid. A value of 0 disables the limit. |
+| `FSomaLiquidLook::CoatThick` | 0 cm | Mean thickness of the coat on a wetted skeletal mesh (experimental). A value of 0 produces a film without thickness. The preset `Glue` uses 1.3 cm. |
 | Console variable `soma.FluidGpu` | 1 | A value of 0 selects the CPU solver. |
 
 The plugin includes eleven liquid presets:
@@ -159,7 +160,7 @@ The plugin includes eleven liquid presets:
 3. Simulation (GPU): the component uploads particles and colliders. Compute shaders advance the particles in one or more substeps.
 4. Surface extraction (GPU): compute shaders sample the particles into a sparse grid with blocks of 8 × 8 × 8 cells and extract a triangle mesh with the surface nets method.
 5. Rendering (GPU): a scene proxy draws the mesh in the same frame with an indirect draw call. Transparent liquids use the shading model Single Layer Water, metallic liquids use Default Lit.
-6. Wet surfaces (GPU): a compute pass writes thin liquid films into a texture in the UV layout of the wetted skeletal mesh. An overlay material renders the films.
+6. Wet surfaces (GPU): a compute pass writes thin liquid films into a texture in the UV layout of the wetted skeletal mesh. An overlay material renders the films. For a liquid with a `CoatThick` above 0 (experimental), a second compute pass simulates the flow of the coat along the surface, and the overlay material displaces the vertices by the thickness of the coat.
 7. Readback: the CPU receives positions, velocities and contacts. Gameplay queries and events are based on the readback and lag the rendered liquid by one frame.
 
 Pools use a separate CPU simulation: a height field with a two-dimensional wave equation. A particle that falls into a pool is deleted and creates a wave.
@@ -177,7 +178,7 @@ The solver is a mesh-free Lagrangian method for incompressible free-surface flow
 
 The pressure discretisation between pairs of particles is based on [He et al. (2020)](https://arxiv.org/abs/2001.09421). The pressure can become negative, and negative pressure provides the cohesion of strands and jets. Each substep corrects 20% of the volume error. Elastic liquids use the FENE-P constitutive model and one empirical term that closes gaps between particles in stretched strands.
 
-The solver limits the length of a substep so that a particle moves at most four particle spacings. Isolated particles are exempt, and up to 0.5% of all particles may exceed the limit (`MayBeQuick`, experimental), because a few fast drops would otherwise double the number of substeps for the whole liquid. If a frame requires more than `MostSteps` substeps, the simulation advances by less than the frame time and the liquid moves in slow motion.
+The solver limits the length of a substep so that a particle moves at most four particle spacings. Isolated particles are exempt, and up to 0.5% of all particles may move up to 24 particle spacings (`MayBeQuick`, experimental), because a few fast drops would otherwise double the number of substeps for the whole liquid. If a frame requires more than `MostSteps` substeps, the simulation advances by less than the frame time and the liquid moves in slow motion.
 
 The compute shaders and the CPU solver implement the same algorithm. The CPU solver also runs in processes without rendering, such as dedicated servers.
 
@@ -211,13 +212,15 @@ The measurements were made on 24 December 2026 on an Apple M2 Max with 30 GPU co
 
 The first and the last row of the table correspond to a cost of about 0.25 ms per frame for each additional 1,000 particles. On the same machine, a substep with 123,000 particles required 18 ms with the compute shaders and 167 ms with the CPU solver.
 
-The solver buffers occupied up to 44 MB of GPU memory with 15,000 particles. The texture for wet surfaces occupies about 40 MB per character.
+The solver buffers occupied up to 44 MB of GPU memory with 15,000 particles. The texture for wet surfaces occupies about 40 MB per character. A coat with a thickness (`CoatThick`) requires another 25 to 40 MB per body, depending on the reference pose: arms that are stretched out to the sides enlarge the volume texture.
 
 ## Limitations
 
 - Strands with a diameter below about two particle spacings break into drops. Films thinner than about one third of the spacing become part of the wet-surface texture and stop flowing.
 - Pools have no volume. Currents, overflow, a changing water level and buoyancy are not simulated.
 - The preset `Water` has one quarter of the surface tension of real water, and small ripples decay faster than in reality.
+- Particle liquid with a low viscosity may not come to rest if the liquid is deeper than about 9 cm, with a particle spacing of 6 mm and one substep per frame at 60 frames per second. The simulation then continues at full cost. Two substeps per frame (`soma.FluidStepRate 120`) or a pool (`USomaLiquidComponent`) avoid the problem.
+- A coat with a thickness (`CoatThick`) opens along hard edges of a mesh, that is, where vertices at the same position have different normals.
 - Different liquids do not mix, and no material absorbs liquid.
 - The liquid surface casts no shadow.
 - Wet surfaces of skeletal meshes are missing in hardware ray-traced reflections. Level geometry and props have no wet-surface texture.

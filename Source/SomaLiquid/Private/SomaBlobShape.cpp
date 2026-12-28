@@ -1,5 +1,6 @@
 #include "SomaBlobShape.h"
 
+#include "Misc/App.h"
 #include "SomaFluidSolver.h"
 #include "SomaFluidState.h"
 #include "SomaFluidSurface.h"
@@ -200,5 +201,6 @@ TSharedRef<FSomaBlobShape, ESPMode::ThreadSafe> FSomaBlobShape::Of(float Volume,
 
 bool FSomaBlobShape::IsAtRest(bool bWait) const
 {
-	return bWait ? Found.Wait() : Found.IsCompleted();
+	// (with a fixed time step, as in a test or a film, it is waited for in any case: the same run then gives the same result every time)
+	return bWait || FApp::UseFixedTimeStep() ? Found.Wait() : Found.IsCompleted();
 }

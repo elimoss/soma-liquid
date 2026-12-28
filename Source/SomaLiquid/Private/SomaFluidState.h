@@ -523,6 +523,8 @@ struct FSomaFluidState
 	TSet<FSomaFluidFound> Seen;
 	uint32 Stamp = 1;
 	double FoundAt = -1.e9;
+	/** A thick coat is still to be laid out on a skin that is known (PreparesCoats). */
+	bool bCoatsToCome = false;
 	TArray<TArray<FTransform>> BlobAt;
 	TArray<int32> Shown;
 	/**

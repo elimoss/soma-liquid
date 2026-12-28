@@ -6,12 +6,15 @@
 #include "UObject/WeakObjectPtr.h"
 
 class FRHITexture;
+class FSomaThickCoat;
 class FSomaWetMapGpu;
 class UMaterialInstanceDynamic;
 class USomaFilmCopy;
 class USkinnedAsset;
 class USkinnedMeshComponent;
+class UMaterialInterface;
 class UTextureRenderTarget2D;
+class UWorld;
 struct FSomaLiquidLook;
 struct FSomaWetFeet;
 struct FSomaWetMapMesh;
@@ -28,6 +31,8 @@ struct FSomaWetMapMesh;
  * between them, mirrored (Epic's mannequins: both), the map has a page for each, and each material of the mesh is drawn with an instance that says which are its own.
  * A mesh that has different places at one place of its texture all the same can have none (Fails). A component that is given another mesh to draw has another map
  * from then on, and the one it had fails.
+ *
+ * A liquid whose look says so (FSomaLiquidLook::CoatThick) leaves a coat with a thickness on top of its film, that runs down the mesh (FSomaThickCoat). While there is any on the mesh, film and coat are drawn by one material (M_SomaLiquidThick) in place of the film's.
  */
 class FSomaWetMap : public TSharedFromThis<FSomaWetMap>
 {
@@ -51,7 +56,7 @@ public:
 	SOMALIQUID_API static bool CanBe();
 	~FSomaWetMap();
 
-	/** Laid out, so that it can be painted. */
+	/** Laid out, so that it can be painted. From the first time that it says so the map has its memory on the graphics chip. */
 	SOMALIQUID_API bool IsReady();
 	/** It cannot be: the film has to be shown some other way. */
 	SOMALIQUID_API bool Fails();
@@ -67,6 +72,13 @@ public:
 	 * bLeft: a film left by loose liquid, not by a pool. DriesIn: how long that takes to dry, for a copy of it (s; 0: it does not).
 	 */
 	SOMALIQUID_API uint32 ChannelOf(const void* Who, int32 Liquid, const FSomaLiquidLook& Look, bool bLeft, float DriesIn = 0.f);
+	/**
+	 * For whoever has liquid about that leaves a thick coat (FSomaLiquidLook::CoatThick): begins to lay one out for this mesh, once its film is laid out, so that the coat is there with the first of the liquid that comes to it.
+	 * Called now and then. True if it was begun just now: the mesh is read for it on the game's thread, which takes some milliseconds. Nothing is taken of the graphics chip's memory. Without soma.ThickCoatAhead it does nothing.
+	 */
+	SOMALIQUID_API bool Prepares();
+	/** Whether that is over with: the coat is laid out, or there will be none on this mesh. */
+	SOMALIQUID_API bool IsPrepared();
 	/** Sees to it that what is painted is drawn on the mesh: called each frame while there is liquid about, of a mesh that has any on it, whether more comes to it or not. */
 	SOMALIQUID_API void Show();
 	/** Paints what lies on it: where each of its vertices is now, in the space of the feet, and which of the four each liquid is (four bits each). */
@@ -74,6 +86,8 @@ public:
 	/** Wets it with one of its four as wet as each of its vertices is said to be (0 to 1). Not until it is ready. NoChannel: with none of them, so that each place is only so much drier. */
 	SOMALIQUID_API void PaintVertices(TArray<float>&& HowWet, uint32 Channel);
 	static constexpr uint32 NoChannel = 15;
+	/** The mesh is in a pool now whose liquid wets this map: at what height in the world its surface is (cm). Called each frame while it is. For the thick coat, which is a fresh one again on whatever comes out. */
+	SOMALIQUID_API void Dips(double Surface);
 	/** For whoever checks what is drawn (SomaWetSeams): the map itself, and how the four look by it, as the material has them. None until it is ready. */
 	UTextureRenderTarget2D* GetPicture() const { return Map.Get(); }
 	void GetLooks(TArray<FLinearColor>& Out) const;
@@ -92,6 +106,9 @@ public:
 	SOMALIQUID_API bool TakesOver(const void* Who, const USomaFilmCopy& Is);
 
 private:
+	/** The look by which a thick coat of a liquid is drawn and moved: Had, if that is the same still. Null for a liquid that leaves a film only. */
+	static TSharedPtr<const FSomaLiquidLook> ThickLook(const FSomaLiquidLook& Look, const TSharedPtr<const FSomaLiquidLook>& Had);
+
 	/**
 	 * Which liquid has which of the four, and how it looks. One for all the skin of an actor, of however many meshes that is (a body, and a head that is a mesh of its own): so a liquid looks the same on both
 	 * sides of where two of them meet, also where there are more than four, and one has to go as another. A cloth has one to itself, for on that a film looks otherwise.
@@ -112,11 +129,15 @@ private:
 			FLinearColor Coat = FLinearColor::Transparent;
 			FLinearColor Tint = FLinearColor::Transparent;
 			float DriesIn = 0.f;
+			/** The look of a liquid that leaves a thick coat as well. */
+			TSharedPtr<const FSomaLiquidLook> Thick;
 		};
 		TArray<FChannel, TInlineAllocator<4>> Each;
 		/** The maps that go by it. */
 		TArray<FSomaWetMap*, TInlineAllocator<2>> Maps;
 	};
+	/** Its places are laid out: it can be painted once it has its memory. If it can't be, it fails from then on. */
+	bool IsLaid();
 	/** One of the four looks as is said there now. */
 	void Dresses(int32 Channel);
 	/** It has no part in the four any more. */
@@ -134,6 +155,7 @@ private:
 	TSharedPtr<FSomaWetMapGpu, ESPMode::ThreadSafe> Gpu;
 	UE::Tasks::TTask<bool> Laying;
 	bool bAsked = false;
+	bool bLaid = false;
 	bool bReady = false;
 	bool bFailed = false;
 	bool bOnCloth = false;
@@ -143,8 +165,14 @@ private:
 	{
 		FVector4f Pages[2];
 		TStrongObjectPtr<UMaterialInstanceDynamic> Is;
+		/** With the thick coat on top of the film, while there is one. */
+		TStrongObjectPtr<UMaterialInstanceDynamic> Thick;
+
+		UMaterialInstanceDynamic* Drawn() const { return Thick.IsValid() ? Thick.Get() : Is.Get(); }
+		bool Has(const UMaterialInterface* Material) const;
 	};
 	TArray<FCoat, TInlineAllocator<1>> Coats;
+	/** What one of the mesh's materials is drawn over with now. */
 	UMaterialInstanceDynamic* CoatOf(int32 Slot) const;
 	/** Its actor is mirrored itself, by a scale below zero: then what lies as it is is mirrored, and the other way round. */
 	bool bTurned = false;
@@ -154,4 +182,19 @@ private:
 	TArray<int32> SlotAt;
 	TArray<int32> On;
 	double ShownAt = -1.e9;
+
+	/** The thick coat, from when the first liquid that leaves one has come to the mesh, or may (Prepares). It lets go of its memory on the graphics chip some time after the last of the liquid has gone. And what it is laid out from. */
+	TSharedPtr<FSomaThickCoat> Thick;
+	TSharedPtr<const FSomaWetMapMesh, ESPMode::ThreadSafe> Read;
+	int32 LodOf = 0;
+	TArray<int32> VertexIs;
+	/** Nothing with a thick coat lies on it, and for how long now (s). */
+	bool bThin = true;
+	float ThinFor = 0.f;
+	/** How thick a fresh coat of each of the four is that lies on this mesh (cm). */
+	FVector4f Thicks() const;
+	/** Makes the thick coat, moves it, draws it and lets go of it again, as what lies on the mesh asks for. */
+	void Thickens(float DeltaTime);
+	/** Every map of a world, once a tick, after whatever wets them. */
+	static void ThickenAll(const UWorld* World, float DeltaTime);
 };
