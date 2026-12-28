@@ -98,6 +98,9 @@ struct FSomaColumnState
 	int32 Pull = INDEX_NONE;
 	bool bPulls = false;
 	double DropsUntil = 0.0;
+	/** (for soma.ColumnTrace: how many it has thrown and taken back since its last line) */
+	int32 Threw = 0;
+	int32 Took = 0;
 
 	/** What it is drawn with: a fine mesh, and a coarse one for a column that nothing disturbs, or that is seen from afar. One of them is shown, and only that one is worked out. */
 	struct FDrawn
@@ -115,6 +118,9 @@ struct FSomaColumnState
 	int32 Shown = 0;
 	bool bDrawn = false;
 	bool bTurned = false;
+	/** It isn't any more as it was last drawn; and when it is drawn again although nobody sees it. */
+	bool bStale = false;
+	double DrawsAgain = 0.0;
 	bool bWasWhole = false;
 	bool bStarted = false;
 };
@@ -207,6 +213,16 @@ void USomaLiquidColumnComponent::BeginPlay()
 		State->Sheet.LetsGo(0.0, 0.0);
 		State->Sheet.Steps(0.001, {}, State->How, [this] { return double(State->Chance.FRand()); });
 	}
+	else if (State->Sheet.IsLaid() && !State->Sheet.IsWhole())
+	{
+		// (BeginPlay runs again when the level has been hidden and is shown again. The column had let go by then, or was still running in.)
+		Fill(true);
+	}
+	// (Somebody who has stood in it since before that touches it anew, so that bLetsGoWhenTouched works on them. The rods go by their number in Near.Who.)
+	State->Near.Who.Reset();
+	State->Bodies.Reset();
+	State->Rods.Reset();
+	State->LooksAgain = 0.0;
 	State->bWasWhole = State->Sheet.IsWhole();
 	State->bStarted = true;
 	if (bThrowsDrops)
@@ -526,6 +542,8 @@ void USomaLiquidColumnComponent::Fill(bool bAtOnce)
 {
 	LaysOut();
 	State->Sheet.Comes(double(FillsAt), bAtOnce, bFillsFromBoth);
+	// (Filled at once, the sheet is at rest, and TickComponent draws nothing that rests. But the mesh may still show the column half gone.)
+	State->bTurned |= bAtOnce;
 	SetsPull();
 	Wakes();
 }
@@ -687,6 +705,8 @@ void USomaLiquidColumnComponent::SetsPull()
 	Pull.Most = Pulls;
 	Pull.Drag = 0.f;
 	Pull.Carries = 1.f;
+	// (Catches takes the drops back, and what it can't reach dries up: neither is done to what a pull holds)
+	Pull.bHolds = false;
 	Pull.Loses = FMath::Max(Reach / FMath::Max(Radius, 0.5f), 2.f);
 	const FTransform In = Own();
 	for (int32 n = 0; n + 1 < Its.Coarse.Num(); ++n)
@@ -709,7 +729,8 @@ void USomaLiquidColumnComponent::SetsPull()
 void USomaLiquidColumnComponent::Throws(double From, double Dt)
 {
 	FSomaColumnState& Its = *State;
-	if (!bThrowsDrops || Its.Sheet.GetThrown().Num() == 0 || !MakesLoose())
+	// (for whom would it splash round somebody who lies in it, once every player is somewhere else? What lets go falls all the same.)
+	if (!bThrowsDrops || Its.Sheet.GetThrown().Num() == 0 || (Its.Sheet.IsKept() && !IsSeen()) || !MakesLoose())
 	{
 		return;
 	}
@@ -728,15 +749,15 @@ void USomaLiquidColumnComponent::Throws(double From, double Dt)
 	}
 	// (all of a column that lets go is there once: only what is struck out of it is to look like more than it is)
 	const double Times = Its.Sheet.IsKept() ? double(Splashes) : FMath::Clamp(double(Falls), 0.0, 1.0);
-	bool bAny = false;
+	const int32 Before = Its.Threw;
 	Its.Maker.Makes(Leaves, double(DropSize), Times, Its.Clock, [&Its] { return double(Its.Chance.FRand()); }, [&](const FVector& At, const FVector& Goes, double When)
 	{
 		// (it leaves so long after the frame's beginning, and the drops' own steps let it go then)
 		const double In2 = From + Dt * When;
 		const FVector Going = In.TransformVectorNoScale(Goes);
-		bAny |= To->AddParticle(Its.Kind, In.TransformPosition(At) - Going * In2, Going, float(In2));
+		Its.Threw += To->AddParticle(Its.Kind, In.TransformPosition(At) - Going * In2, Going, float(In2)) ? 1 : 0;
 	});
-	if (bAny)
+	if (Its.Threw != Before)
 	{
 		To->SetComponentTickEnabled(true);
 		Its.DropsUntil = Its.Clock + 4.0;
@@ -757,7 +778,9 @@ bool USomaLiquidColumnComponent::Catches(const FVector& At, const FVector& Going
 	{
 		return false;
 	}
-	return Its.Sheet.Takes(Is, In.InverseTransformVectorNoScale(Going), FMath::Cube(double(DropSize)) / FMath::Max(double(Splashes), 1.0), Dt);
+	const bool bTakes = Its.Sheet.Takes(Is, In.InverseTransformVectorNoScale(Going), FMath::Cube(double(DropSize)) / FMath::Max(double(Splashes), 1.0), Dt);
+	Its.Took += bTakes ? 1 : 0;
+	return bTakes;
 }
 
 // ---- its picture
@@ -780,6 +803,11 @@ double USomaLiquidColumnComponent::SeenFrom() const
 		}
 	}
 	return Nearest;
+}
+
+bool USomaLiquidColumnComponent::IsSeen() const
+{
+	return !FApp::CanEverRender() || SeenFrom() >= 0.0;
 }
 
 void USomaLiquidColumnComponent::Draws(bool bCoarse)
@@ -963,19 +991,24 @@ void USomaLiquidColumnComponent::TickComponent(float DeltaTime, ELevelTick TickT
 	const bool bMoves = !Its.Sheet.IsStill();
 	const double From = SeenFrom();
 	const bool bRuffles = Ruffles > 0.f && Its.Sheet.GetFilled() > 0.0 && From >= 0.0 && From < double(RufflesFor);
-	if (bMoves || bRuffles || !Its.bDrawn || Its.bTurned || (Surface && Surface->GetVisibleFlag() != (Its.Sheet.GetFilled() > 0.0 && IsVisible())))
+	Its.bStale |= bMoves || bRuffles || !Its.bDrawn || Its.bTurned || (Surface && Surface->GetVisibleFlag() != (Its.Sheet.GetFilled() > 0.0 && IsVisible()));
+	if (Its.bStale && (From >= 0.0 || Its.bTurned || !Its.Sheet.IsKept() || !Its.bDrawn || Its.Clock >= Its.DrawsAgain))
 	{
-		Draws(!bMoves || From > SomaColumnFineFor * Wide);
+		// (Out of sight only now and then, for it to be known where it is and come into sight there. One whose path moves, or that falls, may swing into the picture at any moment.)
+		Draws(!bMoves || From < 0.0 || From > SomaColumnFineFor * Wide);
+		Its.bStale = false;
+		Its.DrawsAgain = Its.Clock + SomaColumnLooksIn;
 	}
 	const bool bWhole = Its.Sheet.IsWhole(), bNowWhole = bWhole && !Its.bWasWhole;
 	Its.bWasWhole = Its.Sheet.IsKept() && (bWhole || Its.bWasWhole);
 	CostMs = FMath::Lerp(CostMs, float((FPlatformTime::Seconds() - Began) * 1000.0), CostMs > 0.f ? 0.05f : 1.f);
 	if (CVarSomaColumnTrace.GetValueOnGameThread() > 0 && FMath::FloorToInt64(Its.Clock) != FMath::FloorToInt64(Its.Clock - double(DeltaTime)))
 	{
-		UE_LOG(LogSomaLiquid, Display, TEXT("column %s of %s: %.0f cm, %d places, %d corners, %s%s, %.3f ms"), *GetName(), *GetNameSafe(GetOwner()), double(GetLength()), Its.Sheet.Num(), Its.Drawn[Its.Shown].Mesh.Corners.Num(),
-			bMoves ? TEXT("moves") : bRuffles ? TEXT("ruffles alone") : TEXT("rests"), bNear ? TEXT(", somebody near") : TEXT(""), CostMs);
+		UE_LOG(LogSomaLiquid, Display, TEXT("column %s of %s: %.0f cm, %d places, %d corners, %s%s, threw %d drops and took %d back, %.3f ms"), *GetName(), *GetNameSafe(GetOwner()), double(GetLength()), Its.Sheet.Num(), Its.Drawn[Its.Shown].Mesh.Corners.Num(),
+			bMoves ? TEXT("moves") : bRuffles ? TEXT("ruffles alone") : TEXT("rests"), bNear ? TEXT(", somebody near") : TEXT(""), Its.Threw, Its.Took, CostMs);
+		Its.Threw = Its.Took = 0;
 	}
-	if (bMoves || bNear || bRuffles || Its.Clock < Its.DropsUntil)
+	if (bMoves || bNear || bRuffles || Its.bStale || Its.Clock < Its.DropsUntil)
 	{
 		SetComponentTickInterval(0.f);
 	}

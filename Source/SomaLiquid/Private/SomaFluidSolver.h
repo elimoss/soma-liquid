@@ -326,21 +326,29 @@ public:
 		const auto From = [Span](float Lies) { return FMath::FloorToInt32(Lies - Span); };
 		// (never round to where it began)
 		const auto To = [Span, &From](float Lies, int32 Cells) { return FMath::Min(FMath::FloorToInt32(Lies + Span), From(Lies) + Cells - 1); };
-		for (int32 z = From(In.Z); z <= To(In.Z, By.Cells.Z); ++z)
+		const int32 FirstX = From(In.X), LastX = To(In.X, By.Cells.X), LastY = To(In.Y, By.Cells.Y), LastZ = To(In.Z, By.Cells.Z);
+		const int32* const Starts = By.CellStart.GetData();
+		const int32* const Points = By.CellPoints.GetData();
+		const FVector3f* const Places = Cloud.At.GetData();
+		for (int32 z = From(In.Z); z <= LastZ; ++z)
 		{
-			for (int32 y = From(In.Y); y <= To(In.Y, By.Cells.Y); ++y)
+			for (int32 y = From(In.Y); y <= LastY; ++y)
 			{
-				for (int32 x = From(In.X); x <= To(In.X, By.Cells.X); ++x)
+				// (The points of a row of cells lie one after the other, as the cells do: they are gone through in one run, or in two where the row comes round to its
+				// beginning. Most cells are empty, and to look into each of them took longer than the points did.)
+				const int32 Row = By.CellAt(0, y, z);
+				for (int32 x = FirstX; x <= LastX;)
 				{
-					const int32 Cell = By.CellAt(x, y, z);
-					for (int32 k = By.CellStart[Cell]; k < By.CellStart[Cell + 1]; ++k)
+					const int32 First = x & (By.Cells.X - 1), Cells = FMath::Min(LastX - x + 1, By.Cells.X - First);
+					for (int32 k = Starts[Row + First], End = Starts[Row + First + Cells]; k < End; ++k)
 					{
-						const float OffSquared = FVector3f::DistSquared(Point, Cloud.At[By.CellPoints[k]]);
+						const float OffSquared = FVector3f::DistSquared(Point, Places[Points[k]]);
 						if (OffSquared < RadiusSquared)
 						{
-							Fn(By.CellPoints[k], OffSquared);
+							Fn(Points[k], OffSquared);
 						}
 					}
+					x += Cells;
 				}
 			}
 		}
@@ -616,6 +624,13 @@ public:
 	 * 6 it falls a tenth short of that, with 12 it does not spread at all.)
 	 */
 	float GoesAtMost = 4.f;
+	/**
+	 * While no more than so large a share of the particles would go further than that in a step, all of the liquid takes as many as slow liquid does: a few that
+	 * drip, run off or are struck about beside thousands that lie still would double them. What lies on something that moves counts there by how
+	 * it goes on that, not by how that goes: a coat on somebody who runs is slow liquid. If more are as quick, as soon as anything is thrown or poured, the
+	 * quickest decides for all. 0: it always does.
+	 */
+	float MayBeQuick = 0.f;
 	/** The steps are taken on the graphics chip (SomaFluidStep.usf, the same step), and the game waits for them (but for bChipAhead). Only from the game thread; anywhere else, and where there is no such chip, they are taken here. */
 	bool bOnChip = false;
 	/**
@@ -762,10 +777,11 @@ public:
 	float ThickOf(int32 Index) const;
 	/** How long the liquid will go on for when a frame this long is stepped (s): less than the frame, where that is too long for its steps. */
 	float WillGo(float Dt) const;
+	float WillGo(float Dt, float Often) const;
 	/** How many steps such a frame is cut into. */
 	int32 StepsFor(float Dt) const;
-	/** How many steps a second it asks for as it is now: as many as slow liquid is given, and more as it gets quicker. */
-	float HowOften() const;
+	/** How many steps a second it asks for as it is now, in a frame this long: as many as slow liquid is given, and more as it gets quicker. */
+	float HowOften(float Dt) const;
 	int32 StepsFor(float Dt, float Often) const;
 	/** How many steps a second particles of this size need at the least: none longer than one takes to fall half its own width from rest. */
 	float FewestSteps() const { return FMath::Clamp(FMath::Sqrt(FMath::Max(Gravity.Size(), 1.f) / FMath::Max(0.5f * Spacing, 0.01f)), 30.f, 110.f); }

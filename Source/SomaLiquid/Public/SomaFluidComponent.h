@@ -232,6 +232,15 @@ public:
 	int32 MostSteps = 4;
 
 	/**
+	 * Experimental. While no more than so large a share of the particles would go too far in one step, all of the liquid takes no more of them than slow liquid: a
+	 * few that drip, run off or are struck about beside thousands that lie still would make it cost twice as much. What lies on something that moves counts
+	 * there by how it goes on that, not by how that goes: a coat on somebody who runs is slow liquid. If more are as quick, as soon as anything is
+	 * thrown or poured, the quickest decides for all of it, as it always does with 0.
+	 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, AdvancedDisplay, Category = "Soma", meta = (ClampMin = "0", ClampMax = "1"))
+	float MayBeQuick = 0.005f;
+
+	/**
 	 * Experimental. As MostSteps, while a thrown orb strikes (Throw): from the frame that it comes to something until it has
 	 * burst, about a tenth of a second. At 12 m/s and sixty frames a second it goes 5 cm in each of four steps, deep into an
 	 * arm or out at its other side, before it is stopped; in each of eight 2.5 cm, and it bursts on it. While it flies with nothing
@@ -698,9 +707,9 @@ public:
 	int32 ClearWhere(int32 InLiquid, TFunctionRef<bool(const FVector& At)> Which);
 	/**
 	 * Experimental. The same of all of its liquids, by which one it is, by how it goes as well (cm/s, in the world), and by whether it lies on somebody: drops that fall into something else, which takes them in, or that are to leave nothing
-	 * on anybody. Asked where OnBeforeSteps is said, it waits for nothing. C++ only.
+	 * on anybody. OutFor: only that is asked about which has been out of its spout for so long at the least (s); what is still in its pipe has been for less than none. Asked where OnBeforeSteps is said, it waits for nothing. C++ only.
 	 */
-	int32 TakeWhere(TFunctionRef<bool(int32 InLiquid, const FVector& At, const FVector& Going, bool bOnBody)> Which);
+	int32 TakeWhere(TFunctionRef<bool(int32 InLiquid, const FVector& At, const FVector& Going, bool bOnBody)> Which, float OutFor = -MAX_flt);
 
 	/** How far apart its particles lie (cm). 0: there are none yet. */
 	UFUNCTION(BlueprintPure, Category = "Soma")
@@ -765,7 +774,7 @@ public:
 	 * and moved by (FSomaFluidPull, in SomaFluidPull.h, says what its numbers do). Its rods are told in the world, where they are at the end of the frame
 	 * and how each end of them goes; which liquids it pulls on, by their numbers here (FSomaFluidPull::SetOn). Gives a number to change it by, each
 	 * frame that it moves (SetPull, before this component ticks), and to take it away by: what it held is loose liquid then.
-	 * What a pull holds is not cleared away to make room, goes into no pool it lies in, and down no drain it passes.
+	 * What a pull holds does not dry up, is not cleared away to make room, goes into no pool it lies in, and down no drain it passes. One with FSomaFluidPull::bHolds off holds nothing, and is a force alone.
 	 */
 	int32 AddPull(const struct FSomaFluidPull& Pull);
 	bool SetPull(int32 Pull, const FSomaFluidPull& To);

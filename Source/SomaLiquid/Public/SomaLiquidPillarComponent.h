@@ -128,7 +128,10 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Soma|Touch", meta = (ClampMin = "0", EditCondition = "bParts"))
 	float TouchesAgainIn = 0.5f;
 
-	/** What is struck out of the column becomes drops; the edge of the cube that one of them stands for (cm); and how many times the volume that is struck out flies off, for the look of the splash. */
+	/**
+	 * What is struck out of the column becomes drops; the edge of the cube that one of them stands for (cm); and how many times the volume that is struck out flies off, for the look of the splash.
+	 * What falls back into the column is gone, and the rest dries up within two seconds. While no player sees the column, none are thrown.
+	 */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Soma|Drops")
 	bool bThrowsDrops = true;
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Soma|Drops", meta = (ClampMin = "0.6", ClampMax = "6"))
@@ -263,6 +266,8 @@ private:
 	bool Catches(const FVector& At, const FVector& Going);
 	/** How far from the column the nearest camera of a player is (cm; 0: inside; less: nobody sees it), and where, in the column's own space. */
 	double SeenFrom(FVector* OutEye = nullptr) const;
+	/** Whether drops of it are for anybody: a player has it in the picture, or there are no pictures. */
+	bool IsSeen() const;
 	/** With one of its three meshes: 0, the finest, to 2. */
 	void Draws(int32 Which);
 	void DrawsBubbles(double From, const FVector& Eye);

@@ -41,6 +41,11 @@ struct SOMALIQUID_API FSomaFluidPull
 	 * what is solid is looked for. What it pulls on is a liquid that nothing else pulls on: two blobs of one number would be one.
 	 */
 	bool bToItsMiddle = false;
+	/**
+	 * Experimental. Whether the liquid that it pulls on is held by it, as the liquid of a creature's body is: then that doesn't dry up, goes into no pool and down no drain, and no TakeWhere, ClearWhere or Dry of USomaFluidComponent
+	 * takes it. Off: a force and nothing else, like a gravity that points to the rods. What it pulls on is loose liquid all the same, and GetPulled and TakePulled find nothing in it.
+	 */
+	bool bHolds = true;
 
 	bool IsOn(int32 Kind) const { return (Kinds[(Kind >> 5) & 7] >> (Kind & 31) & 1u) != 0; }
 	/** Pulls on this liquid too, or no more. */

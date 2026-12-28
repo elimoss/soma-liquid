@@ -27,6 +27,13 @@ namespace
 	constexpr double ShedsFrom = 1.6;
 	/** (at most this share of it per second) */
 	constexpr double ShedsMost = 1.8;
+	/** What strikes a capsule at less than the first pace (cm/s) all passes round it, and from the second on as much leaves the column as is to. Somebody who stands in a stream is in its way, and no spray flies off them: what falls back
+	    would be thrown again and again. */
+	constexpr double SpraysFrom = 60.0, SpraysWholly = 200.0;
+	/** Drops that fall in fill the column up to so many times its cross-section at rest. */
+	constexpr float HeapsUpTo = 1.6f;
+	/** A drop in the column that goes away from its middle no faster than this (cm/s) stays in it. */
+	constexpr double SettlesBelow = 15.0;
 
 	/** Weights of a Catmull-Rom interpolation between the middle two of four places. */
 	void Cubic(float F, float (&W)[4])
@@ -838,7 +845,7 @@ void FSomaColumnSheet::Parts(double Seconds, TConstArrayView<FRod> Rods, const F
 		{
 			continue;
 		}
-		const double Share = FMath::Clamp(How.Throws * (0.35 + 0.65 * FMath::Min(Pace / 250.0, 1.0)), 0.0, 1.0);
+		const double Share = FMath::Clamp(How.Throws * FMath::SmoothStep(SpraysFrom, SpraysWholly, Pace) * (0.35 + 0.65 * FMath::Min(Pace / 250.0, 1.0)), 0.0, 1.0);
 		const float Leaves = Over * float(Share);
 		if (double(Leaves) * Path.Step > 0.01)
 		{
@@ -1488,7 +1495,8 @@ void FSomaColumnSheet::Adds(double Along, double Volume, const FVector& Going, d
 			continue;
 		}
 		const float Part = More / Now;
-		Much[n] = Now;
+		// (where it is heaped up already, before somebody who stands in it, what falls in stirs it and no more: the heap would throw it out again)
+		Much[n] = Was + More * FMath::Clamp(HeapsUpTo - Was / Rest[n], 0.f, 1.f);
 		Runs[n] += (float(Going | Is.Along) - Runs[n]) * Part;
 		OffGoes[0][n] += (float(Going | Is.Aside) - OffGoes[0][n]) * Part;
 		OffGoes[1][n] += (float(Going | Is.Over) - OffGoes[1][n]) * Part;
@@ -1521,12 +1529,15 @@ bool FSomaColumnSheet::Takes(const FVector& At, const FVector& Goes, double Volu
 	{
 		return false;
 	}
-	// How near its way since the last step came to the middle of the column
+	// How near its way since the last step came to the middle of the column, which may be swinging itself
 	const int32 n = Path.Wraps(FMath::RoundToInt32(Along / Path.Step));
-	const FVector Middle = MiddleAt(n);
-	const FVector From = At - Goes * Seconds;
 	const auto Square = [&](const FVector& V) { return V - Path.Places[n].Along * (V | Path.Places[n].Along); };
-	const FVector A = Square(From - Middle), AB = Square(At - From);
+	const FVector AB = Square(Goes - VelocityAt(n)) * Seconds, A = Square(At - MiddleAt(n)) - AB;
+	if ((A | AB) > 0.0 && AB.SizeSquared() > FMath::Square(SettlesBelow * Seconds))
+	{
+		// (it was on its way out all along: it has only just been thrown)
+		return false;
+	}
 	const double Share = FMath::Clamp(-(A | AB) / FMath::Max(AB.SizeSquared(), 1.e-9), 0.0, 1.0);
 	const FVector Near = A + AB * Share;
 	const double Wide = WideAt(n);

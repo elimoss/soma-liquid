@@ -41,7 +41,14 @@ void FSomaColumnBodies::Looks(UActorComponent& For, const FTransform& In, TConst
 {
 	const UWorld* const World = For.GetWorld();
 	const AActor* const Own = For.GetOwner();
-	TArray<const AActor*, TInlineAllocator<8>> Asked;
+	// (each once, by whoever they hang on in the end, with the mesh that is seen of them: that may be one that hangs on a character whose own is hidden)
+	struct FFound
+	{
+		AActor* Most;
+		USkeletalMeshComponent* Mesh;
+		TArray<const AActor*, TInlineAllocator<4>> Asked;
+	};
+	TArray<FFound, TInlineAllocator<4>> Found;
 	for (const FBoxed& Box : Boxes)
 	{
 		TArray<FOverlapResult> Hits;
@@ -63,12 +70,21 @@ void FSomaColumnBodies::Looks(UActorComponent& For, const FTransform& In, TConst
 				{
 					Most = Above;
 				}
-				if (!Asked.Contains(Most))
+				FFound* Is = Found.FindByPredicate([Most](const FFound& Each) { return Each.Most == Most; });
+				if (!Is)
 				{
-					Asked.Add(Most);
-					if (USkeletalMeshComponent* const Mesh = SomaLiquidGuests::Of(*Most))
+					Is = &Found.AddDefaulted_GetRef();
+					Is->Most = Most;
+					Is->Mesh = SomaLiquidGuests::Of(*Most);
+					Is->Asked.Add(Most);
+				}
+				if (!Is->Asked.Contains(Whose))
+				{
+					Is->Asked.Add(Whose);
+					USkeletalMeshComponent* const Mesh = SomaLiquidGuests::Of(*Whose);
+					if (Mesh && (!Is->Mesh || SomaLiquidGuests::Speaks(*Mesh) > SomaLiquidGuests::Speaks(*Is->Mesh)))
 					{
-						Knows(For, *Mesh, Most, Clock);
+						Is->Mesh = Mesh;
 					}
 				}
 			}
@@ -76,6 +92,13 @@ void FSomaColumnBodies::Looks(UActorComponent& For, const FTransform& In, TConst
 			{
 				Knows(For, *Comp, Whose, Clock);
 			}
+		}
+	}
+	for (const FFound& Each : Found)
+	{
+		if (Each.Mesh)
+		{
+			Knows(For, *Each.Mesh, Each.Most, Clock);
 		}
 	}
 }

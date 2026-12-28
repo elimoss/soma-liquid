@@ -191,6 +191,8 @@ static TAutoConsoleVariable<int32> CVarSomaFluidGpuParts(TEXT("soma.FluidGpuPart
 	TEXT("Fault finding. 1: each part of the loose liquid's steps on the graphics chip is asked for by itself, so that ProfileGPU tells what each takes (it takes somewhat longer on the whole)."));
 static TAutoConsoleVariable<int32> CVarSomaFluidMostSteps(TEXT("soma.FluidMostSteps"), 0,
 	TEXT("The most steps the loose liquid takes in a frame, whatever its component says (USomaFluidComponent::MostSteps). 0: as that says."));
+static TAutoConsoleVariable<float> CVarSomaFluidMayBeQuick(TEXT("soma.FluidMayBeQuick"), -1.f,
+	TEXT("While no more than so large a share of the loose liquid would go further than four of its particles are wide in one step, all of it takes no more than slow liquid does, whatever its component says (USomaFluidComponent::MayBeQuick). 0: the quickest decides. Under 0: as that says."));
 static TAutoConsoleVariable<int32> CVarSomaFluidGpuTimes(TEXT("soma.FluidGpuTimes"), 0,
 	TEXT("Fault finding. 1: with soma.FluidTrace, when the loose liquid's work for the graphics chip is sent, begun and done is written to the log once a second (a task looks every tenth of a millisecond)."));
 static TAutoConsoleVariable<float> CVarSomaFluidStepRate(TEXT("soma.FluidStepRate"), 0.f,
@@ -343,40 +345,51 @@ void FSomaFluidMarks::Find(const FSomaFluidSolver& Sim, const FSomaFluidSolids& 
 				continue;
 			}
 			const FVector3f Foot = Sim.At[i] - Touch.Faces * Touch.Distance;
-			const auto Hit = [&Its, &Solids, &Nth, Liquid, Covers, Wets](int32 Cloud, int32 Point, float OffSquared)
+			// (What is the same for all the points of one cloud is looked up once, and what is known of them all is put down once: with a great deal of liquid there are a hundred thousand of them a frame.)
+			const auto WetsOf = [&Its, &Solids, &Nth, &Foot, Liquid, Covers, Wets](int32 Cloud, const auto& Takes)
 			{
 				const TArray<int32>& VertexOf = Solids.Clouds[Cloud].Vertex;
-				const int32 Vertex = VertexOf.IsValidIndex(Point) ? VertexOf[Point] : INDEX_NONE;
-				if (Vertex < 0)
+				const int32* const Vertices = VertexOf.GetData();
+				const int32 NumVertices = VertexOf.Num();
+				int32 Last = INDEX_NONE;
+				bool bSquare = false;
+				Solids.EachNear(Cloud, Foot, Wets, [&](int32 Point, float OffSquared)
 				{
-					return;
+					const int32 Vertex = Point < NumVertices ? Vertices[Point] : INDEX_NONE;
+					if (Vertex < 0 || !Takes(Point, OffSquared))
+					{
+						return;
+					}
+					TArray<FHit>& Hits = Its.Hits[ShareOf(Vertex)];
+					const int32 New = Hits.AddUninitialized();
+					FHit& One = Hits.GetData()[New];
+					One.Cloud = Cloud;
+					One.Vertex = Vertex;
+					One.Much = 1.f - FMath::SmoothStep(0.33f * Wets, Wets, FMath::Sqrt(OffSquared));
+					One.Nth = Nth++;
+					One.bCovers = OffSquared < Covers * Covers;
+					One.Liquid = Liquid;
+					Last = FMath::Max(Last, Vertex);
+					bSquare = bSquare || One.Much > 0.5f;
+				});
+				if (Last != INDEX_NONE)
+				{
+					FCame* Came = Its.Came.FindByPredicate([Cloud, Liquid](const FCame& Each) { return Each.Cloud == Cloud && Each.Liquid == Liquid; });
+					Came = Came ? Came : &Its.Came.Add_GetRef({ Cloud, Last, Liquid, false });
+					Came->Last = FMath::Max(Came->Last, Last);
+					Came->bSquare = Came->bSquare || bSquare;
 				}
-				TArray<FHit>& Hits = Its.Hits[ShareOf(Vertex)];
-				FHit& One = Hits[Hits.AddUninitialized()];
-				One.Cloud = Cloud;
-				One.Vertex = Vertex;
-				One.Much = 1.f - FMath::SmoothStep(0.33f * Wets, Wets, FMath::Sqrt(OffSquared));
-				One.Nth = Nth++;
-				One.bCovers = OffSquared < Covers * Covers;
-				One.Liquid = Liquid;
-				FCame* Came = Its.Came.FindByPredicate([Cloud, Liquid](const FCame& Each) { return Each.Cloud == Cloud && Each.Liquid == Liquid; });
-				Came = Came ? Came : &Its.Came.Add_GetRef({ Cloud, Vertex, Liquid, false });
-				Came->Last = FMath::Max(Came->Last, Vertex);
-				Came->bSquare = Came->bSquare || One.Much > 0.5f;
 			};
-			Solids.EachNear(Touch.Solid, Foot, Wets, [&Hit, Cloud = Touch.Solid](int32 Point, float OffSquared) { Hit(Cloud, Point, OffSquared); });
+			WetsOf(Touch.Solid, [](int32, float) { return true; });
 			for (const int32 c : Besides[Touch.Solid])
 			{
 				// (where the skin goes on, bent no more than a neck is: not what lies over it or under it there)
 				const FSomaFluidSolids::FCloud& Other = Solids.Clouds[c];
 				if (Other.bSorted && Other.Bounds.ComputeSquaredDistanceToPoint(Foot) < Wets * Wets)
 				{
-					Solids.EachNear(c, Foot, Wets, [&Hit, &Other, &Touch, &Foot, c, Level = 0.3f * Sim.Spacing](int32 Point, float OffSquared)
+					WetsOf(c, [&Touch, &Foot, Faces = Other.Faces.GetData(), Places = Other.At.GetData(), Level = 0.3f * Sim.Spacing](int32 Point, float OffSquared)
 					{
-						if ((Other.Faces[Point] | Touch.Faces) > 0.1f && FMath::Abs((Other.At[Point] - Foot) | Touch.Faces) < Level + 0.125f * OffSquared)
-						{
-							Hit(c, Point, OffSquared);
-						}
+						return (Faces[Point] | Touch.Faces) > 0.1f && FMath::Abs((Places[Point] - Foot) | Touch.Faces) < Level + 0.125f * OffSquared;
 					});
 				}
 			}
@@ -2477,17 +2490,17 @@ static bool SomaFluidOnBody(const FSomaFluidState& Is, int32 Index)
 	return Lay.IsCloud(Sim.Touches[Index].Solid) || (Sim.Rides[Index] > 0.05f && Lay.IsCloud(Sim.RideSolid[Index]));
 }
 
-int32 USomaFluidComponent::TakeWhere(TFunctionRef<bool(int32 InLiquid, const FVector& At, const FVector& Going, bool bOnBody)> Which)
+int32 USomaFluidComponent::TakeWhere(TFunctionRef<bool(int32 InLiquid, const FVector& At, const FVector& Going, bool bOnBody)> Which, float OutFor)
 {
 	if (!State.IsValid())
 	{
 		return 0;
 	}
 	SomaFluidSettled(*State);
-	const auto IsToGo = [this, &Which](const FSomaFluidSolver& In, int32 i, float For)
+	const auto IsToGo = [this, &Which, OutFor](const FSomaFluidSolver& In, int32 i, float For)
 	{
 		// (what is put away lies on the level)
-		return Which(int32(In.Kind[i]), FVector(In.At[i]) + State->Origin, FVector(In.Going[i]), &In == &State->Solver && SomaFluidOnBody(*State, i));
+		return In.Age[i] >= OutFor && Which(int32(In.Kind[i]), FVector(In.At[i]) + State->Origin, FVector(In.Going[i]), &In == &State->Solver && SomaFluidOnBody(*State, i));
 	};
 	FSomaFluidSolver& Sim = State->Solver;
 	int32 Went = 0;
@@ -4347,6 +4360,21 @@ void USomaFluidComponent::TakeBack()
 	May.SetNum(SomaFluidRuns(Sim.Num()));
 	SomaFluidInRuns(TEXT("SomaFluidGoes"), Sim.Num(), [&Is, &Sim, &Into, &InDrain, &Plunges, &May, Lowest](int32 Which, int32 First, int32 End)
 	{
+		// (A level has pools in many places, and all of this liquid lies in one or two: only those are asked for each particle that any of the run may be in.)
+		FBox3f Round(ForceInit);
+		for (int32 i = First; i < End; ++i)
+		{
+			Round += Sim.At[i];
+		}
+		const FBox Here = FBox(FVector(Round.Min) + Is.Origin, FVector(Round.Max) + Is.Origin).ExpandBy(1.5);
+		TArray<const USomaLiquidComponent*, TInlineAllocator<8>> Near;
+		for (const USomaLiquidComponent* Pool : Into)
+		{
+			if (Pool->MayHold(Here))
+			{
+				Near.Add(Pool);
+			}
+		}
 		for (int32 i = First; i < End; ++i)
 		{
 			if (Sim.InPipe(i))
@@ -4355,9 +4383,9 @@ void USomaFluidComponent::TakeBack()
 			}
 			const FVector At = FVector(Sim.At[i]) + Is.Origin;
 			bool bMay = At.Z < Lowest || Plunges(i) || InDrain(At);
-			for (int32 n = 0; n < Into.Num() && !bMay; ++n)
+			for (int32 n = 0; n < Near.Num() && !bMay; ++n)
 			{
-				bMay = Into[n]->IsUnder(At) || Into[n]->IsUnder(At - FVector(0.0, 0.0, 1.0));
+				bMay = Near[n]->IsUnder(At) || Near[n]->IsUnder(At - FVector(0.0, 0.0, 1.0));
 			}
 			if (bMay)
 			{
@@ -7128,6 +7156,8 @@ void USomaFluidComponent::TickComponent(float DeltaTime, ELevelTick TickType, FA
 			const int32 Told = MostSteps > 1 ? CVarSomaFluidMostSteps.GetValueOnGameThread() : 0;
 			Sim.MostSteps = FMath::Clamp(Told > 0 ? Told : FMath::Max(MostSteps, bStrikes ? OrbSteps : 1), 1, 16);
 		}
+		const float MayBe = CVarSomaFluidMayBeQuick.GetValueOnGameThread();
+		Sim.MayBeQuick = MayBe >= 0.f ? MayBe : MayBeQuick;
 		Sim.bOnChip = CVarSomaFluidGpu.GetValueOnGameThread() != 0;
 		Sim.ChecksChipEvery = CVarSomaFluidGpuCheck.GetValueOnGameThread();
 		Sim.bPartByPart = CVarSomaFluidGpuParts.GetValueOnGameThread() != 0;

@@ -253,6 +253,8 @@ public:
 	/** Whether a place is in the liquid: within its edges, under its surface, over its floor. */
 	UFUNCTION(BlueprintCallable, Category = "Soma")
 	bool IsUnder(FVector At) const;
+	/** Whether any place in the box may be in the liquid, going by its sides and its bottom: if not, IsUnder says no to every one of them. For whoever has thousands of places to ask about. */
+	bool MayHold(const FBox& Box) const;
 
 	/** What is drawn of its surface, and a count that goes up each time its shape changes: for whatever shows it a second time (USomaLiquidMirrors). None before it is first drawn. */
 	UProceduralMeshComponent* GetDrawnSurface() const { return Surface; }

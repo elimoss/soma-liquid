@@ -136,6 +136,7 @@ Or add the component to an actor in the editor: its place is the middle of the s
 - **Loose liquid** that falls into it is the pool's: it is taken out of the simulation, and a ring goes out from there.
 - **Who has been in it is wet** up to where it stood on them, in the liquid's own film: the world's loose liquid shows that (the next part says on whom).
 - `GetSurfaceHeight(Place)`: how high it stands there now, with its waves (world z). `IsOver(Place)`: whether a place is over, in or under it. `GetLiquid()`: what it is.
+  `IsUnder(Place)`: whether a place is in the liquid itself. Whoever has thousands of places to ask about asks `MayHold(Box)` for a box round many of them first: where that says no, none of them is in it.
 - **It bears nobody up and slows nobody down by itself**: a character walks through it as through air until your movement component does something about it. What a plugin with bodies of its own can do
   there is in "Bodies of your own".
 
@@ -380,11 +381,13 @@ Line->Fill();                                        // the liquid runs in again
 - **Path.** `Points` are connected by a smooth curve, or by straight lines with `bSmooth` off. `bRing` closes the path. `bAlongSpline` reads a spline component instead. `Radii` sets one radius per point.
 - **Ends.** An end is assumed to lie inside a wall or another object, where the column widens by `Flares` over `FlaresOver`. `bOpenStart` and `bOpenEnd` round an end that lies in the open, for example the lower end of a tube that hangs from a ceiling.
 - **Moving paths.** Call `SetPoints` every frame, or move the component. The liquid has inertia and lags behind its axis. `Pulls` is the radial gravity and determines the lag. A pendulum of 3 m needs 1500 to 2500 cm/s²; at the default of 600 the column loses a part of its liquid.
-- **Interruption.** `LetGo(From)` removes the radial gravity, starting at the point of the path nearest to `From` and spreading at `LetsGoAt`. The column breaks up into particles, which fall. `Falls` limits the share of the volume that is converted into particles; a thick column otherwise produces thousands. `Fill` lets the liquid run in from the first point, or from both ends toward the middle with `bFillsFromBoth`. `Empty` removes the liquid at once.
+- **Interruption.** `LetGo(From)` removes the radial gravity, starting at the point of the path nearest to `From` and spreading at `LetsGoAt`. The column breaks up into particles, which fall. `Falls` limits the share of the volume that is converted into particles; a thick column otherwise produces thousands. `Fill` lets the liquid run in from the first point, or from both ends toward the middle with `bFillsFromBoth`. `Empty` removes the liquid at once. After its level was hidden and shown again, a column is full if `bFull` is set, and empty otherwise.
 - **Viscous liquids.** Ripples, foam and unevenness decrease with the viscosity of the preset. Honey is smooth and opaque and needs no `Glow`. Suggested values for a hanging strand of honey: `Runs` 10 to 20, `Splashes` 0.3, `Pulls` 1500 if the path moves.
 - **Detection.** A body displaces the liquid, so a point inside a body is never inside the liquid. For contact tests use `OnTouched`, or compare the distance to the axis (`GetPlaceAt`, `GetLiquidAt`), not `GetDistance`.
-- **Particles.** `DropSize` is the edge length of the cube of liquid that one particle represents. `Splashes` multiplies the displaced volume. The radial gravity acts on particles within `Reach` of the axis and fades over the last third; particles beyond it fall to the floor and evaporate within 1.3 s. They leave no film on a body.
-- **Cost**, measured on one core of a cloud machine without a GPU, six columns of 4 m in view: 0.05 to 0.07 ms per column and frame at rest, 0.24 to 0.35 ms while a body displaces the liquid, excluding particles. Not measured on a Mac yet. `soma.ColumnTrace=1` logs the cost, `GetCostMs()` returns it.
+- **Particles.** `DropSize` is the edge length of the cube of liquid that one particle represents. `Splashes` multiplies the displaced volume. The radial gravity acts on particles within `Reach` of the axis and fades over the last third. A particle that falls back into the column is absorbed: its volume and momentum return to the liquid. All other particles evaporate within 2 s. They leave no film on a body. The shared `USomaFluidComponent` stops ticking when the last particle is gone.
+- **Bodies that stay.** Liquid that reaches a body at less than 60 cm/s relative speed flows round it without spray, so a body that stands in a column with the default `Runs` causes spray for the first two seconds only. From 200 cm/s on all of the displaced share becomes spray.
+- **Out of sight.** While no player sees a column, it throws no particles, and its mesh is updated ten times a second at most, also with a body in it. A column whose path moves or that lets go is updated every frame, because it can enter the picture at any moment. `OnTouched`, `bLetsGoWhenTouched` and `LetGo` work as in sight.
+- **Cost**, measured on one core of a cloud machine without a GPU, six columns of 4 m in view: 0.05 to 0.07 ms per column and frame at rest, 0.24 to 0.35 ms while a body displaces the liquid, excluding particles. Not measured on a Mac yet. `soma.ColumnTrace=1` logs the cost and the number of particles thrown and absorbed in the last second, `GetCostMs()` returns the cost.
 
 ### A wide column
 
@@ -408,10 +411,10 @@ Column->EndReach(); Column->LetOff(Somebody);
 - **A camera in the column.** The engine draws the surface of water from outside only. While the camera of a player is in the column or within 70 cm of it, a post-process material (`M_SomaLiquidWithin`, `ESomaLiquidSurface::Within`) therefore adds the view from within to the picture: the haze and the glow of the liquid along the line of sight, and on the far side the waves, the refraction of what is outside and the reflection of both lamps. It takes the column for a cylinder with a rounded top; an arm or a bulge is not part of it. `bSeenFromWithin` turns it off. For anybody farther away it costs nothing.
 - **Lights.** `Shines` places two point lights without shadows on the axis. Their light decreases gradually to zero at `ShinesFar` and not with the square of the distance, because the whole column represents the light source. For the same reason their soft source radius is 0.8 times that of the column: a pool beside the column reflects a point light as a glaring spot, and a light with `SourceRadius` as a white disc. Place other lights inside a column the same way (`SetUseInverseSquaredFalloff(false)`, `SetSoftSourceRadius`), otherwise a body next to such a light is overexposed. Lights inside the column do not contribute to the light that the material scatters.
 - **Bodies.** The component moves nobody. The forces on a body in the column, for example buoyancy, are the task of the game; the scene `pillar` of the test room contains an example. `GetShareInside` returns the submerged share of a body, `GetFlowAt` the velocity of the liquid.
-- **Splashes.** `Splash` produces a crown of particles at a place on the surface, for a body that enters or leaves faster than the simulation resolves. Limbs that cut the surface strike out particles without such a call.
+- **Splashes.** `Splash` produces a crown of particles at a place on the surface, for a body that enters or leaves faster than the simulation resolves. Limbs that cut the surface strike out particles without such a call. The column absorbs particles that fall back into it; all others evaporate within 2 s. As with narrow columns, there are none while no player sees the column.
 - **Bubbles.** `Bubbles` and `BubbleSize` define a plume from the foot to the top. The bubbles drive the flow in the column (`bBubblesDrive`) and disturb the surface where they leave it (`Seethes`). `Breathe` adds bubbles at a place, for example at a mouth. A bubble has 42 corners for a camera within 220 cm of the column and 12 for any other; right before a camera, closer than 14 cm, none is drawn.
 - **Filling.** `Fill(Share, Over)` changes the volume within `Over` seconds. The column loses radius and height.
-- **Cost**, measured on one core of a cloud machine without a GPU, excluding particles: 0.1 ms per frame at rest at the most, 0.25 to 0.45 ms with a body inside, 0.65 ms while an arm reaches out and draws a body in. Bubbles add 0.15 ms on average with `bBubblesDrive`, 0.02 ms without. Not measured on a Mac yet. `soma.PillarTrace=1` logs the cost, `GetCostMs()` returns it.
+- **Cost**, measured on one core of a cloud machine without a GPU, excluding particles: 0.1 ms per frame at rest at the most, 0.25 to 0.45 ms with a body inside, 0.65 ms while an arm reaches out and draws a body in. Bubbles add 0.15 ms on average with `bBubblesDrive`, 0.02 ms without. Not measured on a Mac yet. `soma.PillarTrace=1` logs the cost and the number of particles thrown and absorbed in the last second, `GetCostMs()` returns the cost.
 
 The scenes `column`, `tube`, `pillar` and `streams` of the test room show both components (`-LiquidLab=pillar`).
 
@@ -528,6 +531,9 @@ lay on whatever is under the level. Raise it if your game pours liquid down anyt
 
 **Its steps.** A frame is worked out in one or more steps: as many as it takes for none of the liquid to go
 further in one than four of its particles are wide (one or two for liquid that runs and creeps, more for a jet).
+Up to one particle in two hundred may be quicker than that without all of them taking another step for it (`MayBeQuick`, 0.005; experimental, since 2026-12-27; 0: none may,
+as it was), and what lies on something that moves counts by how much faster than that it goes. So a few drops that fly off, or somebody who runs with a coat of it on, no
+longer double the work; a thrown lump or a jet takes the steps that it took.
 `MostSteps` (4) is the most it takes in a frame, and the first number to turn for speed: 3 is what we play with,
 and 2, 4 and 8 look nearly the same. A frame that would need more goes on for less of its time: the liquid
 runs slow for that frame, and stays whole (`GoesFor(DeltaTime)`: how long it goes on for in a frame of so long). Smaller particles need more steps for the same time. Nothing in it goes
@@ -920,13 +926,14 @@ Own->RemovePull(Number);                                       // what it held i
 | `Drag` | 12 /s | How the liquid's going is brought to that of the rods. |
 | `Carries` | 0 | How much of its weight is carried, 0 to 1. |
 | `Loses` | 4 | What is further from every rod than so many times how wide it is, is let go of. |
+| `bHolds` | on | **Experimental, since 2026-12-28.** Off: the pull is a force and nothing else, like a gravity that points to the rods. What it pulls on is loose liquid all the same: it dries up, goes into pools and down drains, makes room, and `TakeWhere`, `ClearWhere` and `Dry` take it out. `GetPulled` and `TakePulled` find nothing in it. The columns of liquid above have it off, for they take their drops back themselves. |
 | `bToItsMiddle` | off | **Experimental, since 2026-12-25.** It has no place of its own, and draws what it holds toward the middle of that, reckoned afresh in each step: it moves none of it anywhere and holds it together as a skin would that is round it. One rod, a ball as large as the blob is, put where its middle is at first; from then on it goes along by itself. What it holds has to be a liquid that nothing else pulls on (`AddApart`). `USomaBlobComponent` is one, and below is what it can do and what it costs. |
 
 **Lead it by its own time.** In a frame that is too long for its steps the liquid goes on for less than the frame took. Move the rods by `Own->GoesFor(DeltaTime)`
 and not by `DeltaTime`, and say how fast they go by that too. A heart that goes for the whole frame runs ahead of its body, and leaves a part of that behind with every
 hop: at 15 frames a second one of 11.5 litres has 3.9 left after 19 s of hopping, and 11.0 after 14 s when it goes by its liquid's time.
 
-What a pull holds is not cleared away to make room, goes into no pool it lies in and down no drain it passes over. What it does to a
+What a pull holds (`bHolds`) does not dry up, is not cleared away to make room, goes into no pool it lies in and down no drain it passes over. What it does to a
 body, it does as any liquid does: it wets, slips and sticks by its numbers.
 It costs next to nothing beside the liquid itself: a few sums for each particle that is pulled, in each step.
 
@@ -1116,6 +1123,7 @@ some of the liquid was `shut in with no way out`: poured into the inside of a wa
 throws nothing about, but costs all the rounds there are, so pour where there is room), and for each
 body and thing it pushed, how hard (`fluidf t=`: the most newtons that went on, and all that was a blow);
 `soma.FluidMostSteps <n>` is `MostSteps` for the whole world whatever its component says (0: as that says; a component that asks for a single step keeps that);
+`soma.FluidMayBeQuick <share>` is `MayBeQuick` for the whole world (-1: as each component says; 0: the quickest decides, as before 2026-12-27);
 `soma.FluidStepRate <n>` takes n steps a second at the least, for trying;
 `soma.FluidRoom` (1) is what of a body's skin, of what it wears and of a drawn cloth the liquid looks at: what a drop is near (0: all that is in one box round all of the
 liquid, which gives the same and costs more; 2: that too, and the trace says what 1 would have missed, `fluidr t=`);

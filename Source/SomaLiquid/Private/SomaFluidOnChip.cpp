@@ -29,6 +29,20 @@ static int32 SomaFluidNumber(float Bits)
 	return BitCast<int32>(Bits);
 }
 
+/**
+ * One core more is called for so many particles, or points, on their way to the chip and back. Each is some dozens of numbers that are copied, and a thousand of them take a core some hundredths of a
+ * millisecond: with one to every four thousand, sixteen thousand had five cores at work and no more.
+ */
+static constexpr int32 SomaFluidPerCore = 1024;
+static constexpr int32 SomaFluidPointsPerCore = 2048;
+
+/** Copies each of so many. Few of them one core copies by itself: to call another takes about as long. */
+template <typename FCopies>
+static void SomaFluidCopies(const TCHAR* Name, int32 Num, int32 PerCore, const FCopies& Copies)
+{
+	ParallelFor(Name, Num, PerCore, Copies, Num < 2048 ? EParallelForFlags::ForceSingleThread : EParallelForFlags::None);
+}
+
 /** What is solid, as the chip takes it: clouds' points in the order of their cells, meshes' triangles by their corners. */
 static void SomaFluidSolidsForChip(const FSomaFluidSolids& Solids, FSomaFluidGpuSolids& Out)
 {
@@ -73,7 +87,7 @@ static void SomaFluidSolidsForChip(const FSomaFluidSolids& Solids, FSomaFluidGpu
 		const int32 First = int32(Out.Clouds[c].PointFirst);
 		FMemory::Memcpy(&Out.CloudStart[Out.Clouds[c].StartFirst], By.CellStart.GetData(), sizeof(int32) * By.CellStart.Num());
 		FMemory::Memcpy(&Out.CloudStart[Out.Clouds[c].StartFirst + By.CellStart.Num()], By.CellNear.GetData(), sizeof(uint64) * By.CellNear.Num());
-		ParallelFor(TEXT("SomaFluidCloudForChip"), By.CellPoints.Num(), 4096, [&Out, &Cloud, &By, First](int32 k)
+		SomaFluidCopies(TEXT("SomaFluidCloudForChip"), By.CellPoints.Num(), SomaFluidPointsPerCore, [&Out, &Cloud, &By, First](int32 k)
 		{
 			const int32 p = By.CellPoints[k];
 			Out.CloudAt[First + k] = SomaFluidFour(Cloud.At[p], SomaFluidBits(p));
@@ -350,7 +364,7 @@ bool FSomaFluidSolver::SendsToChip(float Dt, int32 Steps, const FSomaFluidSolids
 	Liquid.CarriedOn.SetNumUninitialized(Count);
 	Liquid.TouchFaces.SetNumUninitialized(Count);
 	Liquid.TouchGoing.SetNumUninitialized(Count);
-	ParallelFor(TEXT("SomaFluidToChip"), Count, 4096, [this, &Liquid, bSheared, bFilm, bOn](int32 k)
+	SomaFluidCopies(TEXT("SomaFluidToChip"), Count, SomaFluidPerCore, [this, &Liquid, bSheared, bFilm, bOn](int32 k)
 	{
 		const int32 i = ByPlace[k];
 		const FSomaFluidTouch& Touch = Touches[i];
@@ -383,7 +397,7 @@ bool FSomaFluidSolver::SendsToChip(float Dt, int32 Steps, const FSomaFluidSolids
 	{
 		Liquid.Strands.SetNumUninitialized(3 * Count);
 		Liquid.Ran.SetNumUninitialized(Count);
-		ParallelFor(TEXT("SomaFluidStrandsToChip"), Count, 4096, [this, &Liquid](int32 k)
+		SomaFluidCopies(TEXT("SomaFluidStrandsToChip"), Count, SomaFluidPerCore, [this, &Liquid](int32 k)
 		{
 			const int32 i = ByPlace[k];
 			const FStrands& Has = Strands[i];
@@ -402,7 +416,7 @@ bool FSomaFluidSolver::SendsToChip(float Dt, int32 Steps, const FSomaFluidSolids
 	Liquid.PressHas.SetNumUninitialized(Count);
 	Liquid.PressDrive.SetNumUninitialized(2 * Count);
 	Liquid.Crowding.SetNumUninitialized(Count);
-	ParallelFor(TEXT("SomaFluidPressToChip"), Count, 4096, [this, &Liquid, bAlso, bCrowded, bHas, bLately](int32 k)
+	SomaFluidCopies(TEXT("SomaFluidPressToChip"), Count, SomaFluidPerCore, [this, &Liquid, bAlso, bCrowded, bHas, bLately](int32 k)
 	{
 		const int32 i = ByPlace[k];
 		for (int32 n = 0; n < 2; ++n)
@@ -499,7 +513,7 @@ bool FSomaFluidSolver::TakesFromChip()
 	Near.SetNumUninitialized(bNear ? Count * MostNear : 0, EAllowShrinking::No);
 	NearWays.Reset();
 	static_assert(MostNear == FSomaFluidGpuLiquid::MostNear);
-	ParallelFor(TEXT("SomaFluidFromChip"), Count, 4096, [this, &Liquid, bNear](int32 k)
+	SomaFluidCopies(TEXT("SomaFluidFromChip"), Count, SomaFluidPerCore, [this, &Liquid, bNear](int32 k)
 	{
 		const int32 i = ByPlace[k];
 		FSomaFluidTouch& Touch = Touches[i];
@@ -528,7 +542,7 @@ bool FSomaFluidSolver::TakesFromChip()
 	StepWas = ChipDt;
 	if (Liquid.Strands.Num() == 3 * Count && Liquid.Ran.Num() == Count)
 	{
-		ParallelFor(TEXT("SomaFluidStrandsFromChip"), Count, 4096, [this, &Liquid](int32 k)
+		SomaFluidCopies(TEXT("SomaFluidStrandsFromChip"), Count, SomaFluidPerCore, [this, &Liquid](int32 k)
 		{
 			const int32 i = ByPlace[k];
 			const FVector4f &One = Liquid.Strands[3 * k], &Two = Liquid.Strands[3 * k + 1];
@@ -553,7 +567,7 @@ bool FSomaFluidSolver::TakesFromChip()
 		PressGoesFirst.SetNumUninitialized(Count, EAllowShrinking::No);
 		PressedLately.SetNumUninitialized(Count, EAllowShrinking::No);
 		PressedFirstLately.SetNumUninitialized(Count, EAllowShrinking::No);
-		ParallelFor(TEXT("SomaFluidPressFromChip"), Count, 4096, [this, &Liquid](int32 k)
+		SomaFluidCopies(TEXT("SomaFluidPressFromChip"), Count, SomaFluidPerCore, [this, &Liquid](int32 k)
 		{
 			const int32 i = ByPlace[k];
 			for (int32 n = 0; n < 2; ++n)
@@ -611,7 +625,7 @@ bool FSomaFluidSolver::TakesFromChip()
 		const bool bBack = Liquid.BlobAt.Num() == Count && Liquid.LayerDeep.Num() == Count;
 		Shaped.SetNumUninitialized(bBack ? Count : 0, EAllowShrinking::No);
 		Layered.SetNumUninitialized(bBack ? Count : 0, EAllowShrinking::No);
-		ParallelFor(TEXT("SomaFluidShapedFromChip"), Count, 4096, [this, &Liquid, bBack](int32 k)
+		SomaFluidCopies(TEXT("SomaFluidShapedFromChip"), Count, SomaFluidPerCore, [this, &Liquid, bBack](int32 k)
 		{
 			const int32 i = ByPlace[k];
 			const FVector4f& Lies = Liquid.Lies[k];

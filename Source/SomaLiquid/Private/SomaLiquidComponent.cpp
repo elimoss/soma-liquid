@@ -533,6 +533,16 @@ bool USomaLiquidComponent::IsUnder(FVector At) const
 	return bReady && Locate(At, U, V) && At.Z < Middle.Z + HeightAt(U, V) && At.Z > LowestIn() && !IsOnIce(U, V, At.Z);
 }
 
+bool USomaLiquidComponent::MayHold(const FBox& Box) const
+{
+	const FVector From = Box.GetCenter() - Middle, Half = Box.GetExtent();
+	const auto Reaches = [&From, &Half](const FVector& Axis, double Far)
+	{
+		return FMath::Abs(FVector::DotProduct(From, Axis)) <= Far + FMath::Abs(Axis.X) * Half.X + FMath::Abs(Axis.Y) * Half.Y + FMath::Abs(Axis.Z) * Half.Z + 0.1;
+	};
+	return bReady && Box.IsValid && Reaches(AxisX, HalfX) && Reaches(AxisY, HalfY) && Box.Max.Z > LowestIn();
+}
+
 void USomaLiquidComponent::Disturb(FVector At, float Height, float Radius)
 {
 	double U = 0.0, V = 0.0;

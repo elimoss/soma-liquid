@@ -121,6 +121,9 @@ struct FSomaPillarState
 	int32 Kind = INDEX_NONE;
 	int32 Pull = INDEX_NONE;
 	double DropsUntil = 0.0;
+	/** (for soma.PillarTrace: how many it has thrown and taken back since its last line) */
+	int32 Threw = 0;
+	int32 Took = 0;
 
 	struct FDrawn
 	{
@@ -131,6 +134,9 @@ struct FSomaPillarState
 	FDrawn Drawn[3];
 	int32 Shown = 0;
 	bool bDrawn = false;
+	/** It isn't any more as it was last drawn; and when it is drawn again although nobody sees it. */
+	bool bStale = false;
+	double DrawsAgain = 0.0;
 	/** Its bubbles, plain and round. */
 	FSomaPillarBubbles::FMesh AirMesh[2];
 	int32 AirShown = 0;
@@ -498,7 +504,7 @@ void USomaLiquidPillarComponent::Splash(const FVector& At, const FVector& Way, c
 	Its.Sheet.OffFrom(Here, &Out);
 	Its.Sheet.Strikes(Here, -0.4 * double(Pace), 0.0, double(Over));
 	Its.Sheet.Foams(Here, 1.3 * double(Over), 0.5);
-	if (bThrowsDrops && Much * Splashes > 0.f)
+	if (bThrowsDrops && Much * Splashes > 0.f && IsSeen())
 	{
 		FSomaColumnCrown& Is = Its.Crowns.AddDefaulted_GetRef();
 		Is.At = Here;
@@ -529,7 +535,7 @@ float USomaLiquidPillarComponent::GetShareInside(const AActor* Who, float Margin
 	double All = 0.0, Inside = 0.0;
 	for (const FSomaColumnBodies::FWho& Each : State->Near.Who)
 	{
-		if (Each.Who.Get() != Who || Each.WasA.Num() != Each.Is.Shapes.Num())
+		if (!Each.IsOf(Who) || Each.WasA.Num() != Each.Is.Shapes.Num())
 		{
 			continue;
 		}
@@ -588,7 +594,7 @@ bool USomaLiquidPillarComponent::Gathers(double Dt)
 		Rod.GoesB = Each.GoesB;
 		Rod.Radius = Each.Radius;
 		const FSomaColumnBodies::FWho& Whose = Its.Near.Who[Each.Whose];
-		FSomaPillarState::FGrip* const Grip = Its.Grips.FindByPredicate([&Whose](const FSomaPillarState::FGrip& One) { return One.Who == Whose.Who; });
+		FSomaPillarState::FGrip* const Grip = Its.Grips.FindByPredicate([&Whose](const FSomaPillarState::FGrip& One) { return Whose.IsOf(One.Who.Get()); });
 		if (!Grip)
 		{
 			continue;
@@ -709,6 +715,8 @@ void USomaLiquidPillarComponent::SetsPull()
 	Pull.Most = Pulls;
 	Pull.Drag = 0.f;
 	Pull.Carries = 1.f;
+	// (Catches takes the drops back, and what it can't reach dries up: neither is done to what a pull holds)
+	Pull.bHolds = false;
 	Pull.Loses = (Radius + Reach) / FMath::Max(Radius, 1.f);
 	const FTransform In = Own();
 	FSomaFluidPull::FRod& Rod = Pull.Rods.AddDefaulted_GetRef();
@@ -728,13 +736,14 @@ void USomaLiquidPillarComponent::SetsPull()
 void USomaLiquidPillarComponent::Throws(double From, double Dt)
 {
 	FSomaPillarState& Its = *State;
-	if (!bThrowsDrops || Its.Sheet.GetThrown().Num() == 0 || !MakesLoose())
+	// (for whom would it splash round somebody who floats in it, once every player is somewhere else?)
+	if (!bThrowsDrops || Its.Sheet.GetThrown().Num() == 0 || !IsSeen() || !MakesLoose())
 	{
 		return;
 	}
 	USomaFluidComponent* const To = Loose.Get();
 	const FTransform In = Own();
-	bool bAny = false;
+	const int32 Before = Its.Threw;
 	Its.Maker.Falls = double(Pulls);
 	Its.Maker.Seconds = Dt;
 	Its.Maker.Makes(Its.Sheet.GetThrown(), double(DropSize), double(Splashes), Its.Clock + From, [&Its] { return double(Its.Chance.FRand()); }, [&](const FVector& At, const FVector& Goes, double When)
@@ -742,9 +751,9 @@ void USomaLiquidPillarComponent::Throws(double From, double Dt)
 		// (it leaves so long after the frame's beginning, and the drops' own steps let it go then)
 		const double In2 = From + Dt * When;
 		const FVector Going = In.TransformVectorNoScale(Goes);
-		bAny |= To->AddParticle(Its.Kind, In.TransformPosition(At) - Going * In2, Going, float(In2));
+		Its.Threw += To->AddParticle(Its.Kind, In.TransformPosition(At) - Going * In2, Going, float(In2)) ? 1 : 0;
 	});
-	if (bAny)
+	if (Its.Threw != Before)
 	{
 		To->SetComponentTickEnabled(true);
 		Its.DropsUntil = Its.Clock + 4.0;
@@ -765,7 +774,7 @@ void USomaLiquidPillarComponent::ThrowsCrowns(double Dt)
 	}
 	const FTransform In = Own();
 	const double Clear = 0.7 * double(DropSize);
-	bool bAny = false;
+	const int32 Before = Its.Threw;
 	Its.Crowns.RemoveAll([&](FSomaColumnCrown& Each)
 	{
 		return !Each.Throws(Dt, double(DropSize), double(Pulls), [&Its] { return double(Its.Chance.FRand()); }, [&](const FVector& From, const FVector& Goes, double Since)
@@ -786,10 +795,10 @@ void USomaLiquidPillarComponent::ThrowsCrowns(double Dt)
 					Is += Beside * ((Rod.Radius + Clear) / FMath::Max(Far, 0.1) - 1.0);
 				}
 			}
-			bAny |= Loose->AddParticle(Its.Kind, In.TransformPosition(Is), In.TransformVectorNoScale(Goes), 0.f);
+			Its.Threw += Loose->AddParticle(Its.Kind, In.TransformPosition(Is), In.TransformVectorNoScale(Goes), 0.f) ? 1 : 0;
 		});
 	});
-	if (bAny)
+	if (Its.Threw != Before)
 	{
 		Loose->SetComponentTickEnabled(true);
 		Its.DropsUntil = Its.Clock + 4.0;
@@ -800,7 +809,7 @@ void USomaLiquidPillarComponent::Boils()
 {
 	FSomaPillarState& Its = *State;
 	const FTransform In = Own();
-	bool bAny = false;
+	const int32 Before = Its.Threw;
 	for (const FSomaPillarBubbles::FBubble& Each : Its.Air.GetGone())
 	{
 		// (the larger the bubble, the higher and the wider it lifts the surface as it goes)
@@ -815,9 +824,9 @@ void USomaLiquidPillarComponent::Boils()
 		const FVector Side = (Out ^ FVector(0.37, 0.11, 0.92)).GetSafeNormal(1.e-6, FVector(1.0, 0.0, 0.0)), Other = Out ^ Side;
 		const double Turn = UE_DOUBLE_TWO_PI * double(Its.Chance.FRand()), Aside = 45.0 * double(Its.Chance.FRand());
 		const FVector Goes = Out * (70.0 + 120.0 * double(Its.Chance.FRand()) * FMath::Min(Much, 1.5)) + (Side * FMath::Cos(Turn) + Other * FMath::Sin(Turn)) * Aside;
-		bAny |= Loose->AddParticle(Its.Kind, In.TransformPosition(Each.At + Out * (Size + 0.6 * double(DropSize))), In.TransformVectorNoScale(Goes), 0.f);
+		Its.Threw += Loose->AddParticle(Its.Kind, In.TransformPosition(Each.At + Out * (Size + 0.6 * double(DropSize))), In.TransformVectorNoScale(Goes), 0.f) ? 1 : 0;
 	}
-	if (bAny)
+	if (Its.Threw != Before)
 	{
 		Loose->SetComponentTickEnabled(true);
 		Its.DropsUntil = Its.Clock + 4.0;
@@ -845,6 +854,7 @@ bool USomaLiquidPillarComponent::Catches(const FVector& At, const FVector& Going
 		return false;
 	}
 	Its.Sheet.Takes(Is, Goes, FMath::Cube(double(DropSize)) / FMath::Max(double(Splashes), 1.0));
+	++Its.Took;
 	return true;
 }
 
@@ -876,6 +886,11 @@ double USomaLiquidPillarComponent::SeenFrom(FVector* OutEye) const
 		}
 	}
 	return Nearest;
+}
+
+bool USomaLiquidPillarComponent::IsSeen() const
+{
+	return !FApp::CanEverRender() || SeenFrom() >= 0.0;
 }
 
 void USomaLiquidPillarComponent::Draws(int32 Which)
@@ -1218,10 +1233,14 @@ void USomaLiquidPillarComponent::TickComponent(float DeltaTime, ELevelTick TickT
 			Boils();
 		}
 	}
-	if (bActs || bSeen || !Its.bDrawn || (Surface && Surface->GetVisibleFlag() != (bThere && IsVisible())))
+	Its.bStale |= bActs || bSeen || !Its.bDrawn || (Surface && Surface->GetVisibleFlag() != (bThere && IsVisible()));
+	if (Its.bStale && (From >= 0.0 || Its.bArm || !Its.bDrawn || Its.Clock >= Its.DrawsAgain))
 	{
+		// (Out of sight only now and then, for it to be known where it is and come into sight there. An arm that reaches out of it may come into the picture at any moment.)
 		const double Wide = FMath::Max(double(Radius), 1.0);
-		Draws(From > SomaPillarCoarseFor * Wide ? 2 : From > SomaPillarFineFor * Wide || (Its.Sheet.IsCalm() && !bActs) ? 1 : 0);
+		Draws(From < 0.0 || From > SomaPillarCoarseFor * Wide ? 2 : From > SomaPillarFineFor * Wide || (Its.Sheet.IsCalm() && !bActs) ? 1 : 0);
+		Its.bStale = false;
+		Its.DrawsAgain = Its.Clock + SomaPillarLooksIn;
 	}
 	if (bAir || !Its.bAirDrawn)
 	{
@@ -1231,11 +1250,12 @@ void USomaLiquidPillarComponent::TickComponent(float DeltaTime, ELevelTick TickT
 	CostMs = FMath::Lerp(CostMs, float((FPlatformTime::Seconds() - Began) * 1000.0), CostMs > 0.f ? 0.05f : 1.f);
 	if (CVarSomaPillarTrace.GetValueOnGameThread() > 0 && FMath::FloorToInt64(Its.Clock) != FMath::FloorToInt64(Its.Clock - double(DeltaTime)))
 	{
-		UE_LOG(LogSomaLiquid, Display, TEXT("pillar %s of %s: %d by %d points, %d of %d modes, reaches out %.0f cm, %d rods, %d bubbles, %d corners, %s%s, %.3f ms"), *GetName(), *GetNameSafe(GetOwner()), Its.Sheet.GetRound(), Its.Sheet.GetRows(),
+		UE_LOG(LogSomaLiquid, Display, TEXT("pillar %s of %s: %d by %d points, %d of %d modes, reaches out %.0f cm, %d rods, %d bubbles, %d corners, %s%s, threw %d drops and took %d back, %.3f ms"), *GetName(), *GetNameSafe(GetOwner()), Its.Sheet.GetRound(), Its.Sheet.GetRows(),
 			Its.Sheet.GetModes(false), Its.Sheet.GetModes(true), Its.Sheet.GetReach(), Its.Rods.Num(), Its.Air.Get().Num(), Its.Drawn[Its.Shown].Mesh.Corners.Num(), bActs ? TEXT("moves") : bSeen ? TEXT("swells") : TEXT("rests"),
-			bNear ? TEXT(", somebody near") : TEXT(""), CostMs);
+			bNear ? TEXT(", somebody near") : TEXT(""), Its.Threw, Its.Took, CostMs);
+		Its.Threw = Its.Took = 0;
 	}
-	if (bActs || bSeen || bNear || Its.Clock < Its.DropsUntil)
+	if (bActs || bSeen || bNear || Its.bStale || Its.Clock < Its.DropsUntil)
 	{
 		SetComponentTickInterval(0.f);
 	}

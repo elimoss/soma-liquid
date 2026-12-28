@@ -84,8 +84,15 @@ UMaterialInterface* USomaLiquidColumnDrops::Wears(UActorComponent& Column, const
 		}
 		else
 		{
-			Which = SkinsOf.Add({ Liquid, Glow, GlowDeep });
-			Skins.Add(SomaColumnLooks(this, ESomaLiquidSurface::Loose, Liquid.Look, Glow, GlowDeep));
+			// (An entry that no column wears any more is used for the new look, with a new material. Otherwise a game that changes a column's look all the time would add one material after another.)
+			Which = SkinsOf.IndexOfByPredicate([](const FWorn& Each) { return Each.By.Num() == 0; });
+			if (Which == INDEX_NONE)
+			{
+				Which = SkinsOf.AddDefaulted();
+				Skins.AddDefaulted();
+			}
+			SkinsOf[Which] = { Liquid, Glow, GlowDeep };
+			Skins[Which] = SomaColumnLooks(this, ESomaLiquidSurface::Loose, Liquid.Look, Glow, GlowDeep);
 		}
 	}
 	SkinsOf[Which].By.Add(&Column);
@@ -184,5 +191,5 @@ void USomaLiquidColumnDrops::TakesBack(int32 Which, float Dt)
 	Drops->TakeWhere([&Of, Dt](int32 Kind, const FVector& At, const FVector& Going, bool bOnBody)
 	{
 		return !bOnBody && Of.IsValidIndex(Kind) && Of[Kind] && (*Of[Kind])(At, Going, double(Dt));
-	});
+	}, Dt);
 }

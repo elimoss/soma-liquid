@@ -247,7 +247,7 @@ public:
 	/** Share of the volume at rest that is there (0 to 1). */
 	double GetFilled() const { return Filled; }
 
-	/** A drop from outside: if it is inside the column, or came through it in the last Seconds, its volume (cm3) and momentum are added and it is gone. */
+	/** A drop from outside, which has been on its way for Seconds at the least: if it came into the column in these, its volume (cm3) and momentum are added and it is gone. */
 	bool Takes(const FVector& At, const FVector& Goes, double Much, double Seconds);
 
 	/** Stirs the column about a place along the line, within Over cm: a velocity (cm/s) and a swelling (share of the cross-section). */

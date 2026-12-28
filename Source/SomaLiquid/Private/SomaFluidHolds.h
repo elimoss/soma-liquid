@@ -34,7 +34,7 @@ public:
 		{
 			const FSomaFluidPull& Pull = Sim.Pulls[n];
 			FEach& Its = Pulls[n];
-			if (!Pull.IsOn(Sim.Kind[Index]) || !Its.Round.IsInsideOrOn(At))
+			if (!Pull.bHolds || !Pull.IsOn(Sim.Kind[Index]) || !Its.Round.IsInsideOrOn(At))
 			{
 				continue;
 			}

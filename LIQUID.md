@@ -298,6 +298,22 @@ gets `ceil(Dt * HowOften())` of them (`StepsFor`), at most `MostSteps`. The quic
 neighbours or more, or just added (a lone flying drop does not set the step). `StepsASecond = clamp(sqrt(g / (0.5 * Spacing)),
 30, 110)`: 44 at 1 cm, 57 at 6 mm, 63 at 5 mm, 70 at 4 mm.
 
+Since 2026-12-27 (experimental) a few of them do not set it either: `MayBeQuick = 0.005` (`FSomaFluidSolver`, `USomaFluidComponent`;
+`soma.FluidMayBeQuick` for every component at once). A frame gets the steps of slow liquid for as long as no more than 0.5 % of all
+particles would go further than `GoesAtMost` in one of those. Particles with fewer neighbours are left out as before, and each
+counts by how much faster it goes than what carries it (`Going - RideGoing * Rides`): what lies on a limb is taken along by the limb
+and goes past nothing. As soon as more of them are that quick, the rule above holds to the last bit, so a thrown lump, a jet or a
+stream gets every step that it got before. 0 is the rule above at all times; the solver by itself has 0.
+
+Why: a step costs the graphics chip much the same however little liquid there is (on an M2 Max 1.8 ms for 16,000 particles that lie on
+somebody, 0.6 to 0.8 for 4,000), and at 6 mm and 60 frames a second a single drop over 1.5 m/s used to ask for a second one. With
+16,000 particles of glue round somebody who falls about in it, old and new by turns within one run at some 55 frames a second: two
+steps in 70 % of the frames before and in 13 % since, and 0.65 ms a frame less on the chip in the mean. What it might cost in
+exactness was looked for with thrown lumps, jets, showers, splashes, drips and glue on somebody who walks, falls and lies in it, old
+and new without a picture: the densest of any second 2.5 with both, nothing got out of the level, and a lump that is thrown strikes
+as before. Tried first and left out: to leave the quickest 0.5 % out of the rule at all times. A lump then struck in slightly fewer
+steps, and 68 to 71 % of it landed on somebody instead of 74 to 75 %.
+
 `StepStretch = 0.2` (since 2026-12-24): a step may be a fifth longer than that while nothing in it goes further than the four
 widths, which is slow liquid. Without it liquid of 5 mm took two steps a frame at 60 frames a second for the sake of a
 twenty-fifth of one. Now one step does for a frame of up to 17.1 ms at 4 mm, 19.2 at 5, 21 at 6 and 27 at 1 cm. The edge lies
@@ -514,6 +530,15 @@ What makes it fast, in the order it mattered:
   the chip (`GatherEnds`: side by side). Then the steps are taken up, for all of them at once, since they are one piece of work to the chip, and what they left marked is found side by side as well. The others go on from there when their own tick comes
   (`bGathered`): what has been poured into one meanwhile waits for its next tick, for what is solid round that isn't known, and where some of it has been taken out meanwhile the marks are found anew. Four liquids round a character with a cloth over it: 3.3 ms in turn, 1.7 side by side. Held
   against finding it in turn, in the same frame, 5,234 times: the same to the last bit, but for five frames in which a skin was learnt between the two.
+
+- **What goes to the chip and comes back is copied on all cores** (2026-12-27; `SomaFluidCopies`). One core more was called for every 4,096 particles, so that 16,000 had five at work. Now it is one for every 1,024, and for every
+  2,048 of the points of what is solid; fewer than 2,048 of either one core copies by itself, as before. The points are sorted twice, the ones that speak and every one: both at once now (`SortCloud`), unless there are fewer than 4,096. And
+  what flows back into a pool is looked for only in the pools that a run of particles may be in (`TakeBack`, `USomaLiquidComponent::MayHold`), no longer in every pool of the level. With 16,000 particles on a character and
+  fourteen pools in the level that took 0.7 ms a frame off the game's thread, of 15.3 (M2 Max, by turns of 24 frames in one play). It is the same liquid to the last digit. What adds up places or speeds in runs keeps the length of its runs ("SomaFluidHeld": 256): cut otherwise, a sum is rounded otherwise.
+- **What lies on a skin is found with less looking** (2026-12-27). Which points of a skin are near a particle is looked for in cells of 1.2 cm, some 70 of them for a reach of 1.9 cm, and most of those are empty. The cells of a row lie one after
+  the other, so `EachNear` goes through what lies in a row in one run and no longer looks up each cell; and what is asked of a whole skin is asked once (`FSomaFluidMarks::Find`). The box round its points is worked out beside their sorting (`SortCloud`).
+  With 18,000 particles on somebody in a loose garment that takes 0.6 ms a frame off the game's thread, of 16.7 (M2 Max, one recording of 305 frames in which old and new took turns). It is the same liquid to the last digit. Tried and left out, since it
+  brought nothing: all that a particle takes to the chip copied in one loop in place of three, and all that comes back in one in place of four.
 
 What a pass cost at 52,000 to 60,000 particles (ms), before the changes of 2026-12-24 (short numbers, groups for the few
 that have more to do, the sums, the skin's field; what a step takes since is under "How to check a change", 2): viscosity 3.1 to 3.6,

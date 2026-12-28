@@ -1,5 +1,6 @@
 #pragma once
 
+#include "Components/SceneComponent.h"
 #include "CoreMinimal.h"
 #include "SomaLiquidGuests.h"
 
@@ -23,6 +24,9 @@ struct FSomaColumnBodies
 		/** When it was last near, and last in the liquid (s, the column's clock). */
 		double Seen = 0.0;
 		double Touched = -1000.0;
+
+		/** It is of this actor: Who, or the one that has the mesh, which may hang on Who. */
+		bool IsOf(const AActor* Whom) const { return Whom && (Who.Get() == Whom || (Is.Is.IsValid() && Is.Is->GetOwner() == Whom)); }
 	};
 	TArray<FWho> Who;
 

@@ -179,7 +179,10 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Soma|Flow", meta = (ScriptName = "FillsFromBoth"))
 	bool bFillsFromBoth = false;
 
-	/** What is struck out of the column becomes drops; the edge of the cube that one of them stands for (cm); and how many times the volume that is displaced flies off, for the look of the splash (what falls back counts as much less). */
+	/**
+	 * What is struck out of the column becomes drops; the edge of the cube that one of them stands for (cm); and how many times the volume that is displaced flies off, for the look of the splash (what falls back counts as much less).
+	 * What falls back into the column is part of it again, and the rest dries up within two seconds. While no player sees the column, none are thrown but by LetGo.
+	 */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Soma|Drops")
 	bool bThrowsDrops = true;
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Soma|Drops", meta = (ClampMin = "0.4", ClampMax = "6"))
@@ -293,6 +296,8 @@ private:
 	bool Catches(const FVector& At, const FVector& Going, double Dt);
 	/** How far the nearest player's eyes are from it (cm). Less than 0: nobody has it in the picture. */
 	double SeenFrom() const;
+	/** Whether drops of it are for anybody: a player has it in the picture, or there are no pictures. */
+	bool IsSeen() const;
 	/** bCoarse: with the mesh of longer pieces, which is enough for a column that nothing disturbs, or that is far off. */
 	void Draws(bool bCoarse);
 

@@ -154,19 +154,23 @@ void FSomaFluidSolids::SortCloud(FCloud& Cloud)
 	{
 		Cloud.Speaks.Reset();
 	}
-	FBox3f Box(ForceInit);
-	for (const FVector3f& Point : Cloud.At)
-	{
-		Box += Point;
-	}
-	Cloud.Bounds = Box.ExpandBy(Cloud.Covers + 0.01f);
 	// (cells as far across as a point reaches, so that what is within reach of a place is in its cell or one next to it)
 	Cloud.Cell = FMath::Max(Cloud.Covers, 0.25f);
-	SortPoints(Cloud, true, Cloud.Speaking);
-	if (Cloud.Speaks.Num() > 0)
+	// (Those that speak, and every one: each is sorted by itself, from what is only read here. So both at once, and the box round them all beside them, unless there are so few that calling another core takes as long.)
+	ParallelFor(TEXT("SomaFluidSortsPoints"), Cloud.Speaks.Num() > 0 ? 3 : 2, 1, [&Cloud](int32 Which)
 	{
-		SortPoints(Cloud, false, Cloud.Every);
-	}
+		if (Which == 1)
+		{
+			FBox3f Box(ForceInit);
+			for (const FVector3f& Point : Cloud.At)
+			{
+				Box += Point;
+			}
+			Cloud.Bounds = Box.ExpandBy(Cloud.Covers + 0.01f);
+			return;
+		}
+		SortPoints(Cloud, Which == 0, Which == 0 ? Cloud.Speaking : Cloud.Every);
+	}, Count < 4096 ? EParallelForFlags::ForceSingleThread : EParallelForFlags::None);
 	Cloud.bSorted = true;
 }
 
@@ -3015,7 +3019,7 @@ int32 FSomaFluidSolver::HeldBy(int32 Index) const
 {
 	for (int32 n = 0; n < Pulls.Num(); ++n)
 	{
-		if (Pulls[n].IsOn(Kind[Index]) && Pulls[n].Reaches(At[Index]))
+		if (Pulls[n].bHolds && Pulls[n].IsOn(Kind[Index]) && Pulls[n].Reaches(At[Index]))
 		{
 			return n;
 		}
@@ -3742,7 +3746,7 @@ void FSomaFluidSolver::Substep(float Dt, const FSomaFluidSolids& Solids, int32 W
 	Spend(7);
 }
 
-float FSomaFluidSolver::HowOften() const
+float FSomaFluidSolver::HowOften(float Dt) const
 {
 	// (slow liquid: a step may be so much longer than it is given, for that saves most frames a whole one)
 	const float Slowest = StepsASecond / (1.f + StepStretch);
@@ -3751,18 +3755,27 @@ float FSomaFluidSolver::HowOften() const
 		return FMath::Max(Slowest, 1.f);
 	}
 	// (by the quickest that has others about it, or has only just come and may have: a grain on its own has no liquid
-	// behind it to be crushed)
+	// behind it to be crushed. Unless no more than a few, MayBeQuick, would go too far in as many steps as slow liquid is given
+	// in this frame: then it is given those.)
+	const int32 Num = At.Num(), Few = FMath::FloorToInt32(FMath::Clamp(MayBeQuick, 0.f, 1.f) * float(Num));
+	const bool bBeside = Rides.Num() == Num && RideGoing.Num() == Num;
+	const float TooFast = FMath::Square(float(FMath::Max(FMath::CeilToInt32(Dt * Slowest), 1)) / FMath::Max(Dt, 1.e-6f) * GoesAtMost * Spacing);
 	float Quickest = 0.f;
-	for (int32 i = 0; i < At.Num(); ++i)
+	int32 TooQuick = 0;
+	for (int32 i = 0; i < Num; ++i)
 	{
-		Quickest = Neighbours[i] >= 8 || Age[i] == 0.f ? FMath::Max(Quickest, Going[i].SizeSquared()) : Quickest;
+		if (Neighbours[i] >= 8 || Age[i] == 0.f)
+		{
+			Quickest = FMath::Max(Quickest, Going[i].SizeSquared());
+			TooQuick += Few > 0 && (bBeside ? Going[i] - RideGoing[i] * Rides[i] : Going[i]).SizeSquared() > TooFast ? 1 : 0;
+		}
 	}
-	return FMath::Max3(Slowest, FMath::Sqrt(Quickest) / (GoesAtMost * Spacing), 1.f);
+	return Few > 0 && TooQuick <= Few ? FMath::Max(Slowest, 1.f) : FMath::Max3(Slowest, FMath::Sqrt(Quickest) / (GoesAtMost * Spacing), 1.f);
 }
 
 int32 FSomaFluidSolver::StepsFor(float Dt) const
 {
-	return StepsFor(Dt, HowOften());
+	return StepsFor(Dt, HowOften(Dt));
 }
 
 int32 FSomaFluidSolver::StepsFor(float Dt, float Often) const
@@ -3772,11 +3785,15 @@ int32 FSomaFluidSolver::StepsFor(float Dt, float Often) const
 
 float FSomaFluidSolver::WillGo(float Dt) const
 {
+	return WillGo(Dt, HowOften(Dt));
+}
+
+float FSomaFluidSolver::WillGo(float Dt, float Often) const
+{
 	// (what quick liquid asks for goes no further than how long a step is given: in frames of more steps than MostSteps
 	// it goes further in one than GoesAtMost. Slow liquid's longer step is for slow liquid only: at a landing in frames
 	// of 67 ms, whose steps were made a fifth longer as well, a lump of 11 litres was crushed so hard that a quarter of
 	// it flew off at metres a second.)
-	const float Often = HowOften();
 	return FMath::Min(Dt, float(StepsFor(Dt, Often)) / FMath::Min(Often, FMath::Max(StepsASecond, 1.f)));
 }
 
@@ -3988,12 +4005,13 @@ void FSomaFluidSolver::Step(float Dt, const FSomaFluidSolids& Solids)
 	}
 	RodeLastFastest = FMath::Sqrt(LastFastest);
 	JumpedLast = JumpedNow.load(std::memory_order_relaxed);
-	const int32 Steps = StepsFor(Dt);
+	const float Often = HowOften(Dt);
+	const int32 Steps = StepsFor(Dt, Often);
 	// A step is never longer than the liquid is made for. (A frame that is long, a game going at fewer frames a
 	// second than MostSteps steps cover, used to be cut into MostSteps longer steps: and at steps twice as long a
 	// coat of honey that stays on a body that walks is shed by it, at three times none of it stays. Now the liquid
 	// goes on for less time than the frame took: it runs slow while the game does, and is the same liquid.)
-	const float Each = WillGo(Dt) / float(Steps);
+	const float Each = WillGo(Dt, Often) / float(Steps);
 	PullsFrom = Each * float(Steps);
 	if (ChecksChipEvery > 0 && ++FramesToCheck >= ChecksChipEvery)
 	{
