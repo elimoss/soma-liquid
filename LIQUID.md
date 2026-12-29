@@ -551,7 +551,7 @@ What makes it fast, in the order it mattered:
   to 10, for as long as honey ran down somebody in loose clothes.
   `bWaitsForSkin` on the component, or `soma.FluidSkinWaits 1`, waits as before.
   How far off the surface that is, honey on a character, sixty frames a second, two plays of each, on average and at the one worst place: 0.003 and 2.4 to 7.4 cm in a
-  sprint (twelve pieces on a hard body), 0.013 and 4.4 to 6.6 in a sprint in loose clothes over flesh that swings, 0.002 and 1.3 as a ball knocks it down, 0.002 and
+  sprint (twelve pieces on a hard body), 0.013 and 4.4 to 6.6 in a sprint in loose clothes over a soft body, 0.002 and 1.3 as a ball knocks it down, 0.002 and
   1.2 under a jet. More than a millimetre off are at most 9, 32, 6 and 2 places in a thousand, more than five at most 1, 2, 0.2 and 0.02. (In three of the four
   sprints the worst was a place of a piece of clothing, which the fitting itself moves by that much within the one frame: who waits for it has the same jump, a frame sooner.)
   What the game's thread has for it, on a cloud machine with four cores and nothing drawn, with room between the frames: 190 drops on twelve pieces of clothing held it up
@@ -652,6 +652,7 @@ Engine facts that cost time to find (Unreal 5.8, Metal):
   the skin painted before it had just written, and got that buffer. The pass counted on through the wrong numbers for half a second, and once until the system ended the game. So what is uploaded, what shaders write, and
   what is uploaded and then written over are of three kinds, which the pool can't mix (`SomaLiquidBuffers.h`). A new list has to be made as one of them, and not by
   the engine's `CreateStructuredDesc` or `CreateStructuredBuffer`.
+  The second of two thick coats that began in one frame was invisible for the same reason. In the engine this order is in `FVulkanBuffer::Unlock` and `FMetalRHIBuffer::Unlock`.
 - Of a new `UTextureRenderTargetVolume` the engine empties only the first slice, on every platform and by `UpdateResourceImmediate(true)` as well: it calls `ClearRenderTarget` without saying which slice, and that is slice 0 then.
   The others hold what lay in that memory before. The thick coat writes only the voxels near a mesh's skin, and vertices that lay among the rest stood out by what those held: a flat sheet, metres wide, that stayed for as long
   as the coat did, by chance, in two of nine takes on a Mac. So empty all of a new volume with a pass of one's own (`FSomaThickCoatGpu::Empties`).
@@ -853,7 +854,7 @@ pulls.
      speed of 1.7 cm/s in the fifth second (at most 3.0 allowed). Water in a shaft two particles wide: 2.1 cm/s (at most 3.3 allowed, because the walls disturb it). The number of steps in a frame: one if a few quick
      particles come to water at rest, two if many do (`MayBeQuick`), and seven for a particle so quick that it could pass through something thin (`MostHops`).
      Run this one after any change to a step, and look at the numbers, not only at whether they are still within what is allowed.
-   - `SomaLiquidTry`: each thing that a game can do with liquid: a pour, an orb, a pool, a character, a spout and a drain, a landscape, a ball that bursts out of a pool, what a metal is drawn in, upright pools (a gel that something comes out of, water whose rings run out and whose own drops fall back into it, an oval one), and cold on pools and on what falls on a floor.
+   - `SomaLiquidTry`: each thing that a game can do with liquid: a pour, an orb, a pool, a character, a spout and a drain, a landscape, a ball that bursts out of a pool, what a metal is drawn in, upright pools (a gel that something comes out of, water whose rings run out and whose own drops fall back into it, an oval one), cold on pools and on what falls on a floor, and a thick coat along the hard edges of a mesh.
    - `SomaRestsTest`: what lies at rest and is put away, and what brings it back.
    - `SomaBlobTest`: a blob in a skin, at two sizes of particles and at 60 and 30 frames a second.
    - `SomaMeltTest`: something solid that melts (`USomaMeltComponent`), and the ground on liquid that has set (`USomaFluidFootingComponent`).

@@ -160,7 +160,7 @@ The plugin includes eleven liquid presets:
 3. Simulation (GPU): the component uploads particles and colliders. Compute shaders advance the particles in one or more substeps.
 4. Surface extraction (GPU): compute shaders sample the particles into a sparse grid with blocks of 8 × 8 × 8 cells and extract a triangle mesh with the surface nets method.
 5. Rendering (GPU): a scene proxy draws the mesh in the same frame with an indirect draw call. Transparent liquids use the shading model Single Layer Water, metallic liquids use Default Lit.
-6. Wet surfaces (GPU): a compute pass writes thin liquid films into a texture in the UV layout of the wetted skeletal mesh. An overlay material renders the films. For a liquid with a `CoatThick` above 0 (experimental), a second compute pass simulates the flow of the coat along the surface, and the overlay material displaces the vertices by the thickness of the coat.
+6. Wet surfaces (GPU): a compute pass writes thin liquid films into a texture in the UV layout of the wetted skeletal mesh. An overlay material renders the films. For a liquid with a `CoatThick` above 0 (experimental), a second compute pass simulates the flow of the coat along the surface, and the overlay material displaces the vertices by the thickness of the coat. Vertices at the same position are displaced in a common direction, so the coat has no gaps along hard edges of the mesh. On parts of the mesh with a two-sided material, such as cloth, the coat covers both sides and is displaced toward the camera.
 7. Readback: the CPU receives positions, velocities and contacts. Gameplay queries and events are based on the readback and lag the rendered liquid by one frame.
 
 Pools use a separate CPU simulation: a height field with a two-dimensional wave equation. A particle that falls into a pool is deleted and creates a wave.
@@ -222,7 +222,7 @@ The solver buffers occupied up to 44 MB of GPU memory with 15,000 particles. The
 - Pools have no volume. Currents, overflow, a changing water level and buoyancy are not simulated.
 - The preset `Water` has one quarter of the surface tension of real water, and small ripples decay faster than in reality.
 - Particle liquid with a low viscosity may not come to rest if g · depth · (substep length)² / (particle spacing)² exceeds about 25. With a particle spacing of 6 mm and one substep per frame, this value corresponds to a depth of about 33 cm at 60 frames per second and 15 cm at 40 frames per second. The simulation then continues at full cost. A shorter substep (`soma.FluidStepRate 120`) or a pool (`USomaLiquidComponent`) avoids the problem.
-- A coat with a thickness (`CoatThick`) opens along hard edges of a mesh, that is, where vertices at the same position have different normals.
+- On parts of a mesh with a one-sided material, a coat with a thickness (`CoatThick`) is displaced along the vertex normals. If a cloth simulation deforms such a part, the normals and tangents of the mesh have to be updated in every frame. With outdated normals, the coat can lie behind the cloth and be invisible.
 - Different liquids do not mix, and no material absorbs liquid.
 - The liquid surface casts no shadow.
 - Wet surfaces of skeletal meshes are missing in hardware ray-traced reflections. Level geometry and props have no wet-surface texture.
@@ -234,8 +234,8 @@ The solver buffers occupied up to 44 MB of GPU memory with 15,000 particles. The
 
 | Unreal Engine | Platform | Passed checks |
 |---|---|---|
-| 5.8.4 | Linux | 301 of 301 |
-| 5.9.0 | Linux | 301 of 301 |
+| 5.8.4 | Linux | 308 of 308 |
+| 5.9.0 | Linux | 308 of 308 |
 
 The commandlet `SomaFluidTextbook` compares the solver with analytical solutions and published formulas. Results of 25 December 2026 with Unreal Engine 5.8.4:
 

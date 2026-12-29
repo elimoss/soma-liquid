@@ -38,6 +38,10 @@ static TAutoConsoleVariable<float> CVarSomaWetTexel(
 	TEXT("soma.WetTexel"), 0.18f,
 	TEXT("How wide a texel of the map of what a mesh is wetted with may be on the mesh, cm. Read when the map is made."));
 
+static TAutoConsoleVariable<int32> CVarSomaThickCoatSides(
+	TEXT("soma.ThickCoatSides"), 1,
+	TEXT("1: where a mesh's own material is two-sided, as that of cloth is, a thick coat is drawn on the back of the mesh as well. 0: on its outside only, which is less work for the graphics chip. It counts within a second."));
+
 namespace
 {
 	TMap<TWeakObjectPtr<const USkinnedMeshComponent>, TWeakPtr<FSomaWetMap>>& SomaWetMapsOn()
@@ -458,7 +462,7 @@ bool FSomaWetMap::Prepares()
 	{
 		return false;
 	}
-	Thick = MakeShared<FSomaThickCoat>(*Theirs, LodOf, VertexIs, Read.ToSharedRef(), Gpu.ToSharedRef());
+	Thick = MakeShared<FSomaThickCoat>(*Theirs, LodOf, VertexIs, Read.ToSharedRef(), Gpu.ToSharedRef(), !bOnCloth);
 	return true;
 }
 
@@ -596,6 +600,15 @@ void FSomaWetMap::Show()
 		}
 		On.Add(Slot);
 	}
+	// (What has a material that is drawn on both sides, as cloth has, is seen from its back as well. There a thick coat is drawn on both, too: M_SomaLiquidThick.)
+	for (const FCoat& Coat : Coats)
+	{
+		if (Coat.Thick.IsValid())
+		{
+			const bool bSides = CVarSomaThickCoatSides.GetValueOnGameThread() != 0 && On.ContainsByPredicate([this, Theirs, &Coat](int32 Slot) { return CoatOf(Slot) == Coat.Thick.Get() && Theirs->GetMaterial(Slot)->IsTwoSided(); });
+			Coat.Thick->SetScalarParameterValue(TEXT("ThickSides"), bSides ? 1.f : 0.f);
+		}
+	}
 	if (On.Num() != Had)
 	{
 		UE_LOG(LogSomaLiquid, Log, TEXT("%s: the film on it is drawn on %d of its %d materials"), *Theirs->GetPathName(), On.Num(), Theirs->GetNumMaterials());
@@ -645,6 +658,7 @@ USomaFilmCopy* FSomaWetMap::Copies() const
 	{
 		Made->Volume = FSomaThickCoat::MakeVolume(Made, FIntVector(Thick->GetVolume()->SizeX, Thick->GetVolume()->SizeY, Thick->GetVolume()->SizeZ));
 		FSomaThickCoatGpu::Copies(FSomaThickCoat::TextureOf(Thick->GetVolume()), FSomaThickCoat::TextureOf(Made->Volume));
+		Made->Turns = Thick->GetTurns().IsValid() ? Thick->GetTurns()->Another().ToSharedPtr() : nullptr;
 	}
 	for (const FCoat& Coat : Coats)
 	{
@@ -654,6 +668,10 @@ USomaFilmCopy* FSomaWetMap::Copies() const
 		if (bThick)
 		{
 			Is->SetTextureParameterValue(TEXT("ThickMap"), Made->Volume);
+		}
+		if (Made->Turns.IsValid())
+		{
+			Made->Turns->Dresses(*Is);
 		}
 		Made->Coats.Add(Is);
 	}
@@ -864,7 +882,7 @@ void FSomaWetMap::Thickens(float DeltaTime)
 	}
 	if (!Thick.IsValid() || (bThin && !Thick->Fits(*Theirs)))
 	{
-		Thick = MakeShared<FSomaThickCoat>(*Theirs, LodOf, VertexIs, Read.ToSharedRef(), Gpu.ToSharedRef());
+		Thick = MakeShared<FSomaThickCoat>(*Theirs, LodOf, VertexIs, Read.ToSharedRef(), Gpu.ToSharedRef(), !bOnCloth);
 	}
 	bThin = false;
 	if (!Thick->IsReady())

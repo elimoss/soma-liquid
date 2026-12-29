@@ -8,6 +8,9 @@
  */
 #pragma once
 
+/** In how many slots of the table of creases a place is looked for at the most (FSomaThickCoatLay::CreaseTries). */
+#define SOMA_THICK_CREASE_TRIES 32
+
 /**
  * How far the coat stands out over the mesh where it is so thick (x, cm), and by how much that grows for each cm of thickness (y). A liquid ends in a round rim, as a drop does, and that rim is what catches the light. May: how much of its
  * thickness the coat may have there (0 to 1): the less, the less of a rim, so that a coat that is blended out has no outline. Edge: thinner than this it is not there at all; Round: how much of a rim it has (cm).
@@ -41,6 +44,195 @@ float4 SomaThickSeen(Texture3D Volume, SamplerState VolumeSampler, float3 Rest, 
 		Slope *= Rise.y * 0.5 / max(From.w, 0.7 * Pixel);
 	}
 	return float4(Slope, Rise.x);
+}
+
+/** How far the way that a vertex faces in the reference pose is from the one that an entry of the table of creases is for (0: it is that one). Told: the entry's first W (FSomaThickCoatLay::CreaseTold). */
+float SomaThickFarFrom(float Told, float3 RestFaces)
+{
+	const uint Faces = uint(Told - 1.0);
+	const float3 Off = float3(Faces % 255u, Faces / 255u % 255u, Faces / 65025u) / 127.0 - 1.0 - RestFaces;
+	return dot(Off, Off);
+}
+
+/**
+ * What SomaThickCreased found last, and for which vertex: where that is in the reference pose, which way it faces there and where it is in the texture space, by their bits. The engine works out each number that a vertex passes on to the pixels by itself, with all that leads up to it, and so asks for the same crease again and
+ * again: for the vertex's place, for its place in the frame before and for each of the numbers of SomaThickAside. The table is searched once for all of them. (A static variable of a shader begins anew with each run of the shader. That is one vertex as a rule, but three where the engine prepares a mesh for ray tracing.)
+ */
+static bool GSomaThickCreasedKnown = false;
+static uint3 GSomaThickCreasedRest = 0;
+static uint3 GSomaThickCreasedRestFaces = 0;
+static uint2 GSomaThickCreasedUV = 0;
+static float4 GSomaThickCreased = 0.0;
+static float GSomaThickCreasedAlike = 0.0;
+
+/**
+ * At a vertex: which way the coat stands out where the mesh has a crease (xyz), and how far for each cm that it does elsewhere (w). In the mesh component's own space with a w above 0, along the vertex's own three axes (tangent, third axis, normal) with one below. 0: there is no crease here, and it
+ * stands out the way that the vertex faces. Alike: how near that way is to the one that the vertex faces, as the mesh was made (the cosine).
+ *
+ * At a crease (a hard edge, a seam with its normals apart, the rim of a thin cloth) several vertices lie in one place and face different ways. If each of them went its own way, the coat would part there and show the mesh. All of them go the way that they have in common, and the table Creases says for
+ * each such place which that is (FSomaThickCoatLay::Creases): it is found by where the vertex is in the reference pose, and with Slots below 0 by where it is in the texture space as well. Slots: how many slots the table has, a power of two (0: the mesh has no creases); Bones: how each bone has turned since the reference pose, a row to a bone; RestFaces: which way the
+ * vertex faces in the reference pose; UV: where it is in the texture space.
+ */
+float4 SomaThickCreased(Texture2D Creases, Texture2D Bones, float Slots, float3 Rest, float3 RestFaces, float2 UV, out float Alike)
+{
+	// (By their bits, for those are the same each time that one vertex is asked for, whatever numbers they stand for.)
+	const bool bKnown = GSomaThickCreasedKnown && all(asuint(Rest) == GSomaThickCreasedRest) && all(asuint(RestFaces) == GSomaThickCreasedRestFaces) && all(asuint(UV) == GSomaThickCreasedUV);
+	float4 Is = bKnown ? GSomaThickCreased : 0.0;
+	Alike = bKnown ? GSomaThickCreasedAlike : 0.0;
+	BRANCH
+	if (!bKnown && abs(Slots) > 0.5)
+	{
+		// (FSomaThickCoatLay::CreaseTold and CreaseSlot have the same sums.)
+		const uint2 Part = min(uint2(frac(UV) * 4096.0), 4095u);
+		const uint In = Slots < 0.0 ? 1u + Part.x + 4096u * Part.y : 0u;
+		const int3 Cube = int3(floor(Rest * 64.0 + 0.37));
+		uint Slot = (uint(Cube.x) * 73856093u) ^ (uint(Cube.y) * 19349663u) ^ (uint(Cube.z) * 83492791u) ^ (In * 2654435761u);
+		Slot = (Slot ^ (Slot >> 15)) * 2246822519u;
+		Slot ^= Slot >> 13;
+		float4 Way = 0.0, Goes = 0.0;
+		float Nearest = -100.0;
+		LOOP
+		for (int k = 0; k < SOMA_THICK_CREASE_TRIES; ++k)
+		{
+			const uint At = (Slot + uint(k)) & (uint(abs(Slots)) - 1u);
+			const int3 Texel = int3(2u * (At & 511u), At >> 9, 0);
+			const float4 Place = Creases.Load(Texel);
+			if (Place.w <= 0.0)
+			{
+				break;
+			}
+			if (all(abs(Place.xyz - Rest) < 1.e-4))
+			{
+				const float4 Its = Creases.Load(Texel + int3(1, 0, 0));
+				const float Near = Its.w < 0.0 ? -SomaThickFarFrom(Place.w, RestFaces) : dot(normalize(Its.xyz), RestFaces);
+				if (Near > Nearest && (Its.w >= 0.0 || uint(-Its.w) == In))
+				{
+					Nearest = Near;
+					Way = Its;
+					Goes = Place;
+				}
+			}
+		}
+		if (Goes.w > 0.0)
+		{
+			const float Long = length(Way.xyz);
+			if (Way.w < 0.0)
+			{
+				Alike = Way.z / Long;
+				Is = float4(Way.xyz / Long, -Long);
+			}
+			else
+			{
+				// (With the two bones that move the coat there, and by as much of each.)
+				const int First = int(fmod(Way.w, 4096.0)), Second = int(Way.w / 4096.0);
+				const float Share = Goes.w - 1.0;
+				float3 To = 0.0;
+				for (int r = 0; r < 3; ++r)
+				{
+					To += Way[r] * lerp(Bones.Load(int3(r, Second, 0)).xyz, Bones.Load(int3(r, First, 0)).xyz, Share);
+				}
+				Alike = Nearest;
+				Is = float4(normalize(To), Long);
+			}
+		}
+	}
+	GSomaThickCreasedKnown = true;
+	GSomaThickCreasedRest = asuint(Rest);
+	GSomaThickCreasedRestFaces = asuint(RestFaces);
+	GSomaThickCreasedUV = asuint(UV);
+	GSomaThickCreased = Is;
+	GSomaThickCreasedAlike = Alike;
+	return Is;
+}
+
+/**
+ * Which way a vertex goes with the coat, in the world (xyz), and how far for each cm that the coat stands out (w; below 0 at a rim, as the hem of a cloth, where that way leads out between two sides that face away from each other). Out: which way it faces, as the third of its own Axes; Creased: what SomaThickCreased says
+ * for it, with Alike; InWorld: Creased's way in the world, if it is one of the mesh component's space.
+ */
+float4 SomaThickGoes(float3 Out, float3x3 Axes, float4 Creased, float Alike, float3 InWorld)
+{
+	const float3 N = normalize(Out);
+	float4 Is = float4(N, 1.0);
+	if (Creased.w < 0.0)
+	{
+		// (Its axes turn with the cloth, and so does what is said along them.)
+		Is = float4(normalize(mul(Creased.xyz, Axes)), -Creased.w);
+	}
+	else if (Creased.w > 0.0)
+	{
+		// (If one of those in a place took the way that they have in common and another didn't, the coat would part there. So it is left out only where it leads into the mesh by much more than it did as the mesh was made, as the way of bones does that have not been told of for a while.)
+		const float3 Way = normalize(InWorld);
+		Is = dot(Way, N) > min(Alike, 0.35) - 0.7 ? float4(Way, Creased.w) : Is;
+	}
+	Is.w *= Creased.w != 0.0 && Alike < 0.45 ? -1.0 : 1.0;
+	return Is;
+}
+
+/**
+ * On a mesh that is seen from outside only: by how much a vertex of the coat is moved toward the eye besides (cm), so that the coat is before loose drops that lie on it as a thin puddle. Those are drawn as the engine's water, as the coat is, and of two such surfaces only the front one is drawn: the puddle
+ * would show the bare mesh through itself. A coat of full thickness is before such a puddle by itself, and one that may only be thinner is moved by as much of Nears as it lacks. Where there may be no coat at all the film stays on the mesh. May: how much of its thickness the coat may have there (0 to 1); Sides,
+ * Nears: as SomaThickStands has them, which does this for a mesh that is seen from both of its sides.
+ */
+float SomaThickNearer(float May, float Sides, float Nears)
+{
+	return Sides > 0.5 ? 0.0 : Nears * (1.0 - saturate(May)) * smoothstep(0.02, 0.12, May);
+}
+
+/** How much of Nears is for the mesh itself, if it is seen from both of its sides (cm): that much of it has the coat before the mesh on its back, and before a lining that lies close to it. The rest is for loose drops. */
+#define SOMA_THICK_OVER_ITS_OWN 0.3
+
+/** How far the coat is moved toward the eye for loose drops alone, as the way along the view that a pixel's distance is told in (cm). ToEye: the way to the eye, 1 long; Ahead: the way that the view looks, 1 long; the others as above. */
+float SomaThickNearerForDrops(float May, float Sides, float Nears, float3 ToEye, float3 Ahead)
+{
+	return (Sides > 0.5 ? max(Nears - SOMA_THICK_OVER_ITS_OWN, 0.0) : SomaThickNearer(May, Sides, Nears)) * saturate(-dot(ToEye, Ahead));
+}
+
+/**
+ * Whether the coat is seen at a pixel, as far as things go that aren't liquid: not where one of them lies before the place that the coat would have if it weren't moved toward the eye for the sake of loose drops. Otherwise it would come out through cloth that lies over the mesh, and through a hand before it.
+ * Here: how far away the pixel is; Behind: how far the nearest thing there is that isn't water; Moved: SomaThickNearerForDrops there (all in cm, along the view).
+ */
+bool SomaThickIsBefore(float Here, float Behind, float Moved)
+{
+	return Behind > Here + Moved - 0.02;
+}
+
+/**
+ * How far a vertex of the coat is from the mesh's (cm, in the world). Goes: which way it goes (SomaThickGoes); Faces: which way it faces, 1 long; Stands: how far the coat stands out there; ToEye: the way to the eye, 1 long.
+ *
+ * Sides: 1 for a mesh that is seen from both of its sides, as cloth is (0: from outside only). The coat of such a mesh stands out toward the eye, and not the way that the vertices face. Cloth folds more sharply than its triangles can follow: a vertex may face the eye while one of its triangles shows its back, and a coat that
+ * stood out from the vertex was behind that triangle then, which was seen as a bare strip. Toward the eye each vertex stays in its place of the picture, so each triangle of the coat covers just the pixels of the cloth's own one under it, and is before it. It does so by 2 cm at most, for otherwise the coat of a fold comes out
+ * through the one before it, and where a vertex faces away it lies on the mesh.
+ * At a rim the coat goes outward between the two sides, whichever of them is seen, and so gives a hem its thickness. That way is only roughly in the plane of a cloth that is bent, so it leans a little to the side that the eye sees: behind the cloth it would leave a strip along the rim bare. It gets less from where the cloth is seen 78 degrees aside.
+ * All of the coat of such a mesh is nearer to the eye by Nears (cm) besides. That way it is before the mesh on its back too, and before loose drops that lie on a cloth as a thin puddle (SomaThickNearer says why).
+ */
+float3 SomaThickStands(float4 Goes, float3 Faces, float Stands, float3 ToEye, float Sides, float Nears)
+{
+	const float Far = abs(Goes.w) * Stands;
+	float3 Is = Goes.xyz * Far;
+	if (Sides > 0.5)
+	{
+		if (Goes.w < 0.0)
+		{
+			const float Towards = dot(Faces, ToEye);
+			const float3 Shown = Towards < 0.0 ? -Faces : Faces;
+			Is = (Is + Shown * max(0.2 * Far - dot(Is, Shown), 0.0)) * smoothstep(0.0, 0.2, abs(Towards)) + ToEye * Nears;
+		}
+		else
+		{
+			Is = ToEye * (min(Far * smoothstep(0.0, 0.2, dot(Goes.xyz, ToEye)), 2.0) + Nears);
+		}
+	}
+	return Is;
+}
+
+/**
+ * By how much the coat's skin faces another way at a vertex than the mesh does (Faces), so that it is smooth over a crease (xyz): all vertices in one place face the way that they go. At a rim half as far (45 degrees), and not all the way outward: a narrow strip of cloth has a rim on both sides and nothing between them,
+ * and would face aside all over, away from the eye and from most of the light, as a black strip. w: 1 where that leads to the same side of the picture whichever side of the mesh is seen, as a rim does, and 0 at a crease, where the back faces the opposite way.
+ */
+float4 SomaThickAside(float4 Goes, float3 Faces)
+{
+	const float3 Is = Goes.w < 0.0 ? Goes.xyz : Goes.xyz - Faces;
+	return float4(Is, Goes.w < 0.0 || dot(Is, Is) < 1.e-4 ? 1.0 : 0.0);
 }
 
 /** Which way the coat's surface faces at a pixel. Seen: SomaThickSeen there; Faces: which way the mesh faces; At: where the pixel is in the world, and Rest: where in the reference pose, both of which are asked how they change from pixel to pixel. */

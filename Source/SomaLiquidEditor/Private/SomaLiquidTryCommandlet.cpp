@@ -35,6 +35,7 @@
 #include "SomaPoolIceComponent.h"
 #include "SomaSplashComponent.h"
 #include "SomaSpoutComponent.h"
+#include "SomaThickCoatLay.h"
 #include "SomaUprightPoolComponent.h"
 #include "SomaWetMapGpu.h"
 #include "UObject/Package.h"
@@ -283,6 +284,271 @@ namespace SomaLiquidTry
 		On.Finds(bOne && One.NumPages() == 1 && One.Slots() == TArray<int32>({ 2, 3 }) && One.PageOf(3, true) == FVector4f(0.f, 0.f, 1.f, 1.f) && Off == 0 && Shown == 2 * 128 * 3,
 			FString::Printf(TEXT("what has a place of its own shares a page, and something small whose place is taken gets none: %d page, %d by %d, for %d of 3 materials, with %d of %d places wrong"), One.NumPages(), One.Size().X, One.Size().Y, One.Slots().Num(),
 				Off, Shown));
+	}
+
+	/** A mesh of flat sides, each with corners of its own that face the way that it does, as a mesh with hard edges is made. */
+	struct FSides
+	{
+		FSomaWetMapMesh Is;
+		/** For each corner: how much of it the second of two bones moves. */
+		TArray<float> OfSecond;
+		int32 Num = 0;
+
+		/** A side from one of its corners along two ways, as long as these are, in steps of 1.5 cm. One bone moves it up to 20 cm, a second one from 28 cm on, and between these both do; or the first one all of it. */
+		void Add(const FVector3f& From, const FVector3f& Along, const FVector3f& Up, const FVector3f& Faces, bool bByFirst = false)
+		{
+			const int32 Across = FMath::RoundToInt32(Along.Size() / 1.5f), High = FMath::RoundToInt32(Up.Size() / 1.5f);
+			const uint32 First = uint32(Is.Rest.Num());
+			// (each has a place of its own in the texture: one of twelve)
+			const FVector2f Own(0.02f + 0.25f * float(Num % 4), 0.02f + 0.33f * float(Num / 4));
+			++Num;
+			for (int32 i = 0; i < (Across + 1) * (High + 1); ++i)
+			{
+				const FVector2f In(float(i % (Across + 1)) / float(Across), float(i / (Across + 1)) / float(High));
+				Is.Rest.Add(From + Along * In.X + Up * In.Y);
+				Is.Faces.Add(Faces);
+				Is.UV.Add(Own + In * FVector2f(0.21f, 0.29f));
+				Is.Mirrored.Add(false);
+				Is.Places.Add({ 0, false, Is.UV.Last(), Is.Rest.Last() });
+				OfSecond.Add(bByFirst ? 0.f : FMath::Clamp((Is.Rest.Last().Z - 20.f) / 8.f, 0.f, 1.f));
+			}
+			for (int32 i = 0; i < Across * High; ++i)
+			{
+				const uint32 A = First + uint32(i / Across * (Across + 1) + i % Across), B = A + 1, C = A + uint32(Across) + 1, D = C + 1;
+				// (Their corners go round so that they are seen from the side that they face.)
+				if (((Up ^ Along) | Faces) > 0.f)
+				{
+					Is.Triangles.Append({ A, B, C, B, D, C });
+				}
+				else
+				{
+					Is.Triangles.Append({ A, C, B, B, C, D });
+				}
+				Is.SlotOf.Append({ 0, 0 });
+			}
+		}
+
+		/** A beam with six of them, 12 cm wide and 48 high. Out: 1, or -1 for the inside of one. */
+		void AddBeam(float Out) { AddBox(Out, FVector3f(-6.f, -6.f, 0.f), FVector3f(12.f, 12.f, 48.f), false); }
+
+		void AddBox(float Out, const FVector3f& Corner, const FVector3f& Size, bool bByFirst)
+		{
+			const FVector3f X(Size.X, 0.f, 0.f), Y(0.f, Size.Y, 0.f), Z(0.f, 0.f, Size.Z);
+			Add(Corner, Y, Z, FVector3f(-Out, 0.f, 0.f), bByFirst);
+			Add(Corner + X, Y, Z, FVector3f(Out, 0.f, 0.f), bByFirst);
+			Add(Corner, X, Z, FVector3f(0.f, -Out, 0.f), bByFirst);
+			Add(Corner + Y, X, Z, FVector3f(0.f, Out, 0.f), bByFirst);
+			Add(Corner, X, Y, FVector3f(0.f, 0.f, -Out), bByFirst);
+			Add(Corner + Z, X, Y, FVector3f(0.f, 0.f, Out), bByFirst);
+		}
+
+		/** The thick coat on it. */
+		TSharedPtr<const FSomaThickCoatLay, ESPMode::ThreadSafe> Coat() const
+		{
+			FSomaThickCoatMesh Of;
+			Of.Is = MakeShared<const FSomaWetMapMesh, ESPMode::ThreadSafe>(Is);
+			Of.Along.Init(FVector3f::DownVector, 2);
+			for (const float Second : OfSecond)
+			{
+				Of.Moves.Add({ uint16(Second > 0.5f ? 1 : 0), uint16(Second > 0.5f ? 0 : 1), FMath::Max(Second, 1.f - Second) });
+			}
+			Of.Drawn.Add({ Is.Rest, Is.Faces, Is.Triangles, Of.Moves });
+			FSomaWetMapGpu Film;
+			return Film.Lay(Is, 0.2f) ? FSomaThickCoatLay::Make(Of, Film, 0.7f, 0.6f) : nullptr;
+		}
+
+		/**
+		 * How far a coat 1 cm thick parts where corners of several sides lie in one place, at the most, with the second bone turned (Bent). OutOwn: how far it would if each corner went the way that it faces; OutLeast: how far it stands out over each of the sides that meet there, at the least.
+		 */
+		float Parts(const FSomaThickCoatLay& Lay, const FQuat4f& Bent, float& OutOwn, float& OutLeast) const
+		{
+			TArray<FMatrix44f> Turns;
+			for (const int32 Bone : Lay.Bones)
+			{
+				Turns.Add(Bone == 1 ? FMatrix44f(Bent.ToMatrix()) : FMatrix44f::Identity);
+			}
+			TArray<FVector3f> Faces, Goes;
+			for (int32 v = 0; v < Is.Rest.Num(); ++v)
+			{
+				Faces.Add(FMath::Lerp(Is.Faces[v], Bent.RotateVector(Is.Faces[v]), OfSecond[v]).GetSafeNormal());
+				const FVector4f Way = Lay.Creased(Is.Rest[v], Is.Faces[v], Is.UV[v], Turns);
+				Goes.Add(Way.W > 0.f ? FVector3f(Way) * Way.W : Faces[v]);
+			}
+			float Most = 0.f;
+			OutOwn = 0.f;
+			OutLeast = 1.f;
+			for (int32 v = 0; v < Is.Rest.Num(); ++v)
+			{
+				for (int32 w = v + 1; w < Is.Rest.Num(); ++w)
+				{
+					if (Is.Rest[v].Equals(Is.Rest[w], 0.001f))
+					{
+						Most = FMath::Max(Most, FVector3f::Dist(Goes[v], Goes[w]));
+						OutOwn = FMath::Max(OutOwn, FVector3f::Dist(Faces[v], Faces[w]));
+						OutLeast = FMath::Min3(OutLeast, Goes[v] | Faces[v], Goes[w] | Faces[w]);
+					}
+				}
+			}
+			return Most;
+		}
+	};
+
+	/**
+	 * A strip of cloth as a garment has it once its triangles have been made fewer: two layers 5 mm apart, 9 cm wide and 36 long, that have their rim in common, a place every 1.5 cm. Each layer has its own part of the texture. At the rim the ways that its vertices face are of three kinds, one after the
+	 * other: out from the cloth; that of the one layer for both, so that the other layer's vertices face into their own triangles; and that of each layer, so that they face away from each other.
+	 */
+	struct FStrip
+	{
+		FSomaWetMapMesh Is;
+		TArray<FVector4f> Tangents;
+		static constexpr int32 Across = 7, Long = 25;
+
+		static bool IsRim(int32 i) { return i % Across == 0 || i % Across == Across - 1 || i / Across == 0 || i / Across == Long - 1; }
+
+		/**
+		 * bUnfolded: the layers lie in the texture as if they had been folded apart at one of their long sides. Every vertex is right on a step of 1/4096 of the texture there, which is how finely FSomaThickCoatLay::CreaseTold tells where it is, and at that side the two of each place are one such step apart.
+		 */
+		explicit FStrip(bool bUnfolded = false)
+		{
+			for (const float Side : { 1.f, -1.f })
+			{
+				const uint32 First = uint32(Is.Rest.Num());
+				for (int32 i = 0; i < Across * Long; ++i)
+				{
+					const FVector2f In(float(i % Across) / float(Across - 1), float(i / Across) / float(Long - 1));
+					const FVector3f Out = FVector3f(i % Across == 0 ? -1.f : i % Across == Across - 1 ? 1.f : 0.f, i / Across == 0 ? -1.f : i / Across == Long - 1 ? 1.f : 0.f, 0.f).GetSafeNormal();
+					const int32 Kind = IsRim(i) ? (i / Across + i % Across) % 3 : -1;
+					Is.Rest.Emplace(9.f * In.X, 36.f * In.Y, IsRim(i) ? 0.f : 0.25f * Side);
+					Is.Faces.Add(Kind == 0 ? Out : Kind == 1 ? FVector3f::UpVector : FVector3f(0.f, 0.f, Side));
+					Is.UV.Add(bUnfolded ? FVector2f(float(Side > 0.f ? 100 + 300 * (i % Across) : 3701 - 300 * (i % Across)), float(100 + 160 * (i / Across))) / 4096.f
+						: FVector2f(Side > 0.f ? 0.02f : 0.52f, 0.02f) + FVector2f(In.X, In.Y) * FVector2f(0.44f, 0.96f));
+					Is.Mirrored.Add(Side < 0.f);
+					Is.Places.Add({ 0, Side < 0.f, Is.UV.Last(), Is.Rest.Last() });
+					// (as the engine makes them: along the texture's first axis, square to the way that the vertex faces)
+					FVector3f X, Y;
+					Is.Faces.Last().FindBestAxisVectors(X, Y);
+					Tangents.Emplace(FMath::Abs(Is.Faces.Last().X) < 0.9f ? (FVector3f::ForwardVector - Is.Faces.Last() * Is.Faces.Last().X).GetSafeNormal() : Y, Side);
+				}
+				for (int32 i = 0; i < (Across - 1) * (Long - 1); ++i)
+				{
+					const uint32 A = First + uint32(i / (Across - 1) * Across + i % (Across - 1)), B = A + 1, C = A + uint32(Across), D = C + 1;
+					if (Side > 0.f)
+					{
+						Is.Triangles.Append({ A, C, B, B, C, D });
+					}
+					else
+					{
+						Is.Triangles.Append({ A, B, C, B, D, C });
+					}
+					Is.SlotOf.Append({ 0, 0 });
+				}
+			}
+		}
+
+		TSharedPtr<const FSomaThickCoatLay, ESPMode::ThreadSafe> Coat() const
+		{
+			FSomaThickCoatMesh Of;
+			Of.Is = MakeShared<const FSomaWetMapMesh, ESPMode::ThreadSafe>(Is);
+			Of.Drawn.Add({ Is.Rest, Is.Faces, Is.Triangles, {}, Tangents, Is.UV });
+			FSomaWetMapGpu Film;
+			return Film.Lay(Is, 0.2f) ? FSomaThickCoatLay::Make(Of, Film, 0.7f, 0.6f) : nullptr;
+		}
+
+		/**
+		 * How far a coat 1 cm thick parts at the most as the cloth hangs twisted and bent, each place of it turned in another way. OutLeast: how far it stands out over the triangle that it stands out over least; OutRim: how far it reaches past the rim at the least. Lay: null for what comes of the ways that
+		 * the vertices face.
+		 */
+		float Parts(const FSomaThickCoatLay* Lay, float& OutLeast, float& OutRim) const
+		{
+			TArray<FVector3f> Goes, Made;
+			for (int32 v = 0; v < Is.Rest.Num(); ++v)
+			{
+				const FQuat4f Turned = FQuat4f(FVector3f(1.f, 0.f, 0.f), 0.05f * Is.Rest[v].Y) * FQuat4f(FVector3f(0.f, 1.f, 0.f), 0.03f * Is.Rest[v].Y + 0.1f * Is.Rest[v].X);
+				const FVector3f N = Turned.RotateVector(Is.Faces[v]), X = Turned.RotateVector(FVector3f(Tangents[v])), Y = (N ^ X) * Tangents[v].W;
+				const FVector4f Way = Lay ? Lay->Creased(Is.Rest[v], Is.Faces[v], Is.UV[v], {}) : FVector4f(0.f, 0.f, 0.f, 0.f);
+				Goes.Add(Way.W < 0.f ? (X * Way.X + Y * Way.Y + N * Way.Z) * -Way.W : N);
+				Made.Add(Turned.UnrotateVector(Goes.Last()));
+			}
+			OutLeast = OutRim = 1.f;
+			for (int32 i = 0; i + 2 < Is.Triangles.Num(); i += 3)
+			{
+				const FVector3f &A = Is.Rest[Is.Triangles[i]], &B = Is.Rest[Is.Triangles[i + 1]], &C = Is.Rest[Is.Triangles[i + 2]], Side = ((C - A) ^ (B - A)).GetSafeNormal();
+				for (int32 k = 0; k < 3; ++k)
+				{
+					OutLeast = FMath::Min(OutLeast, Made[Is.Triangles[i + k]] | Side);
+				}
+			}
+			float Most = 0.f;
+			for (int32 v = 0; v < Across * Long; ++v)
+			{
+				const FVector3f Out = (Is.Rest[v] - FVector3f(FMath::Clamp(Is.Rest[v].X, 1.5f, 7.5f), FMath::Clamp(Is.Rest[v].Y, 1.5f, 34.5f), 0.f)).GetSafeNormal();
+				if (IsRim(v))
+				{
+					Most = FMath::Max(Most, FVector3f::Dist(Goes[v], Goes[v + Across * Long]));
+					OutRim = FMath::Min3(OutRim, Made[v] | Out, Made[v + Across * Long] | Out);
+				}
+			}
+			return Most;
+		}
+	};
+
+	/** The thick coat where a mesh has hard edges, bent as a limb is, and on a cloth: it doesn't part there. */
+	void Creases(FSomaLiquidStage& On)
+	{
+		const FQuat4f Bent(FVector3f::RightVector, FMath::DegreesToRadians(70.f));
+		FSides Beam, Inside, Round, Sheet, Two;
+		Beam.AddBeam(1.f);
+		Inside.AddBeam(-1.f);
+		Round.AddBeam(1.f);
+		for (int32 v = 0; v < Round.Is.Rest.Num(); ++v)
+		{
+			// (the corners that lie in one place all face the same way)
+			const FVector3f& P = Round.Is.Rest[v];
+			const auto Side = [](float At, float Low, float High) { return At <= Low ? -1.f : At >= High ? 1.f : 0.f; };
+			Round.Is.Faces[v] = FVector3f(Side(P.X, -6.f, 6.f), Side(P.Y, -6.f, 6.f), Side(P.Z, 0.f, 48.f)).GetSafeNormal();
+		}
+		Sheet.Add(FVector3f::ZeroVector, FVector3f(0.f, 12.f, 0.f), FVector3f(0.f, 0.f, 48.f), FVector3f::ForwardVector);
+		Sheet.Add(FVector3f::ZeroVector, FVector3f(0.f, 12.f, 0.f), FVector3f(0.f, 0.f, 48.f), FVector3f::BackwardVector);
+		// (a second piece a millimetre off the beam's sides, where the second bone moves the beam and the first one this)
+		Two.AddBeam(1.f);
+		Two.AddBox(1.f, FVector3f(-6.1f, -6.1f, 30.f), FVector3f(12.2f, 12.2f, 12.f), true);
+		const FStrip Strip, Unfolded(true);
+		const TSharedPtr<const FSomaThickCoatLay, ESPMode::ThreadSafe> OnBeam = Beam.Coat(), In = Inside.Coat(), OnRound = Round.Coat(), OnSheet = Sheet.Coat(), OnTwo = Two.Coat(), OnStrip = Strip.Coat(), OnUnfolded = Unfolded.Coat();
+		if (!OnBeam || !In || !OnRound || !OnSheet || !OnTwo || !OnStrip || !OnUnfolded)
+		{
+			On.Finds(false, TEXT("a beam, a sheet and a strip of cloth can have a thick coat"));
+			return;
+		}
+		// (four edges of 48 cm and eight of 12, with a corner every 1.5 cm; and at either end three of them have each of their four last ones between them)
+		constexpr int32 Places = 4 * 33 + 8 * 9 - 2 * 8;
+		constexpr int32 PlacesOfTwo = Places + 4 * 9 + 8 * 9 - 2 * 8;
+		float Own = 0.f, Thin = 0.f, InOwn = 0.f, InThin = 0.f, TwoOwn = 0.f, TwoThin = 0.f;
+		const float Parts = Beam.Parts(*OnBeam, Bent, Own, Thin), InParts = Inside.Parts(*In, Bent, InOwn, InThin), TwoParts = Two.Parts(*OnTwo, Bent, TwoOwn, TwoThin);
+		On.Finds(OnBeam->NumCreases == Places && Parts < 0.001f && Own > 1.4f && Thin > 0.5f, FString::Printf(TEXT("a beam with hard edges, bent by 70 degrees, has a thick coat that parts nowhere: at the %d places where its sides meet by %.4f cm for each cm of thickness at the most (each corner in the way that it faces: %.2f), and it stands out by %.2f there at the least"),
+			OnBeam->NumCreases, Parts, Own, Thin));
+		On.Finds(In->NumCreases == Places && InParts < 0.001f && InThin > 0.8f, FString::Printf(TEXT("where the sides meet in a hollow the coat has no dent: turned inside out the same beam has it stand out by %.2f there at the least, and it parts by %.4f"), InThin, InParts));
+		On.Finds(OnTwo->NumCreases == PlacesOfTwo && TwoParts < 0.001f && TwoThin > 0.5f, FString::Printf(TEXT("a crease turns with the bones of its own piece of the mesh and not with those of a piece beside it: at %d places of a beam and of a second one close round it, which only one of the two bones moves, the coat parts by %.4f and stands out by %.2f at the least"),
+			OnTwo->NumCreases, TwoParts, TwoThin));
+		On.Finds(OnRound->NumCreases == 0, FString::Printf(TEXT("a beam whose corners face the same way in each place has no creases (%d)"), OnRound->NumCreases));
+		// (A sheet without a thickness has two sides that lie in one place. Its coat goes round its edge, and elsewhere each side has its own.)
+		constexpr int32 PlacesRound = 2 * (9 + 33) - 4;
+		int32 Ways = 0, Outward = 0;
+		for (int32 v = 0; v < Sheet.Is.Rest.Num(); ++v)
+		{
+			const FVector3f& P = Sheet.Is.Rest[v];
+			const FVector4f Way = OnSheet->Creased(P, Sheet.Is.Faces[v], Sheet.Is.UV[v], TArray<FMatrix44f>({ FMatrix44f::Identity, FMatrix44f::Identity }));
+			const FVector3f Out = FVector3f(0.f, P.Y - FMath::Clamp(P.Y, 1.5f, 10.5f), P.Z - FMath::Clamp(P.Z, 1.5f, 46.5f)).GetSafeNormal();
+			Ways += Way.W != 0.f ? 1 : 0;
+			Outward += Way.W > 0.95f && (FVector3f(Way) | Out) > 0.95f ? 1 : 0;
+		}
+		On.Finds(OnSheet->NumCreases == PlacesRound && Ways == 2 * PlacesRound && Outward == Ways, FString::Printf(TEXT("the coat on a sheet without a thickness goes round its edge: at %d places of %d there both sides' corners go outward (%d of %d), and between them each side has a coat of its own"), OnSheet->NumCreases, PlacesRound, Outward, Ways));
+		float Least = 0.f, Past = 0.f, OwnLeast = 0.f, OwnPast = 0.f;
+		const float Opens = Strip.Parts(OnStrip.Get(), Least, Past), OwnOpens = Strip.Parts(nullptr, OwnLeast, OwnPast);
+		On.Finds(!OnStrip->bCreasesByBones && Opens < 0.001f && OwnOpens > 1.9f && Least > -0.05f && OwnLeast < -0.9f && Past > 0.8f, FString::Printf(TEXT("a strip of cloth whose layers face any way at its rim, hanging twisted, has a coat that parts nowhere and lies on both: at %d places of the rim by %.4f cm for each cm of thickness at the most (each corner in the way that it faces: %.2f), %.2f ")
+			TEXT("over the triangle that it stands out over least (%.2f), and it reaches past the rim by %.2f at the least"), OnStrip->NumCreases, Opens, OwnOpens, Least, OwnLeast, Past));
+		const float Seam = Unfolded.Parts(OnUnfolded.Get(), Least, Past);
+		On.Finds(!OnUnfolded->bCreasesByBones && Seam < 0.001f && Least > -0.05f && Past > 0.8f, FString::Printf(TEXT("the same strip with its layers beside each other in the texture: where two vertices of a place are only 1/4096 of it apart, each has its own way and not the other one's (the coat parts by %.4f cm for each cm, lies over the triangle that it stands out over least by %.2f, and reaches past the rim by %.2f)"),
+			Seam, Least, Past));
 	}
 
 	/** What liquids there are, that each has its materials, and that those read the numbers that they are to, which ones that an older -run=SomaLiquidLooks made may not. */
@@ -942,9 +1208,9 @@ int32 USomaLiquidTryCommandlet::Main(const FString& Params)
 	FSomaLiquidStage::Sets(Params);
 	// (If another plugin of the project puts a class of its own in the place of this one's, that is tried: all of this is to be true of it too.)
 	FSomaLiquidStage On(TEXT("SomaLiquidTryWorld"));
-	if (FString Only; FParse::Value(*Params, TEXT("Only="), Only) && (Only == TEXT("Cold") || Only == TEXT("Splashes") || Only == TEXT("Pulls") || Only == TEXT("Materials")))
+	if (FString Only; FParse::Value(*Params, TEXT("Only="), Only) && (Only == TEXT("Cold") || Only == TEXT("Splashes") || Only == TEXT("Pulls") || Only == TEXT("Materials") || Only == TEXT("Creases")))
 	{
-		Only == TEXT("Cold") ? Freezes(On) : Only == TEXT("Pulls") ? Pulls(On) : Only == TEXT("Materials") ? Materials(On) : Splashes(On);
+		Only == TEXT("Cold") ? Freezes(On) : Only == TEXT("Pulls") ? Pulls(On) : Only == TEXT("Materials") ? Materials(On) : Only == TEXT("Creases") ? Creases(On) : Splashes(On);
 		return On.Ends(TEXT("LiquidTry"));
 	}
 
@@ -1569,6 +1835,7 @@ int32 USomaLiquidTryCommandlet::Main(const FString& Params)
 	Edited->DestroyWorld(false);
 
 	Pages(On);
+	Creases(On);
 	Pulls(On);
 	Splashes(On);
 	Freezes(On);

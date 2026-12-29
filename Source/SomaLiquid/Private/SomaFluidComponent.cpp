@@ -4445,6 +4445,19 @@ void USomaFluidComponent::TakeBack()
 	}
 }
 
+/** For each of the liquids the first of them that is the same one, be it out of a pool or not (FSomaLiquidWash::InPool): two with the same number here are one and the same liquid. */
+static TArray<int32, TInlineAllocator<16>> SomaFluidPlain(const TArray<FSomaLiquid>& Liquids)
+{
+	TArray<FName, TInlineAllocator<16>> Names;
+	TArray<int32, TInlineAllocator<16>> Plain;
+	for (const FSomaLiquid& Liquid : Liquids)
+	{
+		Names.Add(FSomaLiquidWash::OutOfPool(Liquid.Name));
+		Plain.Add(Names.IndexOfByKey(Names.Last()));
+	}
+	return Plain;
+}
+
 void USomaFluidComponent::Mark()
 {
 	TRACE_CPUPROFILER_EVENT_SCOPE(SomaFluidMarks);
@@ -4542,7 +4555,12 @@ void USomaFluidComponent::Mark()
 	{
 		Marks.Done.SetNum(FSomaFluidMarks::Shares * Clouds);
 	}
-	ParallelFor(TEXT("SomaFluidMarked"), FSomaFluidMarks::Shares, 1, [&Is, &Marks, &Lies, &Sticks, Used, Clouds](int32 Share)
+	TArray<int32, TInlineAllocator<16>> Plain;
+	if (Is.Skinned.ContainsByPredicate([](const FSomaFluidSkinned& Each) { return Each.Washed.Num() > 0; }))
+	{
+		Plain = SomaFluidPlain(Liquids);
+	}
+	ParallelFor(TEXT("SomaFluidMarked"), FSomaFluidMarks::Shares, 1, [&Is, &Marks, &Lies, &Sticks, &Plain, Used, Clouds](int32 Share)
 	{
 		for (int32 c = 0; c < Clouds; ++c)
 		{
@@ -4589,9 +4607,9 @@ void USomaFluidComponent::Mark()
 						Of.Kinds.Emplace(FSomaFluidMarks::Turn(b, Hit.Nth), Liquid);
 					}
 				}
-				if (So > 0.5f && int32(Liquid) != Each.WashedBy && Each.Washed.IsValidIndex(Local))
+				if (So > 0.5f && Each.Washed.IsValidIndex(Local) && !(Plain.IsValidIndex(Each.WashedBy) && Plain.IsValidIndex(Liquid) && Plain[Liquid] == Plain[Each.WashedBy]))
 				{
-					// (it lies there again, or still: what is washed off there begins anew)
+					// (it lies there again, or still: what is washed off there begins anew. The liquid that washes goes on over its own.)
 					Each.Washed[Local] = 0.f;
 				}
 				if (So > Each.Wet[Local])
@@ -5319,10 +5337,12 @@ void USomaFluidComponent::Washes(double Now)
 		// (What runs down over them may be sticky itself. Glue that comes down on somebody leaves them so. Or all it leaves is its film.)
 		const bool bItSticks = Liquids.IsValidIndex(With) && Liquids[With].Behaviour.Sticks > 0.f, bFilmAlone = bItSticks && !By.bLeavesSticky;
 		const float Sticky = bFilmAlone ? 0.f : LeavesSticky(With);
-		TArray<bool, TInlineAllocator<16>> Goes;
+		const TArray<int32, TInlineAllocator<16>> Plain = SomaFluidPlain(Liquids);
+		TArray<bool, TInlineAllocator<16>> Goes, Joins;
 		for (int32 k = 0; k < Liquids.Num(); ++k)
 		{
 			Goes.Add(k != With && By.TakesOff(Liquids[k].Name));
+			Joins.Add(k != With && !Goes[k] && Plain.IsValidIndex(With) && Plain[k] == Plain[With]);
 		}
 		TArray<int32, TInlineAllocator<8>> Its;
 		for (const FSomaFluidSkinned& Each : Is.Skinned)
@@ -5387,7 +5407,7 @@ void USomaFluidComponent::Washes(double Now)
 				Each.Tack.SetNumZeroed(Num);
 			}
 			std::atomic<bool> bMore{ false };
-			SomaFluidInRuns(TEXT("SomaFluidWash"), Num, [&Each, &At, &By, &Goes, &bMore, &Is, With, Sticky, bFilmAlone](int32, int32 First, int32 End)
+			SomaFluidInRuns(TEXT("SomaFluidWash"), Num, [&Each, &At, &By, &Goes, &Joins, &bMore, &Is, With, Sticky, bFilmAlone](int32, int32 First, int32 End)
 			{
 				bool bAny = false;
 				for (int32 v = First; v < End; ++v)
@@ -5395,7 +5415,9 @@ void USomaFluidComponent::Washes(double Now)
 					float& Gone = Each.Washed[v];
 					const int32 Kind = Each.WetKind[v];
 					const bool bOther = Each.Wet[v] > 0.f && Kind != With;
-					if (bOther ? !Goes.IsValidIndex(Kind) || !Goes[Kind] : Gone >= 1.f)
+					// (What lies there may be the same liquid out of a pool: drops of it, on this place and not on the skin between this and the next. The two run together: what is painted closes there too, and the place stays as they left it.)
+					const bool bJoins = bOther && Joins.IsValidIndex(Kind) && Joins[Kind];
+					if (bOther && !bJoins ? !Goes.IsValidIndex(Kind) || !Goes[Kind] : Gone >= 1.f)
 					{
 						continue;
 					}
@@ -5407,6 +5429,10 @@ void USomaFluidComponent::Washes(double Now)
 					bAny = true;
 					Gone += (1.f - Gone) * Share;
 					Gone = Gone > 0.985f ? 1.f : Gone;
+					if (bJoins)
+					{
+						continue;
+					}
 					// (its film takes nothing of that off)
 					if (!bFilmAlone && Each.Tack.IsValidIndex(v))
 					{
@@ -5650,9 +5676,11 @@ void USomaFluidComponent::DryFilms(float DeltaTime, double Now)
 				SomaFluidUnwet(Each, this, true);
 				continue;
 			}
+			const TArray<int32, TInlineAllocator<16>> Plain = SomaFluidPlain(Liquids);
 			for (int32 k = Each.Kinds.Num() - 1; k >= 0; --k)
 			{
-				if (!bLeft[Each.Kinds[k]])
+				// (what has run together with the same liquid out of a pool is there for as long as that is)
+				if (!Each.Kinds.ContainsByPredicate([&Plain, &bLeft, Its = Each.Kinds[k]](uint8 Kind) { return bLeft[Kind] && (Kind == Its || (Plain.IsValidIndex(Kind) && Plain.IsValidIndex(Its) && Plain[Kind] == Plain[Its])); }))
 				{
 					if (Each.Map.IsValid())
 					{

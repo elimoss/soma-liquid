@@ -2,9 +2,11 @@
 
 #include "CoreMinimal.h"
 #include "Engine/AssetUserData.h"
+#include "Engine/EngineBaseTypes.h"
 
 #include "SomaFilmCopy.generated.h"
 
+class FSomaThickTurns;
 class UMaterialInstanceDynamic;
 class USkinnedAsset;
 class USkinnedMeshComponent;
@@ -56,8 +58,17 @@ public:
 	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Transient, Category = "Soma")
 	TArray<float> DriesIn;
 
+	virtual void BeginDestroy() override;
+
 private:
 	friend class FSomaWetMap;
+
+	/** Where the mesh goes with its bones and has creases, its coat goes by how the bones of the one mesh stand that this is shown on (On, Turns; none: nothing in it goes by bones, and it is shown on as many as are wanted). For the next mesh there is another copy with the same picture and volume. */
+	USomaFilmCopy* Another() const;
+	void Follows(UWorld* World, ELevelTick Kind, float DeltaTime);
+	TSharedPtr<FSomaThickTurns> Turns;
+	TWeakObjectPtr<USkinnedMeshComponent> On;
+	FDelegateHandle EachTick;
 
 	UPROPERTY(Transient)
 	TObjectPtr<const USkinnedAsset> Of;

@@ -1557,13 +1557,16 @@ namespace
 	 * The films of up to four liquids on a skinned mesh, as M_SomaLiquidFilmMap draws them, and on top of them the thick coat that a viscous liquid leaves (ESomaLiquidSurface::Thick, FSomaLiquidLook::CoatThick): an overlay on the mesh whose vertices stand out by as much as the coat
 	 * is thick. A mesh's material has room for one overlay, so films and coat are drawn by this one. "ThickMap" is the volume texture that says how thick the coat is over the mesh's reference pose, "ThickFrom" where that volume begins (xyz) and how wide a voxel is (w), "ThickSize" how large
 	 * it is (all in cm); "Thick0Colour" to "Thick3Colour" are the colours of a thick coat of each of the four, with how much of them shows as the alpha; "Thick0Coat" to "Thick3Coat", how rough it is, how much it throws back, how much of the rim's colour it has at a slant, and whether that
-	 * liquid leaves a thick coat at all. The rest of the numbers are those of M_SomaLiquidFilmMap, and what light does inside the coat goes by the look that is set with USomaLiquidMaterials::ApplyLook. (SomaLiquidThick.ush.)
+	 * liquid leaves a thick coat at all. "ThickCreases" is the table of the mesh's creases (FSomaThickCoatLay::Creases), "ThickCreaseSlots" how many slots it has (0: the mesh has none), and "ThickTurns" how each of the bones that move the mesh has turned since the reference pose. With
+	 * "ThickSides" at 1 it is drawn on the back of the mesh as well, for one whose own material has two sides, and by "ThickNears" nearer to the eye (cm). The rest of the numbers are those of M_SomaLiquidFilmMap, and what light does inside the coat goes by the look that is set with USomaLiquidMaterials::ApplyLook.
+	 * (SomaLiquidThick.ush.)
 	 */
 	bool SomaLiquidLooksThick()
 	{
 		FSomaLiquidLooksGraph Graph = SomaLiquidLooksBegin(TEXT("M_SomaLiquidThick"));
 		UMaterial* Material = Graph.Material;
-		Material->TwoSided = false;
+		// (A mesh that is seen from outside only has no back that is drawn all the same: "ThickSides" is 0 then, and the mask leaves it out.)
+		Material->TwoSided = true;
 		Material->SetShadingModel(MSM_SingleLayerWater);
 		Material->BlendMode = BLEND_Masked;
 		Material->OpacityMaskClipValue = 0.5f;
@@ -1609,16 +1612,70 @@ namespace
 		Number(TEXT("ThickLifts"), 0.04f);
 		UMaterialExpressionPreSkinnedPosition* Rest = Graph.Add<UMaterialExpressionPreSkinnedPosition>();
 		UMaterialExpressionVertexNormalWS* Out = Graph.Add<UMaterialExpressionVertexNormalWS>();
-		UMaterialExpressionCustom* Stands = Code(CMOT_Float3, { TEXT("ThickEdge"), TEXT("ThickRound"), TEXT("ThickLifts") },
+		// Which way each vertex goes: the way that it faces, and at a crease of the mesh the way that all vertices in its place have in common, so that the coat doesn't part there. "ThickCreases" is the table that has these, "ThickCreaseSlots" how many slots it has (0: the mesh has no crease),
+		// and "ThickTurns" says how each bone has turned (FSomaThickCoatLay, SomaThickCreased).
+		const auto Table = [&Graph](const TCHAR* Name)
+		{
+			UMaterialExpressionTextureObjectParameter* Given = Graph.Add<UMaterialExpressionTextureObjectParameter>();
+			Given->ParameterName = Name;
+			Given->Group = TEXT("Drawn");
+			Given->Texture = LoadObject<UTexture>(nullptr, TEXT("/Engine/EngineResources/Black.Black"));
+			Given->AutoSetSampleType();
+			return Given;
+		};
+		UMaterialExpressionCustom* Creased = Code(CMOT_Float4, { TEXT("ThickCreaseSlots") }, TEXT("return SomaThickCreased(Creases, Turns, ThickCreaseSlots, Rest, RestFaces, UV, Alike);"));
+		Reads(Creased, TEXT("Creases"), Table(TEXT("ThickCreases")));
+		Reads(Creased, TEXT("Turns"), Table(TEXT("ThickTurns")));
+		Reads(Creased, TEXT("Rest"), Rest);
+		Reads(Creased, TEXT("RestFaces"), Graph.Add<UMaterialExpressionPreSkinnedNormal>());
+		Reads(Creased, TEXT("UV"), Graph.Add<UMaterialExpressionTextureCoordinate>());
+		FCustomOutput& Alike = Creased->AdditionalOutputs.AddDefaulted_GetRef();
+		Alike.OutputName = TEXT("Alike");
+		Alike.OutputType = CMOT_Float1;
+		Creased->RebuildOutputs();
+		UMaterialExpressionComponentMask* Common = Graph.Add<UMaterialExpressionComponentMask>();
+		Common->Input.Connect(0, Creased);
+		Common->R = Common->G = Common->B = true;
+		UMaterialExpressionTransform* InWorld = Graph.Add<UMaterialExpressionTransform>();
+		InWorld->Input.Connect(0, Common);
+		InWorld->TransformSourceType = TRANSFORMSOURCE_Local;
+		InWorld->TransformType = TRANSFORM_World;
+		UMaterialExpressionCustom* Goes = Code(CMOT_Float4, {}, TEXT("return SomaThickGoes(Out, Parameters.TangentToWorld, Creased, Alike, InWorld);"));
+		Reads(Goes, TEXT("Out"), Out);
+		Reads(Goes, TEXT("InWorld"), InWorld);
+		Reads(Goes, TEXT("Creased"), Creased);
+		Reads(Goes, TEXT("Alike"), Creased, 1);
+		// "ThickSides": whether the mesh is seen from both of its sides (0 or 1; FSomaWetMap says it). The coat is drawn on both sides then, and by "ThickNears" nearer to the eye (cm): by a drop of the
+		// loose liquid that may lie on it. (With 0.3 what lay there one drop deep stood out of a thin coat, and of two such waters only the nearer one is drawn, with the bare cloth behind it.) On a mesh
+		// that is seen from outside only, a coat is nearer by as much of that as it lacks of its thickness there.
+		Number(TEXT("ThickSides"), 0.f);
+		Number(TEXT("ThickNears"), 0.8f);
+		UMaterialExpressionCustom* Stands = Code(CMOT_Float3, { TEXT("ThickEdge"), TEXT("ThickRound"), TEXT("ThickLifts"), TEXT("ThickSides"), TEXT("ThickNears") },
 			TEXT("const float2 Is = SomaThickAt(Volume, VolumeSampler, Rest, From, Size);\n"
-				"return normalize(Out) * (ThickLifts + SomaThickRise(Is.x, Is.y, ThickEdge, ThickRound).x);"));
+				"const float3 ToEye = -GetCameraVectorFromTranslatedWorldPosition(ResolvedView, GetTranslatedWorldPosition(Parameters));\n"
+				"Moved = SomaThickNearerForDrops(Is.y, ThickSides, ThickNears, ToEye, ResolvedView.ViewForward);\n"
+				"return SomaThickStands(Goes, normalize(Out), ThickLifts + SomaThickRise(Is.x, Is.y, ThickEdge, ThickRound).x, ToEye, ThickSides, ThickNears) + ToEye * SomaThickNearer(Is.y, ThickSides, ThickNears);"));
 		Reads(Stands, TEXT("Volume"), Volume);
 		Reads(Stands, TEXT("Rest"), Rest);
 		Reads(Stands, TEXT("From"), From, 5);
 		Reads(Stands, TEXT("Size"), Size);
+		Reads(Stands, TEXT("Goes"), Goes);
 		Reads(Stands, TEXT("Out"), Out);
+		// (By how much it is nearer for the sake of loose drops alone. The mask leaves the coat out where it would be before something else because of that.)
+		FCustomOutput& Moved = Stands->AdditionalOutputs.AddDefaulted_GetRef();
+		Moved.OutputName = TEXT("Moved");
+		Moved.OutputType = CMOT_Float1;
+		Stands->RebuildOutputs();
+		UMaterialExpressionVertexInterpolator* CarriedMoved = Graph.Add<UMaterialExpressionVertexInterpolator>();
+		CarriedMoved->Input.Connect(1, Stands);
 		UMaterialExpressionVertexInterpolator* Carried = Graph.Add<UMaterialExpressionVertexInterpolator>();
 		Carried->Input.Connect(0, Rest);
+		// (By how much that way is another than the one that the vertex faces: a pixel of the coat faces aside by that, too, so that its skin is smooth over the crease.)
+		UMaterialExpressionCustom* Aside = Code(CMOT_Float4, {}, TEXT("return SomaThickAside(Goes, normalize(Out));"));
+		Reads(Aside, TEXT("Goes"), Goes);
+		Reads(Aside, TEXT("Out"), Out);
+		UMaterialExpressionVertexInterpolator* CarriedAside = Graph.Add<UMaterialExpressionVertexInterpolator>();
+		CarriedAside->Input.Connect(0, Aside);
 		UMaterialExpressionCustom* Seen = Code(CMOT_Float4, { TEXT("ThickEdge"), TEXT("ThickRound") }, TEXT("return SomaThickSeen(Volume, VolumeSampler, Rest, From, Size, ThickEdge, ThickRound);"));
 		Reads(Seen, TEXT("Volume"), Volume);
 		Reads(Seen, TEXT("Rest"), Carried);
@@ -1627,8 +1684,10 @@ namespace
 		Graph.Nodes.Add(TEXT("Seen"), Seen);
 		UMaterialExpressionWorldPosition* Near = Graph.Add<UMaterialExpressionWorldPosition>();
 		Near->WorldPositionShaderOffset = WPT_CameraRelative;
-		UMaterialExpressionCustom* Faces = Code(CMOT_Float3, { TEXT("Seen") }, TEXT("return SomaThickFaces(Seen, Out, At, Rest);"));
+		// (On a back the engine turns the normal of its water round by itself. What stands out there does so the other way, so its slopes are given turned round, and so is what a rim faces aside.)
+		UMaterialExpressionCustom* Faces = Code(CMOT_Float3, { TEXT("Seen") }, TEXT("return SomaThickFaces(float4(Seen.xyz * Parameters.TwoSidedSign, Seen.w), Out + Aside.xyz * (lerp(1.0, Parameters.TwoSidedSign, Aside.w) * smoothstep(0.0, 0.4, Seen.w)), At, Rest);"));
 		Reads(Faces, TEXT("Out"), Out);
+		Reads(Faces, TEXT("Aside"), CarriedAside);
 		Reads(Faces, TEXT("At"), Near);
 		Reads(Faces, TEXT("Rest"), Carried);
 		Graph.Nodes.Add(TEXT("Faces"), Faces);
@@ -1700,7 +1759,7 @@ namespace
 		// "ThickThrough": how much of it there is. (All of it is what a limb of nothing but glue would let through, and a coat that lets as much through glows.)
 		Number(TEXT("ThickThrough"), 0.15f);
 		UMaterialExpressionCustom* Lamps = Code(CMOT_Float3, { TEXT("Faces"), TEXT("Takes"), TEXT("Scatters"), TEXT("ScattersOn"), TEXT("ThickThrough") },
-			TEXT("return SomaLiquidLamps(Parameters, normalize(Faces), 12.0, Takes, Scatters, ScattersOn, 0.0) * Its * (Covers * ThickThrough);"));
+			TEXT("return SomaLiquidLamps(Parameters, normalize(Faces) * Parameters.TwoSidedSign, 12.0, Takes, Scatters, ScattersOn, 0.0) * Its * (Covers * ThickThrough);"));
 		Lamps->IncludeFilePaths.Add(TEXT("/Plugin/SomaLiquid/Private/SomaLiquidLamps.ush"));
 		Reads(Lamps, TEXT("Its"), Looks);
 		Reads(Lamps, TEXT("Covers"), Looks, Covers);
@@ -1710,8 +1769,10 @@ namespace
 		Reads(Light, TEXT("Glows"), Looks, Glows);
 		Reads(Light, TEXT("Covers"), Looks, Covers);
 
-		UMaterialExpressionCustom* There = Code(CMOT_Float1, { TEXT("Seen") }, TEXT("return Seen.w > 0.0 || dot(saturate(Map), 1.0) > 0.2 ? 1.0 : 0.0;"));
+		UMaterialExpressionCustom* There = Code(CMOT_Float1, { TEXT("Seen"), TEXT("ThickSides"), TEXT("BehindIt"), TEXT("ToIt") },
+			TEXT("return (Seen.w > 0.0 || dot(saturate(Map), 1.0) > 0.2) && (ThickSides > 0.5 || Parameters.TwoSidedSign > 0.0) && SomaThickIsBefore(ToIt, BehindIt, Moved) ? 1.0 : 0.0;"));
 		Reads(There, TEXT("Map"), Films.Map, 5);
+		Reads(There, TEXT("Moved"), CarriedMoved);
 		UMaterialEditorOnlyData* const Has = Material->GetEditorOnlyData();
 		Has->OpacityMask.Connect(0, There);
 		Has->Normal.Connect(0, Faces);

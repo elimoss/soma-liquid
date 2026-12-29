@@ -2,6 +2,7 @@
 
 #include "Components/SkinnedMeshComponent.h"
 #include "Engine/SkinnedAsset.h"
+#include "Engine/Texture2D.h"
 #include "Engine/TextureRenderTargetVolume.h"
 #include "HAL/IConsoleManager.h"
 #include "Materials/MaterialInstanceDynamic.h"
@@ -49,6 +50,52 @@ FSomaThickCoats::FLays& FSomaThickCoats::OnLays()
 
 namespace
 {
+	/** For each vertex of a level of detail the two bones that move it most. Empty: only the graphics chip knows them. */
+	TArray<FSomaThickCoatMesh::FMoves> SomaThickCoatMovers(const FSkeletalMeshLODRenderData& Has, int32 NumBones)
+	{
+		TArray<FSomaThickCoatMesh::FMoves> Each;
+		const FSkinWeightVertexBuffer* const Skin = Has.GetSkinWeightVertexBuffer();
+		const int32 Num = int32(Has.GetNumVertices());
+		if (!Skin || !Skin->GetNeedsCPUAccess() || int32(Skin->GetNumVertices()) != Num)
+		{
+			return Each;
+		}
+		Each.SetNum(Num);
+		const int32 Influences = int32(Skin->GetMaxBoneInfluences());
+		for (const FSkelMeshRenderSection& Section : Has.RenderSections)
+		{
+			for (int32 v = int32(Section.BaseVertexIndex); v < FMath::Min(int32(Section.BaseVertexIndex + Section.NumVertices), Num); ++v)
+			{
+				uint32 First = 0, Second = 0;
+				FSomaThickCoatMesh::FMoves& Its = Each[v];
+				for (int32 k = 0; k < Influences; ++k)
+				{
+					const uint32 Weight = Skin->GetBoneWeight(uint32(v), uint32(k));
+					const int32 Local = int32(Skin->GetBoneIndex(uint32(v), uint32(k)));
+					if (Weight <= Second || !Section.BoneMap.IsValidIndex(Local) || int32(Section.BoneMap[Local]) >= NumBones)
+					{
+						continue;
+					}
+					const uint16 Bone = uint16(Section.BoneMap[Local]);
+					if (Weight > First)
+					{
+						Its.Second = Its.First;
+						Second = First;
+						Its.First = Bone;
+						First = Weight;
+					}
+					else
+					{
+						Its.Second = Bone;
+						Second = Weight;
+					}
+				}
+				Its.Share = float(First) / float(FMath::Max(First + Second, 1u));
+			}
+		}
+		return Each;
+	}
+
 	/** For each vertex the two bones that move it most, and for each bone which way is down along it in the reference pose. */
 	void SomaThickCoatMoves(const USkinnedMeshComponent& Mesh, int32 Lod, TConstArrayView<int32> VertexOf, FSomaThickCoatMesh& Out)
 	{
@@ -92,46 +139,10 @@ namespace
 			FVector3f& Is = Out.Along[b];
 			Is = Is.Z > 0.4f ? -Is : Is.Z > -0.3f && LeadsDown[b] ? FVector3f::DownVector : Is;
 		}
-		const FSkeletalMeshLODRenderData& Has = Data->LODRenderData[Lod];
-		const FSkinWeightVertexBuffer* const Skin = Has.GetSkinWeightVertexBuffer();
-		const int32 Num = int32(Has.GetNumVertices());
-		if (!Skin || !Skin->GetNeedsCPUAccess() || int32(Skin->GetNumVertices()) != Num)
+		const TArray<FSomaThickCoatMesh::FMoves> Each = SomaThickCoatMovers(Data->LODRenderData[Lod], NumBones);
+		if (Each.IsEmpty())
 		{
 			return;
-		}
-		TArray<FSomaThickCoatMesh::FMoves> Each;
-		Each.SetNum(Num);
-		const int32 Influences = int32(Skin->GetMaxBoneInfluences());
-		for (const FSkelMeshRenderSection& Section : Has.RenderSections)
-		{
-			for (int32 v = int32(Section.BaseVertexIndex); v < FMath::Min(int32(Section.BaseVertexIndex + Section.NumVertices), Num); ++v)
-			{
-				uint32 First = 0, Second = 0;
-				FSomaThickCoatMesh::FMoves& Its = Each[v];
-				for (int32 k = 0; k < Influences; ++k)
-				{
-					const uint32 Weight = Skin->GetBoneWeight(uint32(v), uint32(k));
-					const int32 Local = int32(Skin->GetBoneIndex(uint32(v), uint32(k)));
-					if (Weight <= Second || !Section.BoneMap.IsValidIndex(Local) || int32(Section.BoneMap[Local]) >= NumBones)
-					{
-						continue;
-					}
-					const uint16 Bone = uint16(Section.BoneMap[Local]);
-					if (Weight > First)
-					{
-						Its.Second = Its.First;
-						Second = First;
-						Its.First = Bone;
-						First = Weight;
-					}
-					else
-					{
-						Its.Second = Bone;
-						Second = Weight;
-					}
-				}
-				Its.Share = float(First) / float(FMath::Max(First + Second, 1u));
-			}
 		}
 		const int32 Vertices = Out.Is->Rest.Num();
 		Out.Moves.SetNum(Vertices);
@@ -141,6 +152,171 @@ namespace
 			Out.Moves[v] = Each.IsValidIndex(Own) ? Each[Own] : FSomaThickCoatMesh::FMoves();
 		}
 	}
+}
+
+namespace
+{
+	/**
+	 * What is drawn of each level of detail, as its buffers have it. (A piece that the engine moves as cloth is left out, and so is a level whose vertices only the graphics chip has.) Lod: the one for which the coat asks how the bones stand. bByBones: the mesh goes with its bones; the vertices of one
+	 * that doesn't are told by their own axes how they turn.
+	 */
+	void SomaThickCoatDrawn(const USkinnedMeshComponent& Mesh, int32 Lod, bool bByBones, FSomaThickCoatMesh& Out)
+	{
+		const USkinnedAsset* const Asset = Mesh.GetSkinnedAsset();
+		const FSkeletalMeshRenderData* const Data = Asset ? Asset->GetResourceForRendering() : nullptr;
+		if (!Data || !Data->LODRenderData.IsValidIndex(Lod))
+		{
+			return;
+		}
+		// (A finer level can have bones that this one hasn't, and of those it isn't said how they stand: each goes as the nearest bone above it that is there.)
+		const FReferenceSkeleton& Skeleton = Asset->GetRefSkeleton();
+		const int32 NumBones = Skeleton.GetNum();
+		TArray<uint16> GoesAs;
+		GoesAs.SetNumZeroed(NumBones);
+		for (const FBoneIndexType Bone : Data->LODRenderData[Lod].ActiveBoneIndices)
+		{
+			GoesAs[Bone] = Bone;
+		}
+		for (int32 b = 1; b < NumBones; ++b)
+		{
+			GoesAs[b] = GoesAs[b] == b ? uint16(b) : GoesAs[Skeleton.GetParentIndex(b)];
+		}
+		for (int32 l = 0; l < Data->LODRenderData.Num(); ++l)
+		{
+			const FSkeletalMeshLODRenderData& Has = Data->LODRenderData[l];
+			const FPositionVertexBuffer& At = Has.StaticVertexBuffers.PositionVertexBuffer;
+			const FStaticMeshVertexBuffer& Said = Has.StaticVertexBuffers.StaticMeshVertexBuffer;
+			const FRawStaticIndexBuffer16or32Interface* const Corners = Has.MultiSizeIndexContainer.IsIndexBufferValid() ? Has.MultiSizeIndexContainer.GetIndexBuffer() : nullptr;
+			const int32 Num = int32(At.GetNumVertices());
+			if (!At.GetAllowCPUAccess() || !At.GetVertexData() || !Said.GetAllowCPUAccess() || !Said.GetTangentData() || int32(Said.GetNumVertices()) != Num || !Corners || !Corners->GetNeedsCPUAccess())
+			{
+				continue;
+			}
+			const TArray<FSomaThickCoatMesh::FMoves> Each = bByBones ? SomaThickCoatMovers(Has, NumBones) : TArray<FSomaThickCoatMesh::FMoves>();
+			if (bByBones ? Each.Num() != Num : !Said.GetTexCoordData() || Said.GetNumTexCoords() == 0)
+			{
+				continue;
+			}
+			FSomaThickCoatMesh::FDrawn& Its = Out.Drawn.AddDefaulted_GetRef();
+			Its.At.Reserve(Num);
+			Its.Faces.Reserve(Num);
+			Its.Moves.Reserve(bByBones ? Num : 0);
+			Its.Tangents.Reserve(bByBones ? 0 : Num);
+			Its.UV.Reserve(bByBones ? 0 : Num);
+			Its.Triangles.Reserve(Corners->Num());
+			for (const FSkelMeshRenderSection& Section : Has.RenderSections)
+			{
+				const int32 First = int32(Section.BaseVertexIndex), End = FMath::Min(First + int32(Section.NumVertices), Num), Less = First - Its.At.Num();
+				if (Section.bDisabled || Section.HasClothingData())
+				{
+					continue;
+				}
+				for (int32 v = First; v < End; ++v)
+				{
+					const FVector4f Faces = Said.VertexTangentZ(uint32(v));
+					Its.At.Add(At.VertexPosition(uint32(v)));
+					Its.Faces.Add(FVector3f(Faces).GetSafeNormal());
+					if (bByBones)
+					{
+						Its.Moves.Add({ GoesAs[Each[v].First], GoesAs[Each[v].Second], Each[v].Share });
+					}
+					else
+					{
+						Its.Tangents.Emplace(FVector3f(Said.VertexTangentX(uint32(v))), Faces.W);
+						Its.UV.Add(Said.GetVertexUV(uint32(v), 0));
+					}
+				}
+				for (int32 i = int32(Section.BaseIndex); i + 2 < FMath::Min(int32(Section.BaseIndex + 3 * Section.NumTriangles), Corners->Num()); i += 3)
+				{
+					const int32 A = int32(Corners->Get(i)), B = int32(Corners->Get(i + 1)), C = int32(Corners->Get(i + 2));
+					if (FMath::Min3(A, B, C) >= First && FMath::Max3(A, B, C) < End)
+					{
+						Its.Triangles.Append({ uint32(A - Less), uint32(B - Less), uint32(C - Less) });
+					}
+				}
+			}
+		}
+	}
+
+	/** A table of numbers for a material, four to a place, in rows of so many. */
+	UTexture2D* SomaThickCoatTable(TConstArrayView<FVector4f> Has, int32 Row)
+	{
+		const int32 Rows = FMath::DivideAndRoundUp(Has.Num(), Row);
+		UTexture2D* const Made = UTexture2D::CreateTransient(Row, Rows, PF_A32B32G32R32F);
+		if (!Made || !Made->GetPlatformData() || Made->GetPlatformData()->Mips.Num() == 0)
+		{
+			return nullptr;
+		}
+		Made->SRGB = false;
+		Made->Filter = TF_Nearest;
+		Made->NeverStream = true;
+		FByteBulkData& Bulk = Made->GetPlatformData()->Mips[0].BulkData;
+		if (void* const To = Bulk.Lock(LOCK_READ_WRITE))
+		{
+			FMemory::Memzero(To, SIZE_T(Row) * SIZE_T(Rows) * sizeof(FVector4f));
+			FMemory::Memcpy(To, Has.GetData(), SIZE_T(Has.Num()) * sizeof(FVector4f));
+		}
+		Bulk.Unlock();
+		Made->UpdateResource();
+		return Made;
+	}
+}
+
+FSomaThickTurns::FSomaThickTurns(TConstArrayView<int32> InBones, int32 InLod)
+	: Bones(InBones)
+	, Lod(InLod)
+{
+	Rows.Init(FVector4f(0.f, 0.f, 0.f, 0.f), 3 * Bones.Num());
+	for (int32 r = 0; r < Rows.Num(); ++r)
+	{
+		Rows[r][r % 3] = 1.f;
+	}
+	Table.Reset(SomaThickCoatTable(Rows, 3));
+}
+
+void FSomaThickTurns::Follows(TConstArrayView<FMatrix44f> Goes)
+{
+	TArray<FVector4f> Now;
+	Now.Reserve(Rows.Num());
+	for (const int32 Bone : Bones)
+	{
+		const FMatrix44f& M = Goes.IsValidIndex(Bone) ? Goes[Bone] : FMatrix44f::Identity;
+		for (int32 r = 0; r < 3; ++r)
+		{
+			Now.Emplace(M.M[r][0], M.M[r][1], M.M[r][2], 0.f);
+		}
+	}
+	if (!Table.IsValid() || Now == Rows)
+	{
+		return;
+	}
+	Rows = Now;
+	// (the texture is brought up to date on the drawing thread, and what it is brought up to date from stays until then)
+	struct FHands
+	{
+		FUpdateTextureRegion2D Region;
+		TArray<FVector4f> Has;
+	};
+	FHands* const Hands = new FHands{ FUpdateTextureRegion2D(0, 0, 0, 0, 3, uint32(Bones.Num())), MoveTemp(Now) };
+	Table->UpdateTextureRegions(0, 1, &Hands->Region, 3 * sizeof(FVector4f), sizeof(FVector4f), reinterpret_cast<uint8*>(Hands->Has.GetData()), [Hands](uint8*, const FUpdateTextureRegion2D*) { delete Hands; });
+}
+
+void FSomaThickTurns::Follows(const USkinnedMeshComponent& Mesh)
+{
+	const USkinnedMeshComponent* const Leads = Mesh.LeaderPoseComponent.Get();
+	const uint32 Moved = (Leads ? *Leads : Mesh).GetBoneTransformRevisionNumber();
+	if (Moved != MovedAt)
+	{
+		MovedAt = Moved;
+		TArray<FMatrix44f> Goes;
+		Mesh.GetCurrentRefToLocalMatrices(Goes, Lod);
+		Follows(Goes);
+	}
+}
+
+void FSomaThickTurns::Dresses(UMaterialInstanceDynamic& Is) const
+{
+	Is.SetTextureParameterValue(TEXT("ThickTurns"), Table.Get());
 }
 
 /** Asks for the pipelines of the coat's material for the vertex factories that this mesh is drawn with. */
@@ -186,7 +362,7 @@ TArray<FSomaThickCoat::FKept>& FSomaThickCoat::Kept()
 	return All;
 }
 
-FSomaThickCoat::FSomaThickCoat(const USkinnedMeshComponent& Mesh, int32 Lod, TConstArrayView<int32> VertexOf, const TSharedRef<const FSomaWetMapMesh, ESPMode::ThreadSafe>& Read, const TSharedRef<const FSomaWetMapGpu, ESPMode::ThreadSafe>& Film)
+FSomaThickCoat::FSomaThickCoat(const USkinnedMeshComponent& Mesh, int32 Lod, TConstArrayView<int32> VertexOf, const TSharedRef<const FSomaWetMapMesh, ESPMode::ThreadSafe>& Read, const TSharedRef<const FSomaWetMapGpu, ESPMode::ThreadSafe>& Film, bool bByBones)
 	: LodOf(Lod)
 	, Name(Mesh.GetPathName())
 {
@@ -194,6 +370,7 @@ FSomaThickCoat::FSomaThickCoat(const USkinnedMeshComponent& Mesh, int32 Lod, TCo
 	FSomaThickCoatMesh Of;
 	Of.Is = Read;
 	SomaThickCoatMoves(Mesh, Lod, VertexOf, Of);
+	SomaThickCoatDrawn(Mesh, Lod, bByBones, Of);
 	if (FSomaThickCoats::OnLays().IsBound())
 	{
 		Of.May.Init(1.f, Read->Rest.Num());
@@ -259,8 +436,8 @@ bool FSomaThickCoat::IsLaid()
 		Lay = Laying.GetResult();
 		Laying = UE::Tasks::TTask<FLaid>();
 		UE_CLOG(!Lay.IsValid(), LogSomaLiquid, Log, TEXT("%s: it can have no thick coat"), *Name);
-		UE_CLOG(Lay.IsValid(), LogSomaLiquid, Log, TEXT("%s: a thick coat for it: %d cells %.2f cm apart, %d runs, %d voxels of %.2f cm in a volume of %d by %d by %d, %d bones, laid out in %.2f s"), *Name, Lay->At.Num(), Lay->Apart, Lay->Runs.Num(), Lay->Voxels.Num(),
-			Lay->Wide, Lay->Across.X, Lay->Across.Y, Lay->Across.Z, Lay->Bones.Num(), Lay->Took);
+		UE_CLOG(Lay.IsValid(), LogSomaLiquid, Log, TEXT("%s: a thick coat for it: %d cells %.2f cm apart, %d runs, %d voxels of %.2f cm in a volume of %d by %d by %d, %d bones, %d places at creases of the mesh, laid out in %.2f s"), *Name, Lay->At.Num(), Lay->Apart, Lay->Runs.Num(),
+			Lay->Voxels.Num(), Lay->Wide, Lay->Across.X, Lay->Across.Y, Lay->Across.Z, Lay->Bones.Num(), Lay->NumCreases, Lay->Took);
 	}
 	return Lay.IsValid();
 }
@@ -271,6 +448,11 @@ bool FSomaThickCoat::IsReady()
 	{
 		Volume.Reset(MakeVolume(GetTransientPackage(), Lay->Across));
 		Gpu = MakeShared<FSomaThickCoatGpu, ESPMode::ThreadSafe>(Lay.ToSharedRef());
+		if (Lay->NumCreases > 0)
+		{
+			Creases.Reset(SomaThickCoatTable(Lay->Creases, 2 * FSomaThickCoatLay::CreaseRow));
+			Turns = Lay->bCreasesByBones ? MakeShared<FSomaThickTurns>(Lay->Bones, LodOf).ToSharedPtr() : nullptr;
+		}
 		DownsThen.Reset();
 		Stirs();
 		bReady = true;
@@ -285,6 +467,8 @@ void FSomaThickCoat::LetsGo()
 	Gpu.Reset();
 	Volume.Reset();
 	Before.Reset();
+	Creases.Reset();
+	Turns.Reset();
 }
 
 void FSomaThickCoat::Dresses(UMaterialInstanceDynamic& Is) const
@@ -297,6 +481,16 @@ void FSomaThickCoat::Dresses(UMaterialInstanceDynamic& Is) const
 	Is.SetTextureParameterValue(TEXT("ThickMap"), Volume.Get());
 	Is.SetVectorParameterValue(TEXT("ThickFrom"), FLinearColor(From.X, From.Y, From.Z, Lay->Wide));
 	Is.SetVectorParameterValue(TEXT("ThickSize"), FLinearColor(Size.X, Size.Y, Size.Z, 0.f));
+	if (Creases.IsValid())
+	{
+		Is.SetTextureParameterValue(TEXT("ThickCreases"), Creases.Get());
+		// (Below 0: a vertex is looked for by where it is in the texture space as well.)
+		Is.SetScalarParameterValue(TEXT("ThickCreaseSlots"), Lay->bCreasesByBones ? float(Lay->CreaseSlots()) : -float(Lay->CreaseSlots()));
+	}
+	if (Turns.IsValid())
+	{
+		Turns->Dresses(Is);
+	}
 }
 
 void FSomaThickCoat::Steps(const USkinnedMeshComponent& Mesh, TFunction<FRHITexture*()>&& Film, const FVector4f& Thick, float Runs, float Rests, float DeltaTime)
@@ -321,6 +515,10 @@ void FSomaThickCoat::Steps(const USkinnedMeshComponent& Mesh, TFunction<FRHIText
 	// the bone's matrix both are found for the reference pose.
 	TArray<FMatrix44f> Goes;
 	Mesh.GetCurrentRefToLocalMatrices(Goes, LodOf);
+	if (Turns.IsValid())
+	{
+		Turns->Follows(Goes);
+	}
 	const FMatrix InWorld = Mesh.GetComponentTransform().ToMatrixWithScale();
 	const FVector3f Down(float(-InWorld.M[0][2]), float(-InWorld.M[1][2]), float(-InWorld.M[2][2]));
 	const float Deep = Pool.IsSet() ? float(Pool.GetValue() - InWorld.M[3][2]) : 0.f;

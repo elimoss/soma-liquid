@@ -74,7 +74,9 @@ enum class ESomaLiquidSurface : uint8
 	Within,
 	/**
 	 * Experimental. The films of up to four liquids on a mesh, as FilmMap draws them, and on top of them the thick coat that a viscous liquid leaves (M_SomaLiquidThick; FSomaLiquidLook::CoatThick): "ThickMap", a volume texture with the thickness of the coat (red, cm) over the mesh's
-	 * reference pose, "ThickFrom" and "ThickSize", where that volume begins and how large it is (cm), and "Thick0Colour" to "Thick3Coat", how a thick coat of each of the four looks. The plugin draws its own liquids' coats in it. Not one to give a liquid.
+	 * reference pose, "ThickFrom" and "ThickSize", where that volume begins and how large it is (cm), and "Thick0Colour" to "Thick3Coat", how a thick coat of each of the four looks. "ThickCreases" is a table of the places at hard edges of the mesh, with the direction in which the coat
+	 * stands out there, "ThickCreaseSlots" the size of that table (0: the mesh has no hard edges), and "ThickTurns" how each bone has turned since the reference pose. "ThickSides" is 1 for a mesh whose own material is two-sided: the coat is then drawn on both of its sides, and "ThickNears" (cm) nearer to the camera.
+	 * The plugin draws its own liquids' coats in it. Not one to give a liquid.
 	 */
 	Thick,
 };

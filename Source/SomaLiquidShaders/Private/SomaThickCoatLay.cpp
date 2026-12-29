@@ -1,6 +1,7 @@
 #include "SomaThickCoatLay.h"
 
 #include "Async/ParallelFor.h"
+#include "Containers/HashTable.h"
 #include "Hash/xxhash.h"
 #include "HAL/PlatformTime.h"
 #include "Math/RandomStream.h"
@@ -275,6 +276,510 @@ namespace
 		}
 	}
 
+	/** Two vertices in one place face the same way up to a degree (the cosine): so a crease parts by a fiftieth of the coat's thickness at the most before it is one. */
+	constexpr float SomaThickAlike = 0.99985f;
+	/** A way out of the mesh is of use to a triangle as long as the triangle faces it at all: to 83 degrees (the cosine). */
+	constexpr float SomaThickFacesIt = 0.12f;
+	/** How many entries of the table one place may have: more than that would be more than are looked through. */
+	constexpr int32 SomaThickEntriesMost = 16;
+
+	/** A corner of a triangle, as the place sees it that it lies in. */
+	struct FSomaThickCorner
+	{
+		int32 Vertex;
+		/** The places of the triangle's other two corners: the next one round it, and the one before this. */
+		int32 Next;
+		int32 Before;
+		/** Which way the triangle faces (0: it has no area), which way it lies from here, and how wide it is here (radians). */
+		FVector3f Faces;
+		FVector3f Lies;
+		float Angle;
+	};
+
+	/** Which vertices lie in one place: for each of them the first one that does. */
+	TArray<int32> SomaThickPlaces(TConstArrayView<FVector3f> At)
+	{
+		// (What is no further apart than a twentieth of a millimetre is one place. The cubes that places are found by are four times as wide.)
+		constexpr float Same = 0.005f, Cube = 0.02f;
+		const int32 Num = At.Num();
+		const auto CubeOf = [](const FVector3f& P) { return FIntVector(FMath::FloorToInt32(P.X / Cube), FMath::FloorToInt32(P.Y / Cube), FMath::FloorToInt32(P.Z / Cube)); };
+		FHashTable Found(FMath::RoundUpToPowerOfTwo(uint32(FMath::Max(Num, 16))), uint32(Num));
+		TArray<int32> Out;
+		Out.Init(INDEX_NONE, Num);
+		for (int32 v = 0; v < Num; ++v)
+		{
+			const FIntVector A = CubeOf(At[v] - FVector3f(Same)), B = CubeOf(At[v] + FVector3f(Same)), Own = CubeOf(At[v]);
+			int32& First = Out[v];
+			for (int32 z = A.Z; z <= B.Z && First == INDEX_NONE; ++z)
+			{
+				for (int32 y = A.Y; y <= B.Y && First == INDEX_NONE; ++y)
+				{
+					for (int32 x = A.X; x <= B.X && First == INDEX_NONE; ++x)
+					{
+						for (uint32 i = Found.First(Murmur32({ uint32(x), uint32(y), uint32(z) })); Found.IsValid(i) && First == INDEX_NONE; i = Found.Next(i))
+						{
+							First = FVector3f::DistSquared(At[int32(i)], At[v]) <= Same * Same ? int32(i) : INDEX_NONE;
+						}
+					}
+				}
+			}
+			if (First == INDEX_NONE)
+			{
+				First = v;
+				Found.Add(Murmur32({ uint32(Own.X), uint32(Own.Y), uint32(Own.Z) }), uint32(v));
+			}
+		}
+		return Out;
+	}
+
+	/**
+	 * Sorts the corners of one place into fans: what hangs together there, by triangles that share an edge and by vertices that have several triangles. Each fan is a piece of surface of its own, and only within one can a coat part. Out: for each corner the number of its fan. How many there are.
+	 */
+	int32 SomaThickFans(TConstArrayView<FSomaThickCorner> Here, TArray<int32, TInlineAllocator<32>>& Out)
+	{
+		const int32 Num = Here.Num();
+		Out.SetNumUninitialized(Num);
+		for (int32 i = 0; i < Num; ++i)
+		{
+			Out[i] = i;
+		}
+		const auto Joins = [&Out](int32 A, int32 B)
+		{
+			for (const int32 To = Out[A], Was = Out[B]; int32& Each : Out)
+			{
+				Each = Each == Was ? To : Each;
+			}
+		};
+		// An edge that leads away from here on one triangle leads back on the next. Where more than two share an edge, as where the two sides of a sheet without a thickness lie in one place, each goes on in the one that faces most nearly as it does.
+		struct FPair
+		{
+			int32 A;
+			int32 B;
+			float Alike;
+		};
+		TArray<FPair, TInlineAllocator<64>> Pairs;
+		for (int32 i = 0; i < Num; ++i)
+		{
+			for (int32 j = 0; j < Num; ++j)
+			{
+				if (i < j && Here[i].Vertex == Here[j].Vertex)
+				{
+					Joins(i, j);
+				}
+				if (i != j && Here[i].Next == Here[j].Before)
+				{
+					Pairs.Add({ i, j, Here[i].Faces | Here[j].Faces });
+				}
+			}
+		}
+		Pairs.StableSort([](const FPair& X, const FPair& Y) { return X.Alike > Y.Alike; });
+		TArray<bool, TInlineAllocator<32>> Away, Back;
+		Away.SetNumZeroed(Num);
+		Back.SetNumZeroed(Num);
+		for (const FPair& Each : Pairs)
+		{
+			if (!Away[Each.A] && !Back[Each.B])
+			{
+				Away[Each.A] = Back[Each.B] = true;
+				Joins(Each.A, Each.B);
+			}
+		}
+		// (Some meshes have triangles beside each other that go round in opposite ways.)
+		for (int32 i = 0; i < Num; ++i)
+		{
+			for (int32 j = i + 1; j < Num; ++j)
+			{
+				if (Here[i].Next == Here[j].Next && !Away[i] && !Away[j])
+				{
+					Away[i] = Away[j] = true;
+					Joins(i, j);
+				}
+				if (Here[i].Before == Here[j].Before && !Back[i] && !Back[j])
+				{
+					Back[i] = Back[j] = true;
+					Joins(i, j);
+				}
+			}
+		}
+		int32 Fans = 0;
+		TArray<int32, TInlineAllocator<32>> Known;
+		for (int32& Each : Out)
+		{
+			const int32 Was = Known.Find(Each);
+			Each = Was != INDEX_NONE ? Was : Known.Add(Each);
+			Fans = Known.Num();
+		}
+		return Fans;
+	}
+
+	/** How near the triangle of a fan that faces a way least is to it (the cosine). */
+	float SomaThickLeast(TConstArrayView<FSomaThickCorner> Fan, const FVector3f& Way)
+	{
+		float Is = 1.f;
+		for (const FSomaThickCorner& Each : Fan)
+		{
+			Is = Each.Faces.IsZero() ? Is : FMath::Min(Is, Each.Faces | Way);
+		}
+		return Is;
+	}
+
+	/**
+	 * The way out for a fan in which the ways that its vertices face don't do: the one that the triangle which faces it least still faces the most. At the rim of something thin, where two sides face away from each other, many are alike in that, and of those it is the one that leads away from the
+	 * triangles. Found by going from a few ways step by step to better ones.
+	 */
+	FVector3f SomaThickWayOut(TConstArrayView<FSomaThickCorner> Fan, const FVector3f& Mean)
+	{
+		FVector3f Off = FVector3f::ZeroVector, All = FVector3f::ZeroVector;
+		float Angles = 0.f;
+		for (const FSomaThickCorner& Each : Fan)
+		{
+			Off -= Each.Lies * Each.Angle;
+			All += Each.Faces * Each.Angle;
+			Angles += Each.Angle;
+		}
+		Off *= 0.25f / FMath::Max(Angles, 1.e-4f);
+		FVector3f Best = Mean;
+		float Worth = -MAX_flt;
+		for (const FVector3f& From : { Off, All, Mean })
+		{
+			FVector3f Way = From.GetSafeNormal(1.e-6f);
+			for (int32 k = 0; k < 40 && !Way.IsZero(); ++k)
+			{
+				const float Least = SomaThickLeast(Fan, Way), Is = Least + (Off | Way);
+				if (Is > Worth)
+				{
+					Worth = Is;
+					Best = Way;
+				}
+				// (toward those that face it least, the fewer of them the later it is)
+				const float Sharp = k < 10 ? 4.f : k < 20 ? 12.f : k < 30 ? 36.f : 100.f, Step = k < 10 ? 1.2f : k < 20 ? 0.5f : k < 30 ? 0.2f : 0.08f;
+				FVector3f To = FVector3f::ZeroVector;
+				float Sum = 0.f;
+				for (const FSomaThickCorner& Each : Fan)
+				{
+					const float Counts = Each.Faces.IsZero() ? 0.f : FMath::Exp(-Sharp * ((Each.Faces | Way) - Least));
+					To += Each.Faces * Counts;
+					Sum += Counts;
+				}
+				To = To / FMath::Max(Sum, 1.e-6f) + Off;
+				Way = (Way + (To - Way * (To | Way)) * Step).GetSafeNormal(1.e-6f);
+			}
+		}
+		return Best;
+	}
+
+	/** The corners of a mesh's triangles, sorted by the place that they lie in. */
+	struct FSomaThickCorners
+	{
+		/** For each vertex the first one that lies in its place, which stands for the place. */
+		TArray<int32> PlaceOf;
+		/** For each vertex where the corners of its place begin in All, and one more for where the last ones end. Only a vertex that stands for a place has any, and only if the coat could part there. */
+		TArray<int32> First;
+		TArray<FSomaThickCorner> All;
+
+		TConstArrayView<FSomaThickCorner> At(int32 Place) const
+		{
+			return MakeArrayView(All).Slice(First[Place], First[Place + 1] - First[Place]);
+		}
+	};
+
+	/**
+	 * The corners round those places of a mesh where the coat could part: where vertices face different ways. On what bones move that is all, for what is skin has the ways that its maker gave it. On a cloth, whose sides lie close together, also those where a vertex faces into one of its triangles: the
+	 * coat would sink through the cloth there.
+	 */
+	FSomaThickCorners SomaThickCornersOf(const FSomaThickCoatMesh::FDrawn& Drawn, bool bByBones)
+	{
+		const int32 Vertices = Drawn.At.Num(), Triangles = Drawn.Triangles.Num() / 3;
+		FSomaThickCorners Out;
+		Out.PlaceOf = SomaThickPlaces(Drawn.At);
+		const auto PlaceOf = [&Out](uint32 v) { return Out.PlaceOf[int32(v)]; };
+		TArray<bool> Sees;
+		Sees.SetNumZeroed(Vertices);
+		for (int32 v = 0; v < Vertices; ++v)
+		{
+			Sees[PlaceOf(v)] |= (Drawn.Faces[v] | Drawn.Faces[PlaceOf(v)]) <= SomaThickAlike;
+		}
+		TArray<FVector3f> Sides;
+		Sides.SetNumZeroed(Triangles);
+		for (int32 t = 0; t < Triangles; ++t)
+		{
+			const uint32* const C = &Drawn.Triangles[3 * t];
+			Sides[t] = ((Drawn.At[C[2]] - Drawn.At[C[0]]) ^ (Drawn.At[C[1]] - Drawn.At[C[0]])).GetSafeNormal(1.e-10f);
+			for (int32 k = 0; !bByBones && k < 3 && !Sides[t].IsZero(); ++k)
+			{
+				Sees[PlaceOf(C[k])] |= (Drawn.Faces[C[k]] | Sides[t]) < SomaThickFacesIt;
+			}
+		}
+		// Do(the triangle, which of its corners) for each corner at such a place. (A triangle with two corners in one place is only a line, and belongs to no surface.)
+		const auto Each = [&](auto&& Do)
+		{
+			for (int32 t = 0; t < Triangles; ++t)
+			{
+				const uint32* const C = &Drawn.Triangles[3 * t];
+				const bool bWhole = PlaceOf(C[0]) != PlaceOf(C[1]) && PlaceOf(C[1]) != PlaceOf(C[2]) && PlaceOf(C[2]) != PlaceOf(C[0]);
+				for (int32 k = 0; bWhole && k < 3; ++k)
+				{
+					if (Sees[PlaceOf(C[k])])
+					{
+						Do(t, k);
+					}
+				}
+			}
+		};
+		Out.First.SetNumZeroed(Vertices + 1);
+		Each([&](int32 t, int32 k) { ++Out.First[PlaceOf(Drawn.Triangles[3 * t + k]) + 1]; });
+		for (int32 v = 0; v < Vertices; ++v)
+		{
+			Out.First[v + 1] += Out.First[v];
+		}
+		Out.All.SetNumUninitialized(Out.First.Last());
+		TArray<int32> Next = Out.First;
+		Each([&](int32 t, int32 k)
+		{
+			const uint32 v = Drawn.Triangles[3 * t + k], Then = Drawn.Triangles[3 * t + (k + 1) % 3], Before = Drawn.Triangles[3 * t + (k + 2) % 3];
+			const FVector3f A = (Drawn.At[Then] - Drawn.At[v]).GetSafeNormal(1.e-10f), B = (Drawn.At[Before] - Drawn.At[v]).GetSafeNormal(1.e-10f);
+			Out.All[Next[PlaceOf(v)]++] = { int32(v), PlaceOf(Then), PlaceOf(Before), Sides[t], (A + B).GetSafeNormal(1.e-6f, A), FMath::Acos(FMath::Clamp(A | B, -1.f, 1.f)) };
+		});
+		return Out;
+	}
+
+	/** One piece of surface at a place (SomaThickFans), and which way the coat goes there. */
+	struct FSomaThickFan
+	{
+		TArray<FSomaThickCorner, TInlineAllocator<32>> Corners;
+		TArray<int32, TInlineAllocator<16>> Vertices;
+		/** The ways that its vertices face, those that are alike once. */
+		TArray<FVector3f, TInlineAllocator<8>> Ways;
+		/** The way that they have in common, and whether it is the mean of theirs. */
+		FVector3f Way = FVector3f::ZeroVector;
+		bool bMean = false;
+
+		/** Of the corners Here at a place those of one fan, by what SomaThickFans has said about each. */
+		FSomaThickFan(const FSomaThickCoatMesh::FDrawn& Drawn, TConstArrayView<FSomaThickCorner> Here, TConstArrayView<int32> FanOf, int32 Fan)
+		{
+			for (int32 i = 0; i < Here.Num(); ++i)
+			{
+				if (FanOf[i] == Fan)
+				{
+					const FVector3f& Its = Drawn.Faces[Here[i].Vertex];
+					Corners.Add(Here[i]);
+					Vertices.AddUnique(Here[i].Vertex);
+					if (!Ways.ContainsByPredicate([&Its](const FVector3f& Each) { return (Each | Its) > SomaThickAlike; }))
+					{
+						Ways.Add(Its);
+						Way += Its;
+					}
+				}
+			}
+			// (The mean of the ways that its vertices face does if all its triangles face it.)
+			Way = Way.GetSafeNormal(1.e-3f);
+			bMean = SomaThickLeast(Corners, Way) > SomaThickFacesIt;
+			Way = bMean ? Way : SomaThickWayOut(Corners, Way);
+			Way = Way.IsZero() ? Ways[0] : Way;
+		}
+
+		/**
+		 * How far the coat stands out along that way for each cm that it does elsewhere. In a hollow the coat of the one side meets that of the other: it is as thick there as on both of them if it stands out by so much more. On a ridge it gets thinner, as a liquid does. Where there is no way that all of its
+		 * triangles face, it stands out the less the more one of them faces away. Rises: how steeply the surface round the place rises along the way (the mean of the sines, below 0 on a ridge).
+		 */
+		float Stands(float Rises) const
+		{
+			if (!bMean)
+			{
+				return FMath::Clamp(1.f + 2.f * SomaThickLeast(Corners, Way), 0.2f, 1.f);
+			}
+			float Nearest = 1.f;
+			for (const FVector3f& Each : Ways)
+			{
+				Nearest = FMath::Min(Nearest, Each | Way);
+			}
+			// (0.64: the mean of a sine.)
+			const float Aslant = FMath::Sqrt(FMath::Max(1.f - FMath::Square(Nearest), 0.01f)), Hollow = FMath::Clamp(Rises / (0.64f * Aslant), 0.f, 1.f);
+			return FMath::Lerp(1.f, 1.f / FMath::Max(Nearest, 0.5f), Hollow);
+		}
+	};
+
+	/** One of a mesh's creases, before it is in the table (FSomaThickCoatLay::Creases). */
+	struct FSomaThickCrease
+	{
+		FVector3f At;
+		FVector3f Way;
+		/** The two W: what turns the way, or which vertex it is for. */
+		FVector2f Told;
+		/** The vertex that it is for (on what bones move, the one whose bones they are), and how many like it have been made one with it. */
+		int32 Vertex;
+		int32 Of;
+		int32 Lod;
+	};
+
+	/** The creases that a fan leaves on what bones move: one way for all of its vertices, in the reference pose. (The bones are those of one of these vertices, and not those of a cell: beside a crease of one piece of a mannequin lies the next piece, which turns otherwise.) */
+	void SomaThickAddByBones(const FSomaThickCoatMesh::FDrawn& Drawn, const FSomaThickFan& Fan, const FVector3f& Way, int32 Lod, TArray<FSomaThickCrease>& Out)
+	{
+		for (const int32 v : Fan.Vertices)
+		{
+			if (!Out.ContainsByPredicate([&](const FSomaThickCrease& Each) { return Each.At == Drawn.At[v] && Each.Way == Way; }))
+			{
+				Out.Add({ Drawn.At[v], Way, FVector2f::ZeroVector, Fan.Vertices[0], 1, Lod });
+			}
+		}
+	}
+
+	/** And those on any other mesh, as a cloth: one for each of its vertices, with the way along the vertex's own three axes, which turn as the cloth does there. */
+	void SomaThickAddByAxes(const FSomaThickCoatMesh::FDrawn& Drawn, const FSomaThickFan& Fan, const FVector3f& Way, int32 Lod, TArray<FSomaThickCrease>& Out)
+	{
+		for (const int32 v : Fan.Vertices)
+		{
+			const FVector3f& N = Drawn.Faces[v];
+			const FVector4f& T = Drawn.Tangents[v];
+			FVector3f X = (FVector3f(T) - N * (FVector3f(T) | N)).GetSafeNormal(1.e-6f), Y;
+			if (X.IsZero())
+			{
+				N.FindBestAxisVectors(X, Y);
+			}
+			Y = (N ^ X) * (T.W < 0.f ? -1.f : 1.f);
+			const FVector3f Its(Way | X, Way | Y, Way | N);
+			const FVector2f Told = FSomaThickCoatLay::CreaseTold(N, Drawn.UV[v]);
+			// (Two of a place that face the same way and are in the same place of the texture, as on both sides of a seam between a left and a right that share one, can't be told apart. They have the mean of the two, and as they mirror each other that is what each of them has.)
+			FSomaThickCrease* const Like = Out.FindByPredicate([&](const FSomaThickCrease& Each) { return Each.At == Drawn.At[v] && Each.Told == Told; });
+			if (Like)
+			{
+				Like->Way = (Like->Way * float(Like->Of) + Its) / float(Like->Of + 1);
+				++Like->Of;
+			}
+			else
+			{
+				Out.Add({ Drawn.At[v], Its, Told, v, 1, Lod });
+			}
+		}
+	}
+
+	/** Puts a mesh's creases into the table. At least three quarters of the slots stay free, so that a place is found within a few, and that there is none is known as soon. False: some place has no slot near enough to where it is looked for. */
+	bool SomaThickFillCreases(TConstArrayView<FSomaThickCrease> All, TArray<FVector4f>& Out)
+	{
+		for (int32 Slots = FMath::Max(int32(FMath::RoundUpToPowerOfTwo(uint32(4 * All.Num()))), FSomaThickCoatLay::CreaseRow); Slots <= (1 << 22); Slots *= 2)
+		{
+			bool bFits = true;
+			Out.Init(FVector4f(0.f, 0.f, 0.f, 0.f), 2 * Slots);
+			for (int32 i = 0; bFits && i < All.Num(); ++i)
+			{
+				const uint32 From = FSomaThickCoatLay::CreaseSlot(All[i].At, All[i].Told.Y);
+				bFits = false;
+				for (int32 k = 0; !bFits && k < FSomaThickCoatLay::CreaseTries; ++k)
+				{
+					FVector4f* const Slot = &Out[2 * int32((From + uint32(k)) & uint32(Slots - 1))];
+					if (Slot[0].W <= 0.f)
+					{
+						Slot[0] = FVector4f(All[i].At, All[i].Told.X);
+						Slot[1] = FVector4f(All[i].Way, All[i].Told.Y);
+						bFits = true;
+					}
+				}
+			}
+			if (bFits)
+			{
+				return true;
+			}
+		}
+		return false;
+	}
+
+	/**
+	 * Lays out the table of a mesh's creases (FSomaThickCoatLay::Creases), of all its levels of detail. The cells round each say whether it is a ridge or lies in a hollow; where there are none there is no coat. Faces: which way each cell does; Least: the least distance between two of them.
+	 * BoneFor: the number that a bone of the mesh has in Lay.Bones.
+	 */
+	void SomaThickLayCreases(const FSomaThickCoatMesh& Mesh, const FSomaThickGrid& Cells, TConstArrayView<FVector3f> Faces, float Least, TFunctionRef<uint32(int32 Bone)> BoneFor, FSomaThickCoatLay& Lay)
+	{
+		const TArray<FVector3f>& Where = Cells.Points();
+		const int32 Num = Lay.Of.Num();
+		TArray<FSomaThickCrease> All, Here;
+		TMultiMap<FVector3f, int32> Had;
+		TArray<int32, TInlineAllocator<32>> FanOf;
+		for (int32 Lod = 0; Lod < Mesh.Drawn.Num(); ++Lod)
+		{
+			const FSomaThickCoatMesh::FDrawn& Drawn = Mesh.Drawn[Lod];
+			const int32 Vertices = Drawn.At.Num();
+			const bool bByBones = Drawn.Moves.Num() == Vertices;
+			if (!bByBones && (Drawn.Tangents.Num() != Vertices || Drawn.UV.Num() != Vertices))
+			{
+				continue;
+			}
+			const FSomaThickCorners Corners = SomaThickCornersOf(Drawn, bByBones);
+			for (int32 p = 0; p < Vertices; ++p)
+			{
+				const TConstArrayView<FSomaThickCorner> Round = Corners.At(p);
+				if (Round.IsEmpty())
+				{
+					continue;
+				}
+				const FVector3f& P = Drawn.At[p];
+				const int32 Fans = SomaThickFans(Round, FanOf);
+				bool bCrease = false, bCoated = false;
+				Here.Reset();
+				for (int32 f = 0; f < Fans; ++f)
+				{
+					const FSomaThickFan Fan(Drawn, Round, FanOf, f);
+					bCrease |= !Fan.bMean || Fan.Ways.Num() > 1;
+					float Rises = 0.f, Beside = 0.f;
+					Cells.Each(P, 4.f * Least, [&](int32 i, float Far)
+					{
+						if (i < Num && ((Faces[i] | Fan.Way) > 0.f || !Fan.bMean))
+						{
+							bCoated = true;
+							if (Far > 0.04f && Far < FMath::Square(2.5f * Least))
+							{
+								Rises += ((Where[i] - P) | Fan.Way) / FMath::Sqrt(Far);
+								Beside += 1.f;
+							}
+						}
+						return true;
+					});
+					const FVector3f Way = Fan.Way * Fan.Stands(Rises / FMath::Max(Beside, 1.f));
+					if (bByBones)
+					{
+						SomaThickAddByBones(Drawn, Fan, Way, Lod, Here);
+					}
+					else
+					{
+						SomaThickAddByAxes(Drawn, Fan, Way, Lod, Here);
+					}
+				}
+				if (!bCrease || !bCoated || Here.Num() > SomaThickEntriesMost)
+				{
+					continue;
+				}
+				// (A level of detail often has the vertices of the one before it, and then it is the same crease.)
+				bool bAny = false;
+				for (FSomaThickCrease& Its : Here)
+				{
+					bool bNew = true;
+					for (auto It = Had.CreateConstKeyIterator(Its.At); It && bNew; ++It)
+					{
+						const FSomaThickCrease& One = All[It.Value()];
+						bNew = One.Lod == Lod || (bByBones ? (One.Way | Its.Way) < 0.5f : One.Told != Its.Told);
+					}
+					if (bNew)
+					{
+						if (bByBones)
+						{
+							const FSomaThickCoatMesh::FMoves& Moves = Drawn.Moves[Its.Vertex];
+							Its.Told = FVector2f(1.f + FMath::Clamp(Moves.Share, 0.f, 1.f), float(BoneFor(Moves.First) + 4096 * BoneFor(Moves.Second)));
+						}
+						Had.Add(Its.At, All.Add(Its));
+						bAny = true;
+					}
+				}
+				Lay.NumCreases += bAny ? 1 : 0;
+				Lay.bCreasesByBones |= bAny && bByBones;
+			}
+		}
+		if (All.IsEmpty() || !SomaThickFillCreases(All, Lay.Creases))
+		{
+			Lay.Creases.Empty();
+			Lay.NumCreases = 0;
+			Lay.bCreasesByBones = false;
+		}
+	}
+
 	/** Do(i) for each of so many, in pieces that a few background threads have between them, so that a game keeps the rest of its threads. Nothing may go by what is written for another. */
 	template <typename FDo>
 	void SomaThickShares(int32 Num, FDo&& Do)
@@ -313,6 +818,15 @@ uint64 FSomaThickCoatLay::KeyOf(const FSomaThickCoatMesh& Mesh, const FSomaWetMa
 	All(Mesh.Moves);
 	All(Mesh.Along);
 	All(Mesh.May);
+	for (const FSomaThickCoatMesh::FDrawn& Each : Mesh.Drawn)
+	{
+		All(Each.At);
+		All(Each.Faces);
+		All(Each.Triangles);
+		All(Each.Moves);
+		All(Each.Tangents);
+		All(Each.UV);
+	}
 	All(Film.Slots());
 	for (const int32 Slot : Film.Slots())
 	{
@@ -326,10 +840,72 @@ uint64 FSomaThickCoatLay::KeyOf(const FSomaThickCoatMesh& Mesh, const FSomaWetMa
 	return Sum.Finalize().Hash;
 }
 
+uint32 FSomaThickCoatLay::CreaseSlot(const FVector3f& Rest, float In)
+{
+	// (By cubes of a sixty-fourth of a centimetre: that is reckoned without rounding wherever it is reckoned. Their sides lie beside zero, for much of a mesh lies on its middle.)
+	const auto Cube = [](float X) { return uint32(FMath::FloorToInt32(X * 64.f + 0.37f)); };
+	uint32 Slot = (Cube(Rest.X) * 73856093u) ^ (Cube(Rest.Y) * 19349663u) ^ (Cube(Rest.Z) * 83492791u) ^ (uint32(FMath::Max(-In, 0.f)) * 2654435761u);
+	Slot = (Slot ^ (Slot >> 15)) * 2246822519u;
+	return Slot ^ (Slot >> 13);
+}
+
+FVector2f FSomaThickCoatLay::CreaseTold(const FVector3f& Faces, const FVector2f& UV)
+{
+	// (Three times 255 steps, and twice 4096: whole numbers up to 2^24 are what a float still has exactly.)
+	const auto Step = [](float X) { return uint32(FMath::Clamp(FMath::RoundToInt32(X * 127.f), -127, 127) + 127); };
+	const auto Part = [](float X) { return uint32(FMath::Clamp(FMath::FloorToInt32(FMath::Frac(X) * 4096.f), 0, 4095)); };
+	return FVector2f(1.f + float(Step(Faces.X) + 255u * Step(Faces.Y) + 65025u * Step(Faces.Z)), -1.f - float(Part(UV.X) + 4096u * Part(UV.Y)));
+}
+
+FVector4f FSomaThickCoatLay::Creased(const FVector3f& Rest, const FVector3f& Facing, const FVector2f& UV, TConstArrayView<FMatrix44f> Turns) const
+{
+	// (How far the way that the vertex faces is from the one that an entry is for, of a place's several in one part of the texture.)
+	const auto FarFrom = [&Facing](float Told)
+	{
+		const uint32 Faces = uint32(Told - 1.f);
+		return (FVector3f(float(Faces % 255u), float(Faces / 255u % 255u), float(Faces / 65025u)) / 127.f - FVector3f(1.f) - Facing).SizeSquared();
+	};
+	int32 Nearest = INDEX_NONE;
+	float Best = -MAX_flt;
+	const float In = bCreasesByBones ? 0.f : CreaseTold(Facing, UV).Y;
+	const uint32 First = CreaseSlot(Rest, In);
+	for (int32 k = 0; k < CreaseTries && CreaseSlots() > 0; ++k)
+	{
+		const int32 Slot = int32((First + uint32(k)) & uint32(CreaseSlots() - 1));
+		const FVector4f &Place = Creases[2 * Slot], &Its = Creases[2 * Slot + 1];
+		if (Place.W <= 0.f)
+		{
+			break;
+		}
+		if ((FVector3f(Place) - Rest).GetAbsMax() < 1.e-4f && (Its.W >= 0.f || Its.W == In))
+		{
+			const float Alike = Its.W < 0.f ? -FarFrom(Place.W) : FVector3f(Its).GetSafeNormal() | Facing;
+			if (Alike > Best)
+			{
+				Best = Alike;
+				Nearest = Slot;
+			}
+		}
+	}
+	if (Nearest == INDEX_NONE)
+	{
+		return FVector4f(0.f, 0.f, 0.f, 0.f);
+	}
+	const FVector4f& Its = Creases[2 * Nearest + 1];
+	const FVector3f Way(Its);
+	if (Its.W < 0.f)
+	{
+		return FVector4f(Way.GetSafeNormal(), -Way.Size());
+	}
+	const int32 Both = int32(Its.W);
+	const FVector3f To = FMath::Lerp(FVector3f(Turns[Both / 4096].TransformVector(Way)), FVector3f(Turns[Both % 4096].TransformVector(Way)), Creases[2 * Nearest].W - 1.f);
+	return FVector4f(To.GetSafeNormal(), Way.Size());
+}
+
 uint64 FSomaThickCoatLay::Takes() const
 {
 	// What is laid out, what each cell and each run has, and the volume with two halves of 16 bits to a voxel.
-	const uint64 Laid = At.NumBytes() + Of.NumBytes() + Next.NumBytes() + TexelsIn.NumBytes() + Voxels.NumBytes() + Runs.NumBytes() + RunCells.NumBytes() + RunsAt.NumBytes() + On.NumBytes();
+	const uint64 Laid = At.NumBytes() + Of.NumBytes() + Next.NumBytes() + TexelsIn.NumBytes() + Voxels.NumBytes() + Runs.NumBytes() + RunCells.NumBytes() + RunsAt.NumBytes() + On.NumBytes() + Creases.NumBytes();
 	return Laid + 20 * uint64(At.Num()) + 16 * uint64(Runs.Num()) + 4 * uint64(Across.X) * uint64(Across.Y) * uint64(Across.Z);
 }
 
@@ -689,6 +1265,7 @@ TSharedPtr<const FSomaThickCoatLay, ESPMode::ThreadSafe> FSomaThickCoatLay::Make
 		const uint32 First = BoneFor(Movers[i].X), Second = BoneFor(Movers[i].Y);
 		Lay.Of[i].Y |= First | (Second << 12);
 	}
+	SomaThickLayCreases(Mesh, Cells, Faces, Least, BoneFor, Lay);
 
 	// A viscous liquid fills the hollows of a body: between the fingers, in creases, where two pieces of a mannequin meet. How much more of it lies in each cell (cm): as much as brings the surface up to the mean of what is round it, in a few rounds. (Not on a garment: how its folds and
 	// layers lie beside each other in the reference pose says nothing about how it is worn.)
