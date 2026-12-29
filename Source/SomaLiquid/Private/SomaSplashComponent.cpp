@@ -109,7 +109,7 @@ void USomaSplashComponent::OnUnregister()
 	Super::OnUnregister();
 }
 
-void USomaSplashComponent::AddThing(USceneComponent* Thing, FVector A, FVector B, float Radius)
+void USomaSplashComponent::AddThing(USceneComponent* Thing, FVector A, FVector B, float Radius, float Highest)
 {
 	if (!Thing || Radius <= 0.f)
 	{
@@ -122,6 +122,7 @@ void USomaSplashComponent::AddThing(USceneComponent* Thing, FVector A, FVector B
 	New.bTold = true;
 	New.Number = ++State->Numbers;
 	New.Shapes.Add({ INDEX_NONE, A, B, double(Radius) });
+	New.Highest = double(Highest);
 	AddTickPrerequisiteComponent(Thing);
 }
 
@@ -332,6 +333,7 @@ void USomaSplashComponent::Follows(FSomaSplashPool& Each, double Dt, bool bAnew)
 			Rod.bKnown = bThere && Rod.Of == Guest.Number && Rod.Radius > 0.0 && !bAnew;
 			Rod.Of = Guest.Number;
 			Rod.Radius = bThere ? Shape.Radius : 0.0;
+			Rod.Highest = Guest.Highest;
 			Rod.WasA = Rod.A;
 			Rod.WasB = Rod.B;
 			Rod.A = Rod.B = FVector(0.0, 0.0, 1.e6);

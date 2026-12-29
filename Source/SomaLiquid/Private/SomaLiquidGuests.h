@@ -25,6 +25,8 @@ struct FSomaLiquidGuest
 	/** Whose shapes these are, for a character: another physics asset or mesh in its place has others. */
 	TWeakObjectPtr<const UObject> Of[2];
 	TArray<FShape> Shapes;
+	/** What it strikes out of a pool goes no higher than about this (cm; 0: as high as it goes; USomaSplashComponent::AddThing). */
+	double Highest = 0.0;
 	bool bTold = false;
 	bool bStays = false;
 	/** Never the same for two of them that the same one knows. */

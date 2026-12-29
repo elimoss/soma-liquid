@@ -80,9 +80,13 @@ public:
 	UPROPERTY(BlueprintAssignable, Category = "Soma")
 	FSomaSplashEvent OnSplash;
 
-	/** Something that it doesn't find by itself splashes too, such as an oar in somebody's hands. It is taken for a rod with round ends, from A to B in the thing's own space, so wide from its middle (cm; A and B the same: a ball). */
+	/**
+	 * Something that it doesn't find by itself splashes too, such as an oar in somebody's hands. It is taken for a rod with round ends, from A to B in the thing's own space, so wide from its middle (cm; A and B the same: a ball).
+	 * What it strikes out goes no higher than about Highest (cm; 0: as high as it goes). Drops leave a pool about as fast as whatever strikes them out: at 5 m/s, somebody who jumps in, they rise 1.3 m, and at 12 m/s, what a
+	 * game shoots out of a pool, 7 m, which is above the ceiling of most rooms. Said again for the same thing it takes the place of what was said before.
+	 */
 	UFUNCTION(BlueprintCallable, Category = "Soma")
-	void AddThing(USceneComponent* Thing, FVector A, FVector B, float Radius);
+	void AddThing(USceneComponent* Thing, FVector A, FVector B, float Radius, float Highest = 0.f);
 
 	UFUNCTION(BlueprintCallable, Category = "Soma")
 	void RemoveThing(USceneComponent* Thing);

@@ -1141,12 +1141,28 @@ void USomaLiquidTryCommandlet::Splashes(FSomaLiquidStage& On)
 	Goes(-60.0, 120.0, 40.0);
 	const double SlipsBy = FMath::Max(Rose, Sank);
 	Splash->Strikes = 1.f;
+	// (and shot out at 12 m/s, as something that lives in there may be: once as high as that throws it, and once no higher than a game says)
+	const auto Shot = [&](float UpTo)
+	{
+		In.Go(4.0);
+		Splash->AddThing(Ball->GetRootComponent(), FVector::ZeroVector, FVector::ZeroVector, 15.f, UpTo);
+		const double Much = Goes(-80.0, 400.0, 1200.0);
+		for (int32 i = 0; i < 75; ++i)
+		{
+			In.Go(1.0 / 60.0);
+			Looks(WaterAt);
+		}
+		return Much;
+	};
+	const double Free = Shot(0.f), FreeHigh = Highest, Kept = Shot(250.f), KeptHigh = Highest;
 	Splash->RemoveThing(Ball->GetRootComponent());
 	Ball->Destroy();
 	In.Go(4.0);
 	// (Thrown up as fast as that something rises 103 cm, and what the ball lifts leaves its top up to a sixth faster than it goes itself.)
 	On.Finds(Leaps > 500.0 && Leaps < 14000.0 && LeapsHigh > 60.0 && LeapsHigh < 150.0 && Slips == 0.0,
 		FString::Printf(TEXT("a ball of 30 cm that bursts out of the water at 4.5 m/s draws %.1f litres after it, up to %.0f cm high, and one that slips out and in at 40 cm/s nothing (%.2f litres)"), 0.001 * Leaps, LeapsHigh, 0.001 * Slips));
+	On.Finds(Free > 500.0 && Kept > 0.4 * Free && FreeHigh > 400.0 && KeptHigh > 120.0 && KeptHigh < 325.0,
+		FString::Printf(TEXT("shot out at 12 m/s it strikes %.1f litres up to %.0f cm high, and told to go no higher than some 250 cm %.1f litres up to %.0f"), 0.001 * Free, FreeHigh, 0.001 * Kept, KeptHigh));
 	On.Finds(SinksBy > 3.0 && SinksBy < 14.0 && RisesBy > 3.0 && RisesBy < 14.0 && SinksRing > 0.3 && RisesRing > 0.3 && SlipsBy < 0.7 * FMath::Min(SinksBy, RisesBy),
 		FString::Printf(TEXT("the surface sinks by %.1f cm beside it as it bursts out and heaps up by %.1f as it dives in, and rings of %.1f and %.1f cm run out to 80 cm from there; where it slips out it moves by %.1f"), SinksBy, RisesBy, SinksRing, RisesRing, SlipsBy));
 

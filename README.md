@@ -234,8 +234,8 @@ The solver buffers occupied up to 44 MB of GPU memory with 15,000 particles. The
 
 | Unreal Engine | Platform | Passed checks |
 |---|---|---|
-| 5.8.4 | Linux | 308 of 308 |
-| 5.9.0 | Linux | 308 of 308 |
+| 5.8.4 | Linux | 309 of 309 |
+| 5.9.0 | Linux | 309 of 309 |
 
 The commandlet `SomaFluidTextbook` compares the solver with analytical solutions and published formulas. Results of 25 December 2026 with Unreal Engine 5.8.4:
 

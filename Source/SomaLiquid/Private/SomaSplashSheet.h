@@ -610,6 +610,8 @@ struct FSomaSplashColumn
 	double Jets = 1.0;
 	/** So much of it comes (1: all of it). Less than all: it reaches less far, and if that isn't enough it is thinner. More: it is wider. */
 	double Keeps = 1.0;
+	/** What comes of it goes no higher than about this (cm; 0: as high as it goes; FSomaSplashes::FRod::Highest). */
+	double Highest = 0.0;
 	bool bBegun = false;
 	FSomaSplashStreams Streams;
 
@@ -658,6 +660,7 @@ struct FSomaSplashColumn
 		}
 		Middle = (Middle * Mine + Other.Middle * Its) / All;
 		Pace = (Pace * Mine + Other.Pace * Its) / All;
+		Highest = Highest > 0.0 && Other.Highest > 0.0 ? FMath::Max(Highest, Other.Highest) : 0.0;
 		UnderAt = FMath::Max(UnderAt, Other.UnderAt);
 		const double Long = 0.5 * Longest.Size();
 		Reaches = Longest * 0.5;
@@ -737,6 +740,8 @@ struct FSomaSplashTail
 	double Gravity = 981.0;
 	/** Only this share of it comes (0 to 1). */
 	double Keeps = 1.0;
+	/** What comes of it goes no higher than about this (cm; 0: as high as it goes; FSomaSplashes::FRod::Highest). */
+	double Highest = 0.0;
 	bool bBegun = false;
 	FSomaSplashStreams Streams;
 
@@ -861,6 +866,8 @@ public:
 		FVector WasA = FVector::ZeroVector;
 		FVector WasB = FVector::ZeroVector;
 		double Radius = 1.0;
+		/** What it throws goes no higher than about this (cm; 0: as high as it goes), and nor does what comes after it, a column or a tail. */
+		double Highest = 0.0;
 		/** Whose it is, for whoever keeps them. */
 		int32 Of = 0;
 		/** It has come from where it was, and wasn't put where it is. */
@@ -923,7 +930,6 @@ public:
 			Cut(Rods, r, From, Dt, Slowest, How, IsIn, Chance, Told);
 		}
 		// No more than there may be: in each frame a share of what is left, so that what comes a moment later finds some as well.
-		const double Fastest = FMath::Sqrt(2.0 * How.Falls * FMath::Max(How.Reaches, 0.0));
 		const FSomaSplashTears Tears(How.Size, How.Falls);
 		const auto Put = [&](const FVector& At, const FVector& Leaves, double Ago, double Share)
 		{
@@ -931,9 +937,7 @@ public:
 			{
 				return;
 			}
-			// (the slow go as they do, and the fast no faster than that has them go)
-			const double Pace = Leaves.Size();
-			const FVector Goes = (Fastest > 0.0 && Pace > 1.0 ? Leaves * (Fastest * FMath::Tanh(Pace / Fastest) / Pace) : Leaves) + Tears.Stirs(At, Clock - Ago, Pace);
+			const FVector Goes = Within(Leaves, How.Reaches, How.Falls) + Tears.Stirs(At, Clock - Ago, Leaves.Size());
 			// (by where it is at the end of the frame: clear of the others, and of whoever goes in)
 			const FVector Is = At + Goes * Ago - FVector(0.0, 0.0, 0.5 * How.Falls * Ago * Ago);
 			if (New.IsNear(Is))
@@ -959,7 +963,7 @@ public:
 		for (FCut& Each : Cuts)
 		{
 			Each.Told.Keeps = Keeps;
-			Each.Sheet.Throw(Each.Told, MakeArrayView(Rods[Each.Rod].Owed), Chance, [&](const FVector& At, const FVector& Goes, double Ago, double Share) { Put(At, Goes, Ago + Each.Until, Share); });
+			Each.Sheet.Throw(Each.Told, MakeArrayView(Rods[Each.Rod].Owed), Chance, [&](const FVector& At, const FVector& Goes, double Ago, double Share) { Put(At, Within(Goes, Rods[Each.Rod].Highest, How.Falls), Ago + Each.Until, Share); });
 		}
 		// (up to so many times as much as is reckoned is in what comes after something: Jets of it. What Strikes adds over that is the crown's alone.)
 		const double After = FMath::Clamp(How.Strikes, 1.0, How.Jets);
@@ -980,7 +984,7 @@ public:
 				Each.Keeps = Holds > 0.0 ? FMath::Min(0.35 * Bucket * Volume / Holds, 1.0) * After * FMath::Min(How.Strikes, 1.0) : 0.0;
 				Each.Streams.Anew(Chance);
 			}
-			Each.Throw(From, Clock, How.Size, How.Least, Chance, Put);
+			Each.Throw(From, Clock, How.Size, How.Least, Chance, [&](const FVector& At, const FVector& Goes, double Ago, double Share) { Put(At, Within(Goes, Each.Highest, How.Falls), Ago, Share); });
 			if (Clock >= Each.Begins + Each.Lasts)
 			{
 				Columns.RemoveAt(c);
@@ -995,7 +999,7 @@ public:
 				Each.Keeps = IsIn(Each.Middle) ? FMath::Min(0.35 * Bucket * Volume * After / FMath::Max(Each.Holds() * How.Strikes, 1.e-3), 1.0) * FMath::Min(How.Strikes, 1.0) : 0.0;
 				Each.Streams.Anew(Chance);
 			}
-			Each.Throw(From, Clock, How.Size, How.Least, Chance, Put);
+			Each.Throw(From, Clock, How.Size, How.Least, Chance, [&](const FVector& At, const FVector& Goes, double Ago, double Share) { Put(At, Within(Goes, Each.Highest, How.Falls), Ago, Share); });
 			if (Clock >= Each.Begins + Each.Lasts || Each.Keeps <= 0.0)
 			{
 				Tails.RemoveAt(t);
@@ -1018,6 +1022,13 @@ public:
 	}
 
 private:
+	/** How something goes that is to go no higher than about so (cm; 0: as high as it goes), and is drawn back so hard (cm/s2): what is slow goes as it does, and what is fast no faster than that has it go. */
+	static FVector Within(const FVector& Leaves, double Highest, double Falls)
+	{
+		const double Pace = Leaves.Size(), Fastest = FMath::Sqrt(2.0 * Falls * FMath::Max(Highest, 0.0));
+		return Fastest > 0.0 && Pace > 1.0 ? Leaves * (Fastest * FMath::Tanh(Pace / Fastest) / Pace) : Leaves;
+	}
+
 	/** How far a place is from a line. */
 	static double Off(const FVector& At, const FVector& A, const FVector& B)
 	{
@@ -1053,6 +1064,7 @@ private:
 			{
 				FSomaSplashTail& Tail = Tails.AddDefaulted_GetRef();
 				Tail.Gravity = How.Falls;
+				Tail.Highest = Rod.Highest;
 				Tail.Set(FMath::Lerp(Rod.A, Rod.WasA, IsLow / (IsLow - WasLow)), FMath::Lerp(Rod.B, Rod.WasB, IsLow / (IsLow - WasLow)), Rod.Radius, Goes, From - Dt * WasLow / (IsLow - WasLow), Rod.Deep, How.Viscosity, How.Least);
 				Told.Pace = FMath::Max(Told.Pace, Goes.Z);
 			}
@@ -1077,6 +1089,7 @@ private:
 				FSomaSplashColumn Hole;
 				Hole.Gravity = How.Falls;
 				Hole.Jets = How.Jets;
+				Hole.Highest = Rod.Highest;
 				Hole.Set(FVector(Rod.A.X, Rod.A.Y, 0.0), FVector(Rod.B.X, Rod.B.Y, 0.0), Rod.Radius, Rod.Struck, From + Dt * WasTop / FMath::Max(WasTop - IsTop, 1.e-6), How.Viscosity);
 				for (int32 c = 0; c < Columns.Num(); ++c)
 				{
