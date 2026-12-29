@@ -839,7 +839,7 @@ bool USomaPoolIceComponent::DrawTile(int32 Which)
 		for (int32 I = FromI; I <= ToI; ++I)
 		{
 			const int32 a = (J - FromJ) * Wide + I - FromI, b = a + Wide, c = a + 1, e = b + 1, i = J * NumX + I;
-			Texture[a] = FVector2D(double(I) * Its.StepX, double(J) * Its.StepY) / 100.0;
+			Texture[a] = Its.PatternAt(I, J);
 			if (I == ToI || J == ToJ)
 			{
 				continue;

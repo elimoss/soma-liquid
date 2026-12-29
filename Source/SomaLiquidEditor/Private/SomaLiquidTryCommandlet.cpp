@@ -22,6 +22,7 @@
 #include "Materials/MaterialParameterCollection.h"
 #include "PhysicsEngine/PhysicsAsset.h"
 #include "PhysicsEngine/SkeletalBodySetup.h"
+#include "ProceduralMeshComponent.h"
 #include "SomaFluidComponent.h"
 #include "SomaFluidPull.h"
 #include "SomaFluidPushes.h"
@@ -615,6 +616,52 @@ namespace SomaLiquidTry
 			}
 		}
 		On.Finds(Reads > 0 && Astray.IsEmpty(), FString::Printf(TEXT("the materials of several liquids drawn as one read %d numbers of a look at their places in the table%s%s"), Reads, Astray.IsEmpty() ? TEXT("") : TEXT("; all but these, make them again (-run=SomaLiquidLooks):"), *Astray));
+	}
+
+	/** A thin film of a dark liquid: it is seen into further, the thinner it is to look, and the patches of its sheen cover as much as they are told to, however thin it is. */
+	void Films(FSomaLiquidStage& On)
+	{
+		const FSomaLiquidLook Oil = USomaLiquids::PresetAsItComes(ESomaLiquidPreset::Oil).Look;
+		const FSomaFilmSheen Shimmers(0.7f);
+		const FSomaLiquidLook Same = USomaLiquids::LookOfFilm(Oil, 0.5f, 0.f, FSomaFilmSheen()), Thin = USomaLiquids::LookOfFilm(Oil, 0.5f, 0.1f, FSomaFilmSheen()), Both = USomaLiquids::LookOfFilm(Oil, 0.5f, 0.1f, Shimmers);
+		On.Finds(Same.PoolSeenIntoShallow == Oil.PoolSeenIntoShallow && Same.PoolCoversShallow == Oil.PoolCoversShallow && FMath::IsNearlyEqual(Thin.PoolSeenIntoShallow, 5.f * Oil.PoolSeenIntoShallow, 0.01f) && Thin.PoolCoversShallow < 0.3f * Oil.PoolCoversShallow,
+			FString::Printf(TEXT("5 mm of oil that are to look like 1 mm are seen into %.1f cm in place of %.1f, and hide %.3f of the floor in place of %.3f"), Thin.PoolSeenIntoShallow, Same.PoolSeenIntoShallow, Thin.PoolCoversShallow, Same.PoolCoversShallow));
+		On.Finds(Both.PoolSeenIntoShallow == Thin.PoolSeenIntoShallow && Both.PoolCoversShallow == Shimmers.Covers && Both.PoolColour == Shimmers.Shade && Both.PoolRimColour == Shimmers.OtherShade && Both.CoatColour == Oil.CoatColour,
+			TEXT("with a sheen its patches cover as much as they were told to, in the two shades, however thin the film looks, and the coat on skin is the oil's own"));
+
+		// A film on a floor is drawn so, and drawn anew when its sheen changes: its patches are in its texture coordinates.
+		AStaticMeshActor* const Floor = On.Block(FVector(600.0, -800.0, 15.0), FVector(200.0, 200.0, 10.0), false);
+		USomaLiquidComponent* const Film = USomaLiquidComponent::Spill(Floor, FVector(600.0, -800.0, 20.0), FRotator::ZeroRotator, FVector2D(60.0, 60.0), ESomaLiquidPreset::Oil);
+		const auto Reads = [Film](float& OutCovers, double& OutApart)
+		{
+			UProceduralMeshComponent* const Drawn = Film ? Film->GetDrawnSurface() : nullptr;
+			const UMaterialInstanceDynamic* const In = Drawn ? Cast<UMaterialInstanceDynamic>(Drawn->GetMaterial(0)) : nullptr;
+			const FProcMeshSection* const Section = Drawn ? Drawn->GetProcMeshSection(0) : nullptr;
+			OutCovers = -1.f;
+			OutApart = Section && Section->ProcVertexBuffer.Num() > 1 ? Section->ProcVertexBuffer[1].UV0.X - Section->ProcVertexBuffer[0].UV0.X : -1.0;
+			return In && In->GetScalarParameterValue(FHashedMaterialParameterInfo(TEXT("PoolCovers")), OutCovers);
+		};
+		float Clear = -1.f, Patched = -1.f, Again = -1.f;
+		double Apart = -1.0, Finer = -1.0, As = -1.0;
+		if (Film)
+		{
+			Film->LooksThick = 0.08f;
+			On.Go(0.2);
+			Reads(Clear, Apart);
+			Film->Sheen = Shimmers;
+			On.Go(0.2);
+			Reads(Patched, Finer);
+			Film->Sheen = FSomaFilmSheen();
+			On.Go(0.2);
+			Reads(Again, As);
+		}
+		On.Finds(Clear >= 0.f && Clear < 0.05f && FMath::IsNearlyEqual(Patched, 0.7f, 0.001f) && Again == Clear && Apart > 0.0 && FMath::IsNearlyEqual(Finer, 2.5 * Apart, 0.01 * Apart) && FMath::IsNearlyEqual(As, Apart, 0.01 * Apart),
+			FString::Printf(TEXT("a film on a floor hides %.3f of it, %.3f once it is to shimmer, with its pattern %.2f times as fine, and %.3f as before without that"), Clear, Patched, Apart > 0.0 ? Finer / Apart : 0.0, Again));
+		if (Film)
+		{
+			Film->DestroyComponent();
+		}
+		Floor->Destroy();
 	}
 
 	/** Water that a pull draws round a place in the air (FSomaFluidPull): held by it, and drawn by it but loose (bHolds). And whether a few quick drops ask for more steps (USomaFluidComponent::MayBeQuick). */
@@ -1224,13 +1271,14 @@ int32 USomaLiquidTryCommandlet::Main(const FString& Params)
 	FSomaLiquidStage::Sets(Params);
 	// (If another plugin of the project puts a class of its own in the place of this one's, that is tried: all of this is to be true of it too.)
 	FSomaLiquidStage On(TEXT("SomaLiquidTryWorld"));
-	if (FString Only; FParse::Value(*Params, TEXT("Only="), Only) && (Only == TEXT("Cold") || Only == TEXT("Splashes") || Only == TEXT("Pulls") || Only == TEXT("Materials") || Only == TEXT("Creases")))
+	if (FString Only; FParse::Value(*Params, TEXT("Only="), Only) && (Only == TEXT("Cold") || Only == TEXT("Splashes") || Only == TEXT("Pulls") || Only == TEXT("Materials") || Only == TEXT("Creases") || Only == TEXT("Films")))
 	{
-		Only == TEXT("Cold") ? Freezes(On) : Only == TEXT("Pulls") ? Pulls(On) : Only == TEXT("Materials") ? Materials(On) : Only == TEXT("Creases") ? Creases(On) : Splashes(On);
+		Only == TEXT("Cold") ? Freezes(On) : Only == TEXT("Pulls") ? Pulls(On) : Only == TEXT("Materials") ? Materials(On) : Only == TEXT("Creases") ? Creases(On) : Only == TEXT("Films") ? Films(On) : Splashes(On);
 		return On.Ends(TEXT("LiquidTry"));
 	}
 
 	Materials(On);
+	Films(On);
 
 	// A litre of water and one of honey, poured on a floor.
 	On.Block(FVector(0.0, 0.0, -25.0), FVector(3000.0, 3000.0, 50.0));

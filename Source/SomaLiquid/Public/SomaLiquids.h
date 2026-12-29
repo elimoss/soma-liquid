@@ -528,6 +528,54 @@ struct SOMALIQUID_API FSomaLiquidLook
 };
 
 /**
+ * Experimental. The shimmer on a thin film of liquid on a floor (USomaLiquidComponent::Sheen): patches in two shades lie on its surface, as on a wet road that oil has dripped on. A film that is thin enough
+ * for the floor to show through it can hardly be told from a dry floor without that, least of all in a dark room. The coat that the film leaves on skin isn't changed by it, nor how slippery it is.
+ */
+USTRUCT(BlueprintType)
+struct SOMALIQUID_API FSomaFilmSheen
+{
+	GENERATED_BODY()
+
+	/** How much of what is under the film the patches cover where they are strongest, 0 to 1. 0: there are none, and the film shimmers as its liquid's look says, but as faintly as so thin a layer of it does (LooksThick). */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Soma", meta = (ClampMin = "0", ClampMax = "1"))
+	float Covers = 0.f;
+
+	/** The patches go from this colour */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Soma")
+	FLinearColor Shade = FLinearColor(0.03f, 0.05f, 0.055f);
+
+	/** to this one and back. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Soma")
+	FLinearColor OtherShade = FLinearColor(0.13f, 0.075f, 0.035f);
+
+	/** So much of all the colours that a film of oil on water has comes on top of those two, 0 to 1. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Soma", meta = (ClampMin = "0", ClampMax = "1"))
+	float Rainbow = 0.03f;
+
+	/**
+	 * So strongly the patches give light of their own, in the same colours, 0 to 1, seen along the floor; and a quarter as strongly straight from above, for a film shines the more, the more slantwise it is seen. 0: they are only seen by the
+	 * light that falls on them. A tenth is enough for a dark room. Three times that looks like a lamp under the film.
+	 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Soma", meta = (ClampMin = "0", ClampMax = "1"))
+	float Glows = 0.1f;
+
+	/** So long the patches are (cm), roughly: some are half as long, and some half as long again. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Soma", meta = (ClampMin = "10", ClampMax = "1000"))
+	float Patches = 60.f;
+
+	FSomaFilmSheen() = default;
+	explicit FSomaFilmSheen(float InCovers) : Covers(InCovers) {}
+
+	/** How many times as fine as it comes the plugin's pattern of ripples and sheen is with patches of that length: what the texture coordinates of the film's mesh, which go by the metre, are to be multiplied by. 1 with no sheen (Covers 0). */
+	double Fineness() const;
+
+	bool operator==(const FSomaFilmSheen& Other) const
+	{
+		return Covers == Other.Covers && Shade == Other.Shade && OtherShade == Other.OtherShade && Rainbow == Other.Rainbow && Glows == Other.Glows && Patches == Other.Patches;
+	}
+};
+
+/**
  * Experimental. A liquid: how it moves and how it looks. What a spout pours, a pool holds and the world's loose
  * liquid is made of (USomaSpoutComponent, USomaLiquidComponent, USomaFluidComponent::AddLiquidOf).
  */
@@ -656,6 +704,14 @@ public:
 	 */
 	UFUNCTION(BlueprintPure, Category = "Soma|Liquid")
 	static FSomaLiquidLook MixLooks(const FSomaLiquidLook& One, const FSomaLiquidLook& Other, float Part);
+
+	/**
+	 * Experimental. The look for a film of a liquid that lies so thick on something (Lies, cm), looks as if it lay LooksThick thick (cm; 0: as thick as it lies) and shimmers so. A film a few millimetres thick takes nearly all of the light
+	 * that a strong liquid such as oil lets through, and looks black. For whoever draws a film with the plugin's material for a pool that barely covers a floor (USomaLiquidMaterials::MakeMaterial, ESomaLiquidSurface::Pool, bShallow).
+	 * USomaLiquidComponent does so by itself (LooksThick, Sheen).
+	 */
+	UFUNCTION(BlueprintPure, Category = "Soma|Liquid")
+	static FSomaLiquidLook LookOfFilm(const FSomaLiquidLook& Look, float Lies, float LooksThick, const FSomaFilmSheen& Sheen);
 
 	/** The thickness (0 to 1) of a liquid that is as hard to shear as this one: what a pool goes by for how it waves and how it slows a wader. */
 	UFUNCTION(BlueprintPure, Category = "Soma|Liquid")

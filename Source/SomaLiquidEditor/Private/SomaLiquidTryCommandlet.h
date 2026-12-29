@@ -18,7 +18,7 @@ struct FSomaOrbStruck;
  * what falls into a deep pool, is shot into it or bursts out of it, what a metal is drawn in, an upright pool of a gel that something comes out of, what cold does to pools and to loose liquid, and what a pull does with
  * liquid that it holds and with liquid that it only draws.
  *
- *   -run=SomaLiquidTry [-Only=Cold, Splashes, Pulls or Materials] (what cold does alone, what is struck out of a pool, or what a pull does, in a minute; or whether the materials read the numbers that they are to, in seconds) [-Set=name=value,name=value] (console variables)
+ *   -run=SomaLiquidTry [-Only=Cold, Splashes, Pulls, Creases, Films or Materials] (what cold does alone, what is struck out of a pool, or what a pull does, in a minute; or whether the materials read the numbers that they are to, in seconds) [-Set=name=value,name=value] (console variables)
  *
  * Each finding is a line in the log (LogSomaLiquidTest), the last line says how many were right, and it ends with 0 if all were. Tools/try.py runs it.
  */

@@ -1003,7 +1003,7 @@ void USomaLiquidComponent::Draw()
 		{
 			for (int32 I = 0; I < NumX; ++I)
 			{
-				Texture[J * NumX + I] = FVector2D(double(I) * StepX / 100.0, double(J) * StepY / 100.0);
+				Texture[J * NumX + I] = PatternAt(I, J);
 				if (I + 1 < NumX && J + 1 < NumY)
 				{
 					// (each face seen from above)
@@ -1083,8 +1083,16 @@ void USomaLiquidComponent::Resolve()
 		++LookStamp;
 		ThickNow = USomaLiquids::ThicknessOf(Now.Behaviour);
 	}
-	const FSomaLiquidLook Shown = ShownLook();
-	const auto Dressed = [this, bChanged, bShallow, &Shown](TObjectPtr<UMaterialInterface>& Slot, UMaterialInterface* Own, ESomaLiquidSurface Kind)
+	// (the sheen lies on its surface alone: what it leaves on skin, and what drips from there, has the liquid's own look)
+	const bool bSheenNew = !(ToldSheen == Sheen);
+	if (bSheenNew && Surface && bSurfaceMade && Sheen.Fineness() != ToldSheen.Fineness())
+	{
+		// (how long its patches are is in its texture coordinates, which are written only as it is made)
+		Surface->ClearAllMeshSections();
+		bSurfaceMade = false;
+	}
+	ToldSheen = Sheen;
+	const auto Dressed = [this, bShallow](TObjectPtr<UMaterialInterface>& Slot, UMaterialInterface* Own, ESomaLiquidSurface Kind, const FSomaLiquidLook& Shown, bool bNew)
 	{
 		if (Own)
 		{
@@ -1094,7 +1102,7 @@ void USomaLiquidComponent::Resolve()
 		UMaterialInstanceDynamic* Mine = Cast<UMaterialInstanceDynamic>(Slot.Get());
 		if (Mine && Mine->Parent == USomaLiquidMaterials::MaterialFor(Kind, Shown))
 		{
-			if (bChanged)
+			if (bNew)
 			{
 				USomaLiquidMaterials::ApplyLook(Mine, Shown, false, bShallow);
 			}
@@ -1105,15 +1113,15 @@ void USomaLiquidComponent::Resolve()
 		}
 	};
 	const UMaterialInterface* SurfaceWas = UsedSurface;
-	Dressed(UsedSurface, Material, ESomaLiquidSurface::Pool);
+	Dressed(UsedSurface, Material, ESomaLiquidSurface::Pool, ShownLook(), bChanged || bSheenNew);
 	if (Surface && bSurfaceMade && UsedSurface && UsedSurface != SurfaceWas)
 	{
 		Surface->SetMaterial(0, UsedSurface);
 	}
-	Dressed(UsedDrop, DropMaterial, ESomaLiquidSurface::Bead);
+	Dressed(UsedDrop, DropMaterial, ESomaLiquidSurface::Bead, Told.Look, bChanged);
 	if (Told.bLeavesFilm)
 	{
-		Dressed(UsedWet, WetMaterial, ESomaLiquidSurface::Film);
+		Dressed(UsedWet, WetMaterial, ESomaLiquidSurface::Film, Told.Look, bChanged);
 		UsedWetOver = WetOverMaterial ? WetOverMaterial.Get() : USomaLiquidMaterials::BaseMaterial(ESomaLiquidSurface::FilmOver);
 	}
 	else
@@ -1125,14 +1133,20 @@ void USomaLiquidComponent::Resolve()
 
 FSomaLiquidLook USomaLiquidComponent::ShownLook() const
 {
-	FSomaLiquidLook Shown = bTold ? Told.Look : GetLiquid().Look;
-	if (bTold)
+	const FSomaLiquidLook Look = bTold ? Told.Look : GetLiquid().Look;
+	return bLies ? USomaLiquids::LookOfFilm(Look, Depth, LooksThick, Sheen) : Look;
+}
+
+FVector2D USomaLiquidComponent::PatternAt(int32 I, int32 J) const
+{
+	const FVector2D At(double(I) * StepX / 100.0, double(J) * StepY / 100.0);
+	if (!bLies)
 	{
-		// (a film that looks thinner than it lies: seen into as much further, and its own colour hides as much of what is under it as so thick a layer of it does)
-		Shown.PoolSeenIntoShallow /= ToldThin;
-		Shown.PoolCoversShallow = 1.f - FMath::Pow(1.f - FMath::Clamp(Shown.PoolCoversShallow, 0.f, 0.999f), ToldThin);
+		return At;
 	}
-	return Shown;
+	// (films that lie side by side, as on the stairs of a flight, begin at different places of the pattern, no further than some metres from 0: a mesh has its texture coordinates in half precision)
+	const int32 Which = FMath::Abs(EdgeShape % 35);
+	return FVector2D(1.13 * double(Which % 7), 1.61 * double(Which % 5)) + At * Sheen.Fineness();
 }
 
 int32 USomaLiquidComponent::LooseKindIn(USomaFluidComponent* Fluid)

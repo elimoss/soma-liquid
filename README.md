@@ -135,6 +135,7 @@ All classes are available in C++ and Blueprint. [AGENTS.md](AGENTS.md) documents
 | `FSomaLiquidBehaviour::Remembers` | 1 s | Relaxation time of the elastic stress |
 | `FSomaLiquidBehaviour::Stretches` | 0 | Maximum extension ratio of an elastic liquid. A value of 0 disables the limit. |
 | `FSomaLiquidLook::CoatThick` | 0 cm | Mean thickness of the coat on a wetted skeletal mesh (experimental). A value of 0 produces a film without thickness. The preset `Glue` uses 1.3 cm. |
+| `USomaLiquidComponent::Sheen` (field `Covers`) | 0 | Maximum opacity, from 0 to 1, of coloured patches on a thin film on a floor (experimental). The patches make a transparent film visible in a dark room. A value of 0 disables the patches. |
 | Console variable `soma.FluidGpu` | 1 | A value of 0 selects the CPU solver. |
 
 The plugin includes eleven liquid presets:
@@ -234,8 +235,8 @@ The solver buffers occupied up to 44 MB of GPU memory with 15,000 particles. The
 
 | Unreal Engine | Platform | Passed checks |
 |---|---|---|
-| 5.8.4 | Linux | 309 of 309 |
-| 5.9.0 | Linux | 309 of 309 |
+| 5.8.4 | Linux | 312 of 312 |
+| 5.9.0 | Linux | 312 of 312 |
 
 The commandlet `SomaFluidTextbook` compares the solver with analytical solutions and published formulas. Results of 25 December 2026 with Unreal Engine 5.8.4:
 

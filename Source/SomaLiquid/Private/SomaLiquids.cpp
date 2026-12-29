@@ -145,6 +145,41 @@ FSomaLiquid USomaLiquids::Between(const FSomaLiquid& One, const FSomaLiquid& Oth
 	return Is;
 }
 
+double FSomaFilmSheen::Fineness() const
+{
+	// (the material's own patches are some 150 cm long: M_SomaLiquidPool)
+	return Covers > 0.f ? 150.0 / FMath::Max(double(Patches), 10.0) : 1.0;
+}
+
+FSomaLiquidLook USomaLiquids::LookOfFilm(const FSomaLiquidLook& Look, float Lies, float LooksThick, const FSomaFilmSheen& Sheen)
+{
+	FSomaLiquidLook Is = Look;
+	if (LooksThick > 0.f)
+	{
+		// (seen into as much further, and its own colour hides as much of what is under it as so thick a layer of it does)
+		const float Thin = FMath::Clamp(LooksThick / FMath::Max(Lies, 0.1f), 0.02f, 1.f);
+		Is.PoolSeenIntoShallow /= Thin;
+		Is.PoolCoversShallow = 1.f - FMath::Pow(1.f - FMath::Clamp(Is.PoolCoversShallow, 0.f, 0.999f), Thin);
+	}
+	if (Sheen.Covers > 0.f)
+	{
+		// (The colours of a film come of its thinness, and lie on it: they don't get fainter with its depth, as its own colour does. All that the layer on top shows is then this sheen, in patches (PoolPatchy). The material mixes two shades and the
+		// colours of the rainbow by SheenOwn, and takes PoolSheenLevel times that: with these two numbers it is the shades, and so much of the rainbow on top.)
+		const float Bright = 1.f + FMath::Clamp(Sheen.Rainbow, 0.f, 1.f);
+		Is.PoolColour = Sheen.Shade;
+		Is.PoolRimColour = Sheen.OtherShade;
+		Is.PoolRimByRides = Is.PoolRimBySlant = 0.f;
+		Is.Iridescence = Is.PoolSheenStraight = Is.PoolSheenSlant = Is.PoolPatchy = 1.f;
+		Is.SheenOwn = 1.f / Bright;
+		Is.PoolSheenLevel = Bright;
+		Is.PoolCovers = Is.PoolCoversShallow = FMath::Clamp(Sheen.Covers, 0.f, 1.f);
+		// (the more slantwise it is seen the more it shines, as a film does. Where nothing stirs it the material has a patch glow with an eighth of that)
+		Is.PoolGlowStraight = 0.25f;
+		Is.PoolGlow = FMath::Clamp(Sheen.Glows, 0.f, 1.f) * Bright / 0.12f;
+	}
+	return Is;
+}
+
 FSomaLiquidLook USomaLiquids::MixLooks(const FSomaLiquidLook& One, const FSomaLiquidLook& Other, float Part)
 {
 	const float By = FMath::Clamp(Part, 0.f, 1.f);

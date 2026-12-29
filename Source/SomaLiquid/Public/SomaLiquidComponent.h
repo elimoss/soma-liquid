@@ -92,7 +92,7 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Soma", meta = (ClampMin = "0", ClampMax = "200"))
 	float EdgeWanders = 0.f;
 
-	/** Which of the outlines so made it has: any number. */
+	/** Which of the outlines so made it has: any number. A film (bLies) also has the patches of its sheen in other places by it, so that several that lie side by side don't all look the same. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Soma")
 	int32 EdgeShape = 0;
 
@@ -102,6 +102,10 @@ public:
 	 */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Soma", meta = (ClampMin = "0"))
 	float LooksThick = 0.f;
+
+	/** Experimental. The shimmer on a film (bLies) that shows some metres away, however thin the film looks. As it comes there is none but that of the liquid's own look. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Soma")
+	FSomaFilmSheen Sheen;
 
 	/** How far apart the points of its surface are (cm). Made larger if the pool would need more than 256 either way. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Soma", meta = (ClampMin = "1", ClampMax = "50"))
@@ -474,8 +478,10 @@ protected:
 	 * with the liquid's look.
 	 */
 	void Resolve();
-	/** The look that its surface is drawn with: a film's, by how thick that is to look. */
+	/** The look that its surface is drawn with: a film's, by how thick that is to look, and with its sheen. */
 	FSomaLiquidLook ShownLook() const;
+	/** Where on the material's pattern of ripples and sheen a point of its surface lies (m): the texture coordinates of it, and of the ice on it. */
+	FVector2D PatternAt(int32 I, int32 J) const;
 	int32 LooseKindIn(USomaFluidComponent* Fluid);
 	/** Preset; Custom while the liquid is a file's, or no more than a thickness, with no material to draw it in. */
 	ESomaLiquidPreset Which() const;
@@ -486,6 +492,7 @@ protected:
 	bool bTold = false;
 	bool bToldShallow = false;
 	float ToldThin = 1.f;
+	FSomaFilmSheen ToldSheen;
 	int32 LookStamp = 0;
 	float ThickNow = 0.f;
 
