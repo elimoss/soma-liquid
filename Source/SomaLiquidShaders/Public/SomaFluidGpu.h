@@ -255,7 +255,7 @@ struct FSomaFluidGpuLiquid
 	 * 65,536 times how much of it has dried up, in 255ths.
 	 */
 	TArray<FVector4f> CarriedOn;
-	/** What it touches: which way that faces (w: how far off), how it goes (w: which solid, as bits), and which part of it. */
+	/** What it touches: which way that faces (w: how far off), how it goes (w: which solid, and how much that bends there: OnAs in SomaFluidCommon.ush, as bits), and which part of it. */
 	TArray<FVector4f> TouchFaces;
 	TArray<FVector4f> TouchGoing;
 	/**
@@ -304,7 +304,8 @@ struct FSomaFluidGpuLeft
 	TArray<double> Pushed;
 	/**
 	 * If it was shaped: what each lies on (which way that faces, w: how far over it), how that goes (w: how much of
-	 * the particle lies so), which solid it is and which part of it; how thick the liquid is there (y).
+	 * the particle lies so), which solid it is (with how much that bends there, as in TouchGoing) and which part of it; how
+	 * thick the liquid is there (y).
 	 */
 	TConstArrayView<FVector4f> Lies;
 	TConstArrayView<FVector4f> LiesGoing;

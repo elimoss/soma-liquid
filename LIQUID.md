@@ -740,7 +740,20 @@ Engine facts that cost time to find (Unreal 5.8, Metal):
   which is what a neck bends by: not the lining of a mouth, nor what lies over the skin. The texels go by the marks and by the feet, so nothing had to be changed in how the maps are painted.
 - **A pool's coat** (`USomaLiquidComponent::BringsUp`): skin that comes up brings a coat
   `min(sqrt(viscosity * max(pace, 5) / 980), CoatsAtMost)` thick, as as many particles as make it up, spread over
-  the disc that skin point stands for. (One particle a point at the most left half the coat behind at 4 mm.)
+  the disc that skin point stands for. (One particle a point at the most left half the coat behind at 4 mm.) The
+  particles lie on the skin from their first step on (`USomaFluidComponent::AddLying`): the skin takes them along as
+  it does what has lain there for a while. Each is assigned to the vertex that it came up on, by the mesh and the vertex's
+  number, and the next step puts it where that vertex is as the frame begins. (Until 2026-12-30 they were put beside
+  the skin, with its velocity. When a character was torn loose out of a pool of glue, the legs went at 6 to 15 m/s for
+  two or three frames, and thousands of particles flew on without them, up to the ceiling. Assigned to the place alone,
+  and not to the vertex, dozens still did: a pool goes by the skin of the frame before, and a foot that is torn loose is 5
+  to 30 cm further on by the time of the step.) Whatever is put on a surface that is not found there gets no more
+  velocity than `SlipsAtMost` (below), so glue falls back into the pool.
+- **A jerk** (`FSomaFluidSolver::SlipsAtMost`): a particle that lies on a solid takes on a change of the solid's
+  velocity by the share `H / (1 + H)`, with `H = 3 * viscosity * dt / depth^2`. The rest is its velocity against the
+  solid from then on, and that is `1500 / (1 + viscosity / 1.4)` cm/s at the most: 15 m/s for water, 5.4 for oil,
+  0.3 for glue, 0.1 for honey. The part of it that leads away from the solid is reduced further, by the same measure:
+  hardly at all for water, by 98 % for glue. So glue stays on a limb that jerks, and water flies off it.
 
 ## What it costs, and what is left to gain
 

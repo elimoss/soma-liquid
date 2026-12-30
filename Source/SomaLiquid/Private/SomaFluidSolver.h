@@ -69,6 +69,14 @@ struct FSomaFluidTouch
 	int32 Element = INDEX_NONE;
 	/** For Element where Solid is none: what is touched has still to be looked for (of a particle that has come back: FSomaFluidSolver::Gives). */
 	static constexpr int32 NotLookedFor = -2;
+	/**
+	 * How much a surface that changes shape bends within reach (two spacings) of here, in 254ths: by how much the mean of the ways it faces there is shorter than one of them. 0: not at all, or nobody knows (a mesh that keeps
+	 * its shape, a rigid thing). On a rod it goes by the square of the spacing over the rod's radius, and is some 0.2 of that: 30 on a shin at a spacing of 4.5 cm, 1 at one of 0.8.
+	 * Where it faces so many ways that they say nothing together (a finger, both sides of a cloth) it is what those bend that are turned here: a cloth is flat then, and a finger isn't.
+	 */
+	uint8 Bends = 0;
+	/** The same as a share of one. */
+	float Bent() const { return float(Bends) / 254.f; }
 	/** Whether there may be another solid here that faces another way: more than one lies within reach, or one whose surface faces more ways than one here. */
 	bool bMore = false;
 };
@@ -288,7 +296,7 @@ public:
 
 	void Reset();
 	/** The next cloud to fill: emptied, its arrays kept. */
-	FCloud& AddCloud();
+	SOMALIQUID_API FCloud& AddCloud();
 	/**
 	 * Sorts every cloud's points into its cells, and the shapes into theirs: called once all are filled, before any is asked. Goes: how far
 	 * a point can have come at once when it is asked for (Nearest: From). Liquid: where those that ask are, if that is known; what is
@@ -311,16 +319,18 @@ public:
 	SOMALIQUID_API float OffShape(const FShape& Shape, const FVector3f& Point, FVector3f& OutFaces) const;
 	/** One that came to a point from another place and on its way went into a box or a hull, or clean through it: how far it is past the face it came in by (less than nothing), and which way that faces. Leaves both as they are where it did not. */
 	void Enters(const FShape& Shape, const FVector3f& From, const FVector3f& Point, float& InOutDistance, FVector3f& InOutFaces) const;
-	/** Calls Fn with each point of a cloud that lies within so far of a place, and how far off it is, squared. */
+	/** The point of a cloud nearest a place, of those that speak for it and are no further off than they speak for (FCloud::Covers). False: there is none, or it is no cloud. */
+	bool PointNearest(int32 Index, const FVector3f& Place, FVector3f& Out) const;
+	/** Calls Fn with each point of a cloud that lies within so far of a place, and how far off it is, squared. (bSpeaking: only with those that speak for it.) */
 	template <typename FnType>
-	void EachNear(int32 Index, const FVector3f& Point, float Radius, FnType&& Fn) const
+	void EachNear(int32 Index, const FVector3f& Point, float Radius, FnType&& Fn, bool bSpeaking = false) const
 	{
 		if (!Clouds.IsValidIndex(Index) || Index >= NumClouds || !Clouds[Index].bSorted)
 		{
 			return;
 		}
 		const FCloud& Cloud = Clouds[Index];
-		const FCloud::FCells& By = Cloud.All();
+		const FCloud::FCells& By = bSpeaking ? Cloud.Speaking : Cloud.All();
 		const FVector3f In = Point / Cloud.Cell;
 		const float Span = Radius / Cloud.Cell, RadiusSquared = Radius * Radius;
 		const auto From = [Span](float Lies) { return FMath::FloorToInt32(Lies - Span); };
@@ -534,7 +544,8 @@ public:
 	 * And which solid that was, and which point of it (a touch's Solid and Element; none: INDEX_NONE): the
 	 * particle's own touch, or that of the particle under it that holds it most. What lies on a skinned mesh goes
 	 * with that very point of it (Step), while the mesh is still the one it was: RodeClouds, each mesh that was solid
-	 * to the last frame's steps, by its tag and the number of its points.
+	 * to the last frame's steps, by its tag and the number of its points. A particle that has just been put on a mesh
+	 * (LiesOn) has INDEX_NONE - 1 - that mesh's tag, and the place of the mesh, until the next Step.
 	 */
 	TArray<int32> RideSolid;
 	TArray<int32> RideElement;
@@ -780,6 +791,24 @@ public:
 	uint8 ColdnessOf(int32 Index) const { return uint8(FMath::RoundToInt32(255.f * FMath::Clamp(Cold[Index], 0.f, 1.f))); }
 	/** How hard a particle is to shear (cm2 a second): as its liquid is, and the colder the harder. */
 	float ThickOf(int32 Index) const;
+	/**
+	 * How fast a liquid that lies on something solid goes against that at the most when the solid jerks (cm/s): water 15 m/s, oil 5.4 m/s, glue 0.3 m/s, honey 0.1 m/s.
+	 * A thick liquid slips a little on what is torn away under it, and stays there: to come off it would have to let air in under itself, or be drawn out into threads.
+	 */
+	static float SlipsAtMost(float Viscosity) { return 1500.f / (1.f + Viscosity / 1.4f); }
+	/**
+	 * A particle that has just been put in lies on something solid, whose surface is so far from its middle that way (cm), and which goes as fast as the particle does. So the solid
+	 * takes it along from its first step on, as it does what has lain there for a while (Rides). Tag and Place: which cloud that is (FSomaFluidSolids::FCloud::Tag), and which place of its
+	 * mesh (FCloud::Where). The next Step puts the particle on that place, wherever it is by then. Without them the solid is looked for where the particle is.
+	 */
+	void LiesOn(int32 Index, const FVector3f& Off, int32 Tag = INDEX_NONE, int32 Place = INDEX_NONE)
+	{
+		Rides[Index] = 1.f;
+		RideOff[Index] = Off;
+		RideGoing[Index] = Going[Index];
+		RideSolid[Index] = Tag != INDEX_NONE && Place != INDEX_NONE ? INDEX_NONE - 1 - Tag : INDEX_NONE;
+		RideElement[Index] = Place;
+	}
 	/** How long the liquid will go on for when a frame this long is stepped (s): less than the frame, where that is too long for its steps. */
 	float WillGo(float Dt) const;
 	float WillGo(float Dt, float Often) const;
@@ -816,8 +845,9 @@ public:
 	/**
 	 * Works out how the liquid lies on what is solid, which the next step goes by (Rides, FilmThick), and from that, and from where its neighbours lie, what each particle is
 	 * drawn as (Shaped, Layered, DrawAt). bToBeDrawn off: nobody is ever to see it, and only the first of the two is done: it goes on in just the same way.
+	 * Solids: what the last step had. A drop on a thin limb is drawn on the point of it that is nearest; without them where its particle says that the limb is, which can be a particle's width beside it.
 	 */
-	SOMALIQUID_API void Shape(bool bToBeDrawn = true);
+	SOMALIQUID_API void Shape(bool bToBeDrawn = true, const FSomaFluidSolids* Solids = nullptr);
 	/** Shapes the liquid as it is and makes its skins on the graphics chip once more, without a step (for a skin that turned out larger than there was room for). */
 	bool ShapesOnChipAgain();
 	/**
@@ -1054,8 +1084,10 @@ private:
 	/** In Shape(): which solid is under each, and which point of it. */
 	TArray<int32> LieSolid;
 	TArray<int32> LieElement;
+	TArray<uint8> LieBends;
 	TArray<int32> LieSolidNext;
 	TArray<int32> LieElementNext;
+	TArray<uint8> LieBendsNext;
 	/** And how far over the solid the liquid round each reaches. */
 	TArray<float> LieTop;
 	TArray<float> LieTopNext;

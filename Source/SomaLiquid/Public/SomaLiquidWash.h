@@ -57,7 +57,7 @@ struct SOMALIQUID_API FSomaLiquidWash
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Soma")
 	bool bLeavesSticky = false;
 
-	/** The names of the liquids that it takes off. Empty: every liquid but the one that it washes with. */
+	/** The names of the liquids that it takes off. Empty: every liquid but the one that it washes with, and but those that stick more than that one if it doesn't rinse (FSomaLiquidBehaviour::bRinses): water takes glue off, oil doesn't. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Soma")
 	TArray<FName> Off;
 

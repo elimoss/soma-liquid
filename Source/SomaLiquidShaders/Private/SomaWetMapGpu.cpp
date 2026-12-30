@@ -26,6 +26,7 @@ BEGIN_SHADER_PARAMETER_STRUCT(FSomaWetMapParameters, )
 	SHADER_PARAMETER(FUintVector2, ChannelOf)
 	SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<float>, HowWet)
 	SHADER_PARAMETER(uint32, Channel)
+	SHADER_PARAMETER(uint32, Bares)
 	SHADER_PARAMETER(FUintVector4, Less)
 	SHADER_PARAMETER(uint32, GroupsAcross)
 	SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float4>, Copied)
@@ -732,14 +733,14 @@ void FSomaWetMapGpu::Paint(TFunction<FRHITexture*()>&& Target, TArray<FVector3f>
 	});
 }
 
-void FSomaWetMapGpu::PaintVertices(TFunction<FRHITexture*()>&& Target, TArray<float>&& HowWet, uint32 Channel)
+void FSomaWetMapGpu::PaintVertices(TFunction<FRHITexture*()>&& Target, TArray<float>&& HowWet, uint32 Channel, uint32 Bares)
 {
 	check(IsInGameThread());
 	if (Texels.Num() == 0 || HowWet.Num() != Vertices)
 	{
 		return;
 	}
-	ENQUEUE_RENDER_COMMAND(SomaWetMapPaintVertices)([Mine = AsShared(), Target = MoveTemp(Target), HowWet = MoveTemp(HowWet), Channel](FRHICommandListImmediate& RHICmdList)
+	ENQUEUE_RENDER_COMMAND(SomaWetMapPaintVertices)([Mine = AsShared(), Target = MoveTemp(Target), HowWet = MoveTemp(HowWet), Channel, Bares](FRHICommandListImmediate& RHICmdList)
 	{
 		if (FRHITexture* const Texture = Target())
 		{
@@ -747,6 +748,7 @@ void FSomaWetMapGpu::PaintVertices(TFunction<FRHITexture*()>&& Target, TArray<fl
 			FPass Of(GraphBuilder, *Mine, Texture);
 			Of.By.HowWet = Of.Given(TEXT("SomaWetMap.HowWet"), 4, HowWet.Num(), HowWet.GetData());
 			Of.By.Channel = Channel;
+			Of.By.Bares = Bares;
 			FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("SomaWetVertices"), TShaderMapRef<FSomaWetVerticesCS>(GetGlobalShaderMap(GMaxRHIFeatureLevel)), Of.Writes(), Of.EveryTile());
 			Of.Done();
 		}

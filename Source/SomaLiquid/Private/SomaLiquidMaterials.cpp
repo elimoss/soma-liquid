@@ -40,12 +40,13 @@ UMaterialInterface* USomaLiquidMaterials::BaseMaterial(ESomaLiquidSurface Surfac
 		TEXT("/SomaLiquid/Liquid/M_SomaLiquidBubble.M_SomaLiquidBubble"),
 		TEXT("/SomaLiquid/Liquid/M_SomaLiquidWithin.M_SomaLiquidWithin"),
 		TEXT("/SomaLiquid/Liquid/M_SomaLiquidThick.M_SomaLiquidThick"),
+		TEXT("/SomaLiquid/Liquid/M_SomaLiquidColumnTwoLooks.M_SomaLiquidColumnTwoLooks"),
 	};
 	static TWeakObjectPtr<UMaterialInterface> Loaded[UE_ARRAY_COUNT(Paths)];
 	const int32 Which = FMath::Clamp(int32(Surface), 0, int32(UE_ARRAY_COUNT(Paths)) - 1);
 	// (in content from before these were there, what does it as well as it can)
 	const ESomaLiquidSurface Instead = Surface == ESomaLiquidSurface::WornMetal ? ESomaLiquidSurface::Worn : Surface == ESomaLiquidSurface::Worn || Surface == ESomaLiquidSurface::Metal || Surface == ESomaLiquidSurface::Column ? ESomaLiquidSurface::Loose
-		: Surface == ESomaLiquidSurface::MetalPool ? ESomaLiquidSurface::Pool : Surface;
+		: Surface == ESomaLiquidSurface::MetalPool ? ESomaLiquidSurface::Pool : Surface == ESomaLiquidSurface::ColumnTwoLooks ? ESomaLiquidSurface::Column : Surface;
 	if (Instead != Surface)
 	{
 		static TOptional<bool> Has[UE_ARRAY_COUNT(Paths)];
@@ -74,9 +75,34 @@ UMaterialInterface* USomaLiquidMaterials::MaterialFor(ESomaLiquidSurface Surface
 {
 	if (Look.Metal > 0.5f)
 	{
-		Surface = Surface == ESomaLiquidSurface::Loose || Surface == ESomaLiquidSurface::Column ? ESomaLiquidSurface::Metal : Surface == ESomaLiquidSurface::Pool ? ESomaLiquidSurface::MetalPool : Surface == ESomaLiquidSurface::Worn ? ESomaLiquidSurface::WornMetal : Surface;
+		Surface = Surface == ESomaLiquidSurface::Loose || Surface == ESomaLiquidSurface::Column || Surface == ESomaLiquidSurface::ColumnTwoLooks ? ESomaLiquidSurface::Metal : Surface == ESomaLiquidSurface::Pool ? ESomaLiquidSurface::MetalPool : Surface == ESomaLiquidSurface::Worn ? ESomaLiquidSurface::WornMetal : Surface;
 	}
 	return BaseMaterial(Surface);
+}
+
+/** Each number of a look is the parameter of its name, or of that with something before it. */
+static void SomaLiquidMaterialsSets(UMaterialInstanceDynamic& To, const FSomaLiquidLook& Look, const TCHAR* Before)
+{
+	for (TFieldIterator<FProperty> It(FSomaLiquidLook::StaticStruct()); It; ++It)
+	{
+		const FName Name = *Before ? FName(*(FString(Before) + It->GetName())) : It->GetFName();
+		if (const FFloatProperty* Number = CastField<FFloatProperty>(*It))
+		{
+			To.SetScalarParameterValue(Name, Number->GetPropertyValue_InContainer(&Look));
+		}
+		else if (const FStructProperty* Colour = CastField<FStructProperty>(*It); Colour && Colour->Struct == TBaseStructure<FLinearColor>::Get())
+		{
+			To.SetVectorParameterValue(Name, *Colour->ContainerPtrToValuePtr<FLinearColor>(&Look));
+		}
+	}
+}
+
+void USomaLiquidMaterials::ApplySecondLook(UMaterialInstanceDynamic* To, const FSomaLiquidLook& Look)
+{
+	if (To)
+	{
+		SomaLiquidMaterialsSets(*To, Look, TEXT("Second"));
+	}
 }
 
 void USomaLiquidMaterials::ApplyLook(UMaterialInstanceDynamic* To, const FSomaLiquidLook& Look, bool bLeft, bool bShallow)
@@ -85,18 +111,7 @@ void USomaLiquidMaterials::ApplyLook(UMaterialInstanceDynamic* To, const FSomaLi
 	{
 		return;
 	}
-	// (each number of the look is the parameter of its name)
-	for (TFieldIterator<FProperty> It(FSomaLiquidLook::StaticStruct()); It; ++It)
-	{
-		if (const FFloatProperty* Number = CastField<FFloatProperty>(*It))
-		{
-			To->SetScalarParameterValue(Number->GetFName(), Number->GetPropertyValue_InContainer(&Look));
-		}
-		else if (const FStructProperty* Colour = CastField<FStructProperty>(*It); Colour && Colour->Struct == TBaseStructure<FLinearColor>::Get())
-		{
-			To->SetVectorParameterValue(Colour->GetFName(), *Colour->ContainerPtrToValuePtr<FLinearColor>(&Look));
-		}
-	}
+	SomaLiquidMaterialsSets(*To, Look, TEXT(""));
 	if (bLeft)
 	{
 		To->SetScalarParameterValue(TEXT("CoatShows"), Look.CoatShowsLeft);

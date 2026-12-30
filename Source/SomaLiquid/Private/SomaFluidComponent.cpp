@@ -1467,7 +1467,7 @@ bool USomaFluidComponent::AddParticle(int32 Liquid, const FVector& At, const FVe
 		{
 			return false;
 		}
-		Waits.Poured.Add({ At, Velocity, Liquid, LeavesIn, Waits.Throwing, Waits.Cutting, Waits.PutsCold, Waits.PutsStays });
+		Waits.Poured.Add({ At, Velocity, Liquid, LeavesIn, Waits.Throwing, Waits.Cutting, Waits.PutsCold, Waits.PutsStays, Waits.PutsOn });
 		return true;
 	}
 	FSomaFluidState& Is = Has();
@@ -1501,6 +1501,17 @@ bool USomaFluidComponent::AddParticle(int32 Liquid, const FVector& At, const FVe
 			}
 			Is.Cold.HasSome();
 		}
+		if (!Is.PutsOn.Off.IsZero())
+		{
+			// (a mesh that the liquid has not come near to yet has no number: its place is looked for)
+			const USkinnedMeshComponent* Mesh = Is.PutsOn.Mesh.Get();
+			FSomaFluidSkinned* Known = Mesh ? Is.Skinned.FindByPredicate([Mesh](const FSomaFluidSkinned& Each) { return Each.Mesh.Get() == Mesh; }) : nullptr;
+			if (Known && Known->Number == INDEX_NONE)
+			{
+				Known->Number = Is.Numbers++;
+			}
+			Is.Solver.LiesOn(Put, Is.PutsOn.Off, Known ? Known->Number : INDEX_NONE, Is.PutsOn.Vertex);
+		}
 		if (const FSomaLiquidLook& Look = Liquids[Liquid].Look; Look.Veins > 0.f)
 		{
 			// (cut out of the stone where and when it leaves its mouth; and no finer than its particles can show)
@@ -1522,6 +1533,15 @@ bool USomaFluidComponent::AddFrozen(int32 Liquid, const FVector& At, const FVect
 	Is.PutsStays = FMath::Max(StaysFor, 1.e-3f) * (bSet && Is.PutsCold >= 1.f ? 1.f : -1.f);
 	const bool bPut = AddParticle(Liquid, At, Velocity, LeavesIn);
 	Is.PutsCold = Is.PutsStays = 0.f;
+	return bPut;
+}
+
+bool USomaFluidComponent::AddLying(int32 Liquid, const FVector& At, const FVector& Velocity, const FVector& Off, const USkinnedMeshComponent* Mesh, int32 Vertex)
+{
+	FSomaFluidState& Is = State.IsValid() ? *State : Has();
+	Is.PutsOn = { FVector3f(Off), Mesh, Vertex };
+	const bool bPut = AddParticle(Liquid, At, Velocity);
+	Is.PutsOn = FSomaFluidLain();
 	return bPut;
 }
 
@@ -2987,6 +3007,22 @@ FName USomaFluidComponent::BoneAt(FSomaFluidSkinned& Each, int32 Corner, const F
 void USomaFluidComponent::WashOver(AActor* Of, const FSomaLiquidWash& By)
 {
 	USomaLiquids::WashBody(Of, By);
+}
+
+void USomaFluidComponent::RunsOver(AActor* Body, const FSomaLiquid& Liquid, FSomaLiquidWash By)
+{
+	USomaFluidComponent* const Worlds = Body ? Of(Body) : nullptr;
+	if (!Worlds)
+	{
+		return;
+	}
+	// (The world's own loose liquid draws what a wash does to a skin, so it has to know the liquid that washes. A description of the same name that it has already stays as it is.)
+	if (Worlds->FindLiquid(Liquid.Name) == INDEX_NONE)
+	{
+		Worlds->AddLiquidOf(Liquid);
+	}
+	By.With = Liquid.Name;
+	Worlds->WashOver(Body, By);
 }
 
 TFunction<bool(const FBox&)> USomaFluidComponent::MaySee() const
@@ -4506,6 +4542,16 @@ void USomaFluidComponent::Mark()
 		StickyOf.Add(LeavesSticky(k));
 	}
 	const auto Sticks = [&StickyOf](int32 Liquid) { return StickyOf.IsValidIndex(Liquid) ? StickyOf[Liquid] : 0.f; };
+	// (for each liquid, one bit for each other whose film stays where that liquid runs over it: FSomaLiquidBehaviour::bRinses)
+	TArray<uint64, TInlineAllocator<16>> LeavesFilms;
+	LeavesFilms.Init(0, Liquids.Num());
+	for (int32 k = 0; k < Liquids.Num(); ++k)
+	{
+		for (int32 Other = 0; Other < FMath::Min(Liquids.Num(), 64); ++Other)
+		{
+			LeavesFilms[k] |= Liquids[k].Behaviour.TakesAlong(Liquids[Other].Behaviour) ? 0 : uint64(1) << Other;
+		}
+	}
 	const int32 Used = FMath::Min(Marks.Used, Marks.Batches.Num()), Clouds = Lies.Num();
 	int32 NumHits = 0;
 	for (int32 b = 0; b < Used; ++b)
@@ -4560,7 +4606,7 @@ void USomaFluidComponent::Mark()
 	{
 		Plain = SomaFluidPlain(Liquids);
 	}
-	ParallelFor(TEXT("SomaFluidMarked"), FSomaFluidMarks::Shares, 1, [&Is, &Marks, &Lies, &Sticks, &Plain, Used, Clouds](int32 Share)
+	ParallelFor(TEXT("SomaFluidMarked"), FSomaFluidMarks::Shares, 1, [&Is, &Marks, &Lies, &Sticks, &LeavesFilms, &Plain, Used, Clouds](int32 Share)
 	{
 		for (int32 c = 0; c < Clouds; ++c)
 		{
@@ -4598,8 +4644,15 @@ void USomaFluidComponent::Mark()
 					continue;
 				}
 				// (A place is wet with the liquid that wetted it last: one that comes over a place another liquid wetted
-				// takes it over once it lies on it squarely.)
-				if (Each.Wet[Local] <= 0.f || (Each.WetKind[Local] != Liquid && So > 0.5f))
+				// takes it over once it lies on it squarely. A stickier film stays there, unless the liquid that comes rinses it away.)
+				const uint8 Was = Each.WetKind[Local];
+				if (Each.Wet[Local] > 0.f && Was != Liquid && Was < 64 && LeavesFilms.IsValidIndex(Liquid) && ((LeavesFilms[Liquid] >> Was) & 1))
+				{
+					Of.LastAt = FSomaFluidMarks::Turn(b, Hit.Nth);
+					Of.Last = int32(Liquid);
+					continue;
+				}
+				if (Each.Wet[Local] <= 0.f || (Was != Liquid && So > 0.5f))
 				{
 					Each.WetKind[Local] = Liquid;
 					if (!Of.Kinds.ContainsByPredicate([Liquid](const TPair<uint64, uint8>& Kind) { return Kind.Value == Liquid; }))
@@ -5341,7 +5394,9 @@ void USomaFluidComponent::Washes(double Now)
 		TArray<bool, TInlineAllocator<16>> Goes, Joins;
 		for (int32 k = 0; k < Liquids.Num(); ++k)
 		{
-			Goes.Add(k != With && By.TakesOff(Liquids[k].Name));
+			// (one that takes off every other, but doesn't rinse, leaves a stickier one where it is)
+			const bool bStays = By.Off.Num() == 0 && Liquids.IsValidIndex(With) && !Liquids[With].Behaviour.TakesAlong(Liquids[k].Behaviour);
+			Goes.Add(k != With && !bStays && By.TakesOff(Liquids[k].Name));
 			Joins.Add(k != With && !Goes[k] && Plain.IsValidIndex(With) && Plain[k] == Plain[With]);
 		}
 		TArray<int32, TInlineAllocator<8>> Its;
@@ -6909,10 +6964,12 @@ void USomaFluidComponent::TickComponent(float DeltaTime, ELevelTick TickType, FA
 			Is.Cutting = One.CutFrom;
 			Is.PutsCold = One.Cold;
 			Is.PutsStays = One.Stays;
+			Is.PutsOn = One.Lies;
 			AddParticle(One.Liquid, One.At, One.Velocity, One.LeavesIn);
 			Is.Throwing = 0;
 			Is.Cutting.Reset();
 			Is.PutsCold = Is.PutsStays = 0.f;
+			Is.PutsOn = FSomaFluidLain();
 		}
 	}
 	Is.ThreadMs[0] += FPlatformTime::ToMilliseconds(GGameThreadTime);
@@ -7322,7 +7379,7 @@ void USomaFluidComponent::TickComponent(float DeltaTime, ELevelTick TickType, FA
 			Tells();
 			ShowsWet();
 			const double ShapeFrom = FPlatformTime::Seconds();
-			Sim.Shape(SomaFluidShows());
+			Sim.Shape(SomaFluidShows(), &Is.Solids);
 			Is.StepMs[2] += 1000.0 * (FPlatformTime::Seconds() - ShapeFrom);
 		}
 	}

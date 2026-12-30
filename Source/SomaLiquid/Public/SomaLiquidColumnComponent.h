@@ -96,6 +96,12 @@ public:
 	bool bOpenStart = false;
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Soma|Path", meta = (EditCondition = "!bRing"))
 	bool bOpenEnd = false;
+	/**
+	 * What an end comes out of (one that isn't open) takes the liquid along as it moves, so the column stays on it, and the liquid stays behind its axis only further along. For a column between two things that move: drawn between a hand and a bowl, say.
+	 * Off: the liquid is pulled after its axis there as anywhere (Pulls), and comes off an end that moves faster than that. Not on a ring.
+	 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Soma|Path", meta = (ScriptName = "FastAtEnds", EditCondition = "!bRing"))
+	bool bFastAtEnds = false;
 
 	/** Radius of the column at rest (cm); and, if there are any, one radius for each of the points in place of that. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Soma|Path", meta = (ClampMin = "0.5", ClampMax = "30"))
@@ -134,6 +140,22 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Soma|Liquid", meta = (ClampMin = "0.1"))
 	float GlowDeep = 2.f;
 
+	/**
+	 * The column has a second look, which it can take on during play: TakesSecondLook has that run along it from any place. SecondLook: the look; SecondGlow and SecondGlowDeep: its light, as Glow and GlowDeep. SecondLookOver: the length of column over which one look goes over into the other (cm).
+	 * It is still the same liquid: its flow stays as it is, and its drops have the first look. Set before the column is seen: both looks are in one material (ESomaLiquidSurface::ColumnTwoLooks), which is made once.
+	 * A Material of the game's own reads the red of the vertex colour: 1 in the first look, 0 in the second.
+	 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Soma|Second look")
+	bool bSecondLook = false;
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Soma|Second look", meta = (EditCondition = "bSecondLook"))
+	FSomaLiquidLook SecondLook;
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Soma|Second look", meta = (EditCondition = "bSecondLook"))
+	FLinearColor SecondGlow = FLinearColor(0.f, 0.f, 0.f);
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Soma|Second look", meta = (ClampMin = "0.1", EditCondition = "bSecondLook"))
+	float SecondGlowDeep = 2.f;
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Soma|Second look", meta = (ClampMin = "0", EditCondition = "bSecondLook"))
+	float SecondLookOver = 15.f;
+
 	/** Gravity toward the axis (cm/s2; the world's is 980). */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Soma|Flow", meta = (ClampMin = "10", ClampMax = "4000"))
 	float Pulls = 600.f;
@@ -165,6 +187,16 @@ public:
 	/** Whoever touched it is told of again (OnTouched) once they have been out of it for so long (s). */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Soma|Touch", meta = (ClampMin = "0", EditCondition = "bParts"))
 	float TouchesAgainIn = 0.5f;
+
+	/**
+	 * A column of a liquid that rinses (FSomaLiquidBehaviour::bRinses: water and what is as thin) washes the body that parts it: glue, honey and any other liquid come off the skin where the column runs round the body, and below that,
+	 * as the water runs down from there at 150 cm/s. That skin is wet afterwards. Off, or with a liquid that doesn't rinse: a body leaves the column as it came in. For a game's own things on a body there is USomaLiquids::OnBodyWashed.
+	 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Soma|Touch", meta = (EditCondition = "bParts"))
+	bool bWashes = true;
+	/** How fast that goes (1/s). With 12, nine tenths of a liquid are off 0.2 s after the water has come to a place. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Soma|Touch", meta = (ClampMin = "0", EditCondition = "bParts && bWashes"))
+	float WashesBy = 12.f;
 
 	/** It is full when play begins. Off: it waits for Fill. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Soma|Flow")
@@ -229,6 +261,18 @@ public:
 	/** Stirs it about the place that is nearest to At (the world), within Over cm: gives it a velocity (cm/s), and makes it thicker by a share of its cross-section (less than 0: thinner). */
 	UFUNCTION(BlueprintCallable, Category = "Soma")
 	void Stir(FVector At, FVector Velocity, float Swells = 0.f, float Over = 8.f);
+
+	/** The second look runs over the column (bSecondLook), from the point of the axis that is nearest to From (the world) toward both ends (cm/s; 0: all of the column has it at once). It goes on from where it is if it has begun already. */
+	UFUNCTION(BlueprintCallable, Category = "Soma")
+	void TakesSecondLook(FVector From, float Pace = 400.f);
+
+	/** All of the column has its first look again, at once. */
+	UFUNCTION(BlueprintCallable, Category = "Soma")
+	void TakesFirstLook();
+
+	/** The share of the column that has the second look (0 to 1). */
+	UFUNCTION(BlueprintPure, Category = "Soma")
+	float GetSecondLook() const;
 
 	/** Whether all of it is there: neither let go of nor still running in; and which share of it is there (0 to 1). */
 	UFUNCTION(BlueprintPure, Category = "Soma")
@@ -300,6 +344,8 @@ private:
 	bool IsSeen() const;
 	/** bCoarse: with the mesh of longer pieces, which is enough for a column that nothing disturbs, or that is far off. */
 	void Draws(bool bCoarse);
+	/** The material for both of its looks, or for the one that it has if there is none for both. */
+	UMaterialInstanceDynamic* MakesLooks(const FSomaLiquidLook& First);
 
 	TSharedPtr<FSomaColumnState> State;
 	FSomaLiquid Told;

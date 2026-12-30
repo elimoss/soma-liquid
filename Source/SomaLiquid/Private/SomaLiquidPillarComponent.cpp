@@ -95,12 +95,14 @@ struct FSomaPillarState
 		TWeakObjectPtr<AActor> Who;
 		FVector From = FVector::ZeroVector;
 		double Pace = 600.0;
+		double OutTo = 0.0;
 		double Since = 0.0;
 		double Left = -1.0;
 		/** For each of their shapes, how long the liquid takes to come there (s; less than 0: not worked out yet). */
 		TArray<float> Takes;
 	};
 	TArray<FGrip> Grips;
+	FSomaColumnWashes Washes;
 	/** Its arm: to where (its own space), and how thick at both ends. */
 	bool bArm = false;
 	FVector ArmTo = FVector::ZeroVector;
@@ -442,7 +444,7 @@ void USomaLiquidPillarComponent::EndReach()
 	State->bArm = false;
 }
 
-void USomaLiquidPillarComponent::Engulf(AActor* Who, FVector From, float Pace)
+void USomaLiquidPillarComponent::Engulf(AActor* Who, FVector From, float Pace, float OutTo)
 {
 	if (!Who)
 	{
@@ -452,6 +454,7 @@ void USomaLiquidPillarComponent::Engulf(AActor* Who, FVector From, float Pace)
 	FSomaPillarState::FGrip* Grip = Its.Grips.FindByPredicate([Who](const FSomaPillarState::FGrip& Each) { return Each.Who == Who; });
 	if (Grip && Grip->Left < 0.0)
 	{
+		Grip->OutTo = FMath::Max(double(OutTo), 0.0);
 		return;
 	}
 	if (!Grip)
@@ -462,6 +465,7 @@ void USomaLiquidPillarComponent::Engulf(AActor* Who, FVector From, float Pace)
 	Grip->Who = Who;
 	Grip->From = Own().InverseTransformPosition(From);
 	Grip->Pace = FMath::Max(double(Pace), 20.0);
+	Grip->OutTo = FMath::Max(double(OutTo), 0.0);
 	Grip->Since = Its.Clock;
 	if (USkeletalMeshComponent* const Mesh = SomaLiquidGuests::Of(*Who))
 	{
@@ -611,6 +615,7 @@ bool USomaLiquidPillarComponent::Gathers(double Dt)
 			// (from the side of the part that is nearest to the middle of it)
 			Takes = float((0.5 * FVector::Dist(Grip->From, Each.A + AB * Share) + 0.5 * FVector::Dist(Grip->From, (Each.A + Each.B) * 0.5)) / Grip->Pace);
 		}
+		Rod.OutTo = Grip->OutTo;
 		Rod.Held = SomaPillarEases((Its.Clock - Grip->Since - double(Takes)) / SomaPillarRises);
 		if (Grip->Left >= 0.0)
 		{
@@ -630,6 +635,41 @@ bool USomaLiquidPillarComponent::Gathers(double Dt)
 	return bNear;
 }
 
+void USomaLiquidPillarComponent::Washes()
+{
+	FSomaPillarState& Its = *State;
+	const FTransform In = Own();
+	const float Takes = Its.Washes.Takes(Its.Clock, WashesBy);
+	for (int32 n = 0; n < Its.Near.Who.Num(); ++n)
+	{
+		const FSomaColumnBodies::FWho& Whose = Its.Near.Who[n];
+		AActor* const Is = Whose.Touched == Its.Clock ? Whose.HasSkin() : nullptr;
+		if (!Is)
+		{
+			continue;
+		}
+		// (all that is inside of the column, and as far out as the liquid lies over the limbs of whoever it engulfs)
+		double Wide = double(Radius) * FMath::Sqrt(Its.Filled);
+		for (int32 k = 0; k < Its.Bodies.Num(); ++k)
+		{
+			if (const FSomaPillarSheet::FRod& Rod = Its.Rods[k]; Its.Bodies[k].Whose == n && Rod.Held > 0.5)
+			{
+				const double Out = FMath::Max(Rod.A.Size2D(), Rod.B.Size2D()) + Rod.Radius;
+				Wide = FMath::Max(Wide, Rod.OutTo > 0.0 ? FMath::Min(Out, double(Radius) + 0.5 * Rod.OutTo) : Out);
+			}
+		}
+		FSomaLiquidWash By;
+		By.From = In.TransformPosition(FVector(0.0, 0.0, double(Height)));
+		// (a wash thins out over the last 8 cm of its length, and the soles are to have all of it)
+		By.To = In.TransformPosition(FVector(0.0, 0.0, -14.0));
+		By.Radius = float(Wide);
+		By.Fades = 4.f;
+		By.Streaks = 0.f;
+		By.Takes = Takes;
+		Its.Washes.Add(Is, By, Its.Clock);
+	}
+}
+
 void USomaLiquidPillarComponent::Faces(double Dt)
 {
 	FSomaPillarState& Its = *State;
@@ -641,7 +681,7 @@ void USomaLiquidPillarComponent::Faces(double Dt)
 		{
 			for (const FVector& P : { Rod.A, Rod.B })
 			{
-				const double Flat = P.Size2D(), Over = Flat - double(Radius);
+				const double Flat = P.Size2D(), Over = Rod.OutTo > 0.0 ? FMath::Min(Flat - double(Radius), Rod.OutTo) : Flat - double(Radius);
 				if (Over > 0.0)
 				{
 					Middle += FVector2D(P.X, P.Y) * (Over / Flat);
@@ -1224,6 +1264,10 @@ void USomaLiquidPillarComponent::TickComponent(float DeltaTime, ELevelTick TickT
 		}
 	}
 	ThrowsCrowns(Dt);
+	if (bWashes && Told.Behaviour.bRinses && Its.Washes.IsDue(Its.Clock))
+	{
+		Washes();
+	}
 	const bool bAir = Bubbles > 0 && bSeen && From < double(BubbleSize) * SomaPillarBubblesFor;
 	if (bAir)
 	{
@@ -1269,6 +1313,10 @@ void USomaLiquidPillarComponent::TickComponent(float DeltaTime, ELevelTick TickT
 	}
 
 	// Last of all: whoever hears of it may take the component away
+	if (!Its.Washes.Gives(Told, [this, &Lasts] { return State == Lasts && IsRegistered(); }))
+	{
+		return;
+	}
 	for (const FSomaColumnTouch& Is : Told2)
 	{
 		OnTouched.Broadcast(this, Is);

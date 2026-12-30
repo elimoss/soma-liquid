@@ -1,6 +1,7 @@
 #include "SomaFluidTextbookCommandlet.h"
 
 #include "Engine/StaticMeshActor.h"
+#include "Engine/World.h"
 #include "SomaFluidComponent.h"
 #include "SomaFluidSolver.h"
 #include "SomaLiquidStage.h"
@@ -95,7 +96,7 @@ namespace SomaFluidTextbook
 			for (; Frames > 0; --Frames)
 			{
 				Sim.Step(1.f / FramesASecond, Solids);
-				Sim.Shape();
+				Sim.Shape(true, &Solids);
 			}
 		}
 
@@ -290,6 +291,69 @@ namespace SomaFluidTextbook
 		On.Finds(FMath::Abs(Pulls / Asked - 1.0) < 0.12, FString::Printf(TEXT("a drawn-out drop goes round as by a surface tension of %.1f, where %.0f is asked for (%.2f to %.2f in %.1f s)"), Pulls, Asked, First, Now, Frames / 60.0));
 	}
 
+	/**
+	 * What a row of particles down an upright rod is drawn as: a layer on it if the rod is flat enough for that, and drops if a layer would stand out on both sides of it. (All of them face the same way, so none can tell by the
+	 * others.) Drops have to lie on the rod, wherever the particles come to rest. Radius 0: down a cloth of two sides instead, which is flat although it faces both ways.
+	 */
+	void Row(FSomaLiquidStage& On, const TCHAR* What, float Spacing, float Radius, bool bLayer)
+	{
+		FScene Is(Spacing, 1.f, 100.f, 0.55f);
+		Is.Sim.Gravity = FVector3f::ZeroVector;
+		FSomaFluidSolids::FCloud& Body = Is.Solids.AddCloud();
+		Body.Covers = 2.f * Spacing;
+		const auto Point = [&Body](const FVector3f& At, const FVector3f& Faces)
+		{
+			Body.At.Add(At);
+			Body.Faces.Add(Faces);
+			Body.Going.Add(FVector3f::ZeroVector);
+		};
+		constexpr float Thin = 0.4f;
+		const float Apart = FMath::Min(0.25f * Spacing, 1.f);
+		const int32 Round = FMath::CeilToInt32((Radius > 0.f ? 2.f * UE_PI * Radius : 8.f * Spacing) / Apart), High = FMath::CeilToInt32(8.f * Spacing / Apart);
+		for (int32 h = -High; h <= High; ++h)
+		{
+			for (int32 n = 0; n < Round; ++n)
+			{
+				if (Radius > 0.f)
+				{
+					const float A = 2.f * UE_PI * n / Round;
+					const FVector3f Way(FMath::Cos(A), FMath::Sin(A), 0.f);
+					Point(Way * Radius + FVector3f(0.f, 0.f, h * Apart), Way);
+					continue;
+				}
+				for (const float Side : { 0.f, 1.f })
+				{
+					Point(FVector3f(-Thin * Side, (n - 0.5f * Round) * Apart, h * Apart), FVector3f(1.f - 2.f * Side, 0.f, 0.f));
+				}
+			}
+		}
+		Is.Solids.Sort(Is.Sim.Reach());
+		for (int32 n = -3; n <= 3; ++n)
+		{
+			Is.Put(FVector3f(Radius + Is.Sim.Stands(), 0.f, n * Spacing), FVector3f::ZeroVector, 0.f);
+		}
+		Is.Go(6);
+		int32 Layers = 0;
+		double Out = 0.0, Off = 0.0;
+		for (int32 i = 0; i < Is.Sim.Num(); ++i)
+		{
+			const FSomaFluidLayer& Layer = Is.Sim.Layered[i];
+			const FVector3f& Drop = Is.Sim.Shaped[i].At;
+			if (Layer.Share > 0.01f)
+			{
+				++Layers;
+				Out = FMath::Max(Out, FMath::Sqrt(double(Radius * Radius + Layer.Reach * Layer.Reach)) - Radius);
+			}
+			else
+			{
+				Off = FMath::Max(Off, FMath::Sqrt(double(Drop.X * Drop.X + Drop.Y * Drop.Y)) - Radius);
+			}
+		}
+		const int32 Num = Is.Sim.Num(), Has = bLayer ? Num : 0;
+		On.Finds(Layers == Has && (Radius == 0.f || Out < Spacing) && Off < 0.5 * Spacing, FString::Printf(TEXT("of %d particles of %.0f mm in a row down %s %d are drawn as a layer, and have to be %d; it stands out %.2f cm at its edges, and the middle of a drop %.2f"),
+			Num, 10.f * Spacing, What, Layers, Has, Radius > 0.f ? Out : 0.0, Off));
+	}
+
 	/** How wide a ball lies on an upright wall a tenth of a second after it struck it. */
 	void Splat(FSomaLiquidStage& On, float Spacing, float Viscosity)
 	{
@@ -464,6 +528,15 @@ int32 USomaFluidTextbookCommandlet::Main(const FString& Params)
 	Tension(On, 0.2f, 60.0);
 	Splat(On, 0.3f, 10.f);
 	Splat(On, 0.3f, 100.f);
+	Row(On, TEXT("a chest"), 4.5f, 15.f, true);
+	Row(On, TEXT("a shin"), 4.5f, 5.5f, false);
+	Row(On, TEXT("a thin shin"), 4.5f, 3.5f, false);
+	Row(On, TEXT("a thin arm"), 4.5f, 2.5f, false);
+	Row(On, TEXT("a finger"), 4.5f, 0.8f, false);
+	Row(On, TEXT("a cloth"), 4.5f, 0.f, true);
+	Row(On, TEXT("a shin"), 0.8f, 5.5f, true);
+	Row(On, TEXT("a finger"), 0.8f, 0.8f, false);
+	Row(On, TEXT("a cloth"), 0.8f, 0.f, true);
 	Stream(On, 0.2f, 4.0);
 	return On.Ends(TEXT("FluidTextbook"));
 }

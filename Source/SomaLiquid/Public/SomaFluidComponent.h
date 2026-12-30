@@ -478,6 +478,13 @@ public:
 	int32 AddLiquidOf(const FSomaLiquid& Liquid);
 
 	/**
+	 * A liquid that isn't made of drops itself, such as a column or a waterfall of a game's own, runs over a body where By says. It takes off what By.Off lists, or everything that this liquid dissolves if that is empty
+	 * (FSomaLiquidBehaviour::bRinses), and leaves the skin wet with its own film. By.With is filled in here. For a steady flow, call it some 20 times a second with By.Takes = FSomaLiquidWash::OfRate.
+	 */
+	UFUNCTION(BlueprintCallable, Category = "Soma")
+	static void RunsOver(AActor* Body, const FSomaLiquid& Liquid, FSomaLiquidWash By);
+
+	/**
 	 * Experimental. A liquid part way from one there is to another (Part: 0, the one; 1, the other), in how it moves
 	 * and how it looks: USomaLiquids::Between. Gives its number, for Pour; the same number again for the same two and the
 	 * same part, which goes by steps of a thirty-second. So what is poured can change as it is poured, and what is out
@@ -653,6 +660,14 @@ public:
 	 * frozen liquid, and thaws.
 	 */
 	bool AddFrozen(int32 Liquid, const FVector& At, const FVector& Velocity, float Cold, float StaysFor, bool bSet = false, float LeavesIn = 0.f);
+
+	/**
+	 * The same for a particle that skin, or something else solid that moves, brings along on it: it lies on that surface, which is so far from the particle's middle (Off: cm) and goes as fast as the
+	 * particle does. The solid takes it along from its first step on. A particle that is only put beside something solid, with its velocity, is left behind or thrown off if the solid jerks in that very frame.
+	 * Mesh and Vertex: the surface is that of a skinned mesh, at this vertex of it. The particle is then put where that vertex is as the step begins, whether At was told by the mesh's pose of this frame or by
+	 * an earlier one. Without them the surface is looked for near At + Off, where a limb that is quick enough no longer is.
+	 */
+	bool AddLying(int32 Liquid, const FVector& At, const FVector& Velocity, const FVector& Off, const USkinnedMeshComponent* Mesh = nullptr, int32 Vertex = INDEX_NONE);
 
 	/**
 	 * The liquid's own clock (s): how long it has been stepped through in all, by the end of the step last asked for. It
@@ -931,7 +946,7 @@ protected:
 	virtual TConstArrayView<uint8> GetUnder(const class UProceduralMeshComponent& Mesh, int32 Piece) const { return {}; }
 	/** And the vertices of a skin that something drawn, which is solid to the liquid itself just now, lies close over: 1 for each (Out; left empty: none). The same for those. */
 	virtual void SkinUnder(const struct FSomaFluidSkinned& Each, TArray<uint8>& Out) const {}
-	/** Somebody has had so much thrown over them: that is washed over all that is on them. Here: by USomaLiquids::WashBody. */
+	/** A wash of everything that is on somebody, for a liquid that was thrown over them or that runs over them (RunsOver). Here: by USomaLiquids::WashBody. */
 	virtual void WashOver(AActor* Of, const FSomaLiquidWash& By);
 	/** Shows a skin wet in a way of its own. True: it has, and there is no more to do. */
 	virtual bool ShowsWetOn(struct FSomaFluidSkinned& Each, bool bByMap) { return false; }

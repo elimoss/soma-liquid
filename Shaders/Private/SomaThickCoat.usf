@@ -46,7 +46,8 @@ float Piles;
 float Hangs;
 float Collars;
 
-// Per cell: the coat's thickness (x, cm); the thickness of a fresh coat of what the film has there (y, cm); how much of that has not come yet (z, cm); the thickness smoothed over the cells around it, a frame before (w, cm).
+// Per cell: the coat's thickness (x, cm); the thickness of a fresh coat of what the film has there (y, cm); how much of that has not come yet (z, cm), or below 0 the share of the film that has been washed off or has dried there (0 to -1); the thickness
+// smoothed over the cells around it, a frame before (w, cm).
 StructuredBuffer<float4> Had;
 RWStructuredBuffer<float4> Has;
 // Per cell: how thick a fresh coat is of the loose liquid that touches the cell now (cm; SomaWetMap.usf, WetTouchCS). It fades within a few frames.
@@ -136,10 +137,11 @@ float RunsDown(float Is, float Stays, float Tilt)
 	return min(Runs * Is * Is, RunsMost) * max(Is - Stays, 0.0) * Tilt;
 }
 
-/** How thick a fresh coat is of what the film has in a cell (cm). */
-float FreshOn(uint i)
+/** What the film has in a cell: how much of each of the four liquids there is. */
+float4 FilmOn(uint i)
 {
-	float Sum = 0.0, Num = 0.0;
+	float4 Sum = 0.0;
+	float Num = 0.0;
 	for (uint k = 0; k < TEXELS_MOST; ++k)
 	{
 		const uint Texel = CellTexels[TEXELS_MOST * i + k];
@@ -147,7 +149,7 @@ float FreshOn(uint i)
 		{
 			break;
 		}
-		Sum += dot(Film.Load(int3(Texel & 0xFFFFu, Texel >> 16, 0)), Thick);
+		Sum += Film.Load(int3(Texel & 0xFFFFu, Texel >> 16, 0));
 		Num += 1.0;
 	}
 	return Sum / max(Num, 1.0);
@@ -163,8 +165,9 @@ void ThickFlowCS(uint3 Group : SV_GroupID, uint InGroup : SV_GroupIndex)
 	}
 	const float4 At = CellAt[i], Was = Had[i];
 	const uint4 Of = CellOf[i];
-	const float Coat = max(max(Thick.x, Thick.y), max(Thick.z, Thick.w)), Lumps = LumpsAt(Of, At.w), Fresh = FreshOn(i);
-	float Is = Was.x, ToCome = Was.z;
+	const float4 Wet = FilmOn(i);
+	const float Coat = max(max(Thick.x, Thick.y), max(Thick.z, Thick.w)), Lumps = LumpsAt(Of, At.w), Fresh = dot(Wet, Thick);
+	float Is = Was.x, ToCome = max(Was.z, 0.0), Bared = max(-Was.z, 0.0);
 	if (Fresh > Was.y)
 	{
 		// (more film than before: that much more of a coat comes, not all of it in one frame)
@@ -176,7 +179,10 @@ void ThickFlowCS(uint3 Group : SV_GroupID, uint InGroup : SV_GroupIndex)
 		const float Left = Fresh / Was.y;
 		Is *= Left;
 		ToCome *= Left;
+		Bared = 1.0 - (1.0 - Bared) * Left;
 	}
+	// (A place counts as bared until there is a film of a viscous liquid on it again: as long as a thin liquid's film is there, and for four seconds without one.)
+	Bared = min(max(min(Bared, dot(Wet, select(Thick <= 0.0, 1.0, 0.0))), Bared - 0.25 * DeltaTime), saturate(1.0 - Fresh / max(Coat, 0.01)));
 	const float Comes = min(ToCome, 4.0 * DeltaTime);
 	Is += Comes;
 	ToCome -= Comes;
@@ -238,10 +244,13 @@ void ThickFlowCS(uint3 Group : SV_GroupID, uint InGroup : SV_GroupIndex)
 	// It piles up only so high, and to another height where it hangs under something.
 	const float Most = max(Coat * At.w * lerp(Piles, Hangs, saturate(1.5 * Slope.w)), Collar);
 	Is = Is > Most ? lerp(Is, Most, saturate(12.0 * DeltaTime)) : Is;
-	Has[i] = float4(Is * saturate(20.0 * At.w), Fresh, ToCome, dot(Sum, float2(0.8, 0.2)) / Num);
+	Has[i] = float4(Is * saturate(20.0 * At.w), Fresh, ToCome > 0.0 ? ToCome : -Bared, dot(Sum, float2(0.8, 0.2)) / Num);
 }
 
-/** The runs' fronts go on. A run is there as long as the coat over its way is, and it goes the faster the thicker the coat is and the steeper its way at the front; the first ones set out at once and the last ones a second later. */
+/**
+ * The runs' fronts go on. A run is there as long as the coat over its way is, and it goes the faster the thicker the coat is and the steeper its way at the front; the first ones set out at once and the last ones a second later. A run that has lost the
+ * film under a third of its way is over within half a second, and sets out anew if there still is a coat where it begins.
+ */
 [numthreads(64, 1, 1)]
 void ThickRunsCS(uint r : SV_DispatchThreadID)
 {
@@ -252,13 +261,16 @@ void ThickRunsCS(uint r : SV_DispatchThreadID)
 	const float4 Is = RunIs[r];
 	float4 Now = RunHas[r];
 	const uint First = RUN_CELLS * r, Last = min(uint(Is.x / RUN_STEP + 0.5), RUN_CELLS - 1), Front = min(uint(Now.x / RUN_STEP), Last);
-	float Sum = 0.0;
+	float Sum = 0.0, Bared = 0.0;
 	for (uint k = 0; k < 8; ++k)
 	{
-		Sum += Had[RunCells[First + min(max(Front, 6) * k / 7, Last)]].w;
+		const float4 Cell = Had[RunCells[First + min(max(Front, 6) * k / 7, Last)]];
+		Sum += Cell.w;
+		Bared += smoothstep(0.5, 0.8, -Cell.z) / 8.0;
 	}
-	const float Holds = min(Sum / (8.0 * max(max(max(Thick.x, Thick.y), max(Thick.z, Thick.w)), 0.01)), 1.3), Much = smoothstep(0.12, 0.42, Holds);
-	Now.y += (Much - Now.y) * (1.0 - exp((Much > Now.y ? -3.0 : -1.0) * DeltaTime));
+	const bool bOver = Bared > 0.35;
+	const float Holds = min(Sum / (8.0 * max(max(max(Thick.x, Thick.y), max(Thick.z, Thick.w)), 0.01)), 1.3), Much = bOver ? 0.0 : smoothstep(0.12, 0.42, Holds);
+	Now.y += (Much - Now.y) * (1.0 - exp((Much > Now.y ? -3.0 : bOver ? -8.0 : -1.0) * DeltaTime));
 	Now.z = Now.y > 0.3 ? Now.z + DeltaTime : 0.0;
 	const uint Here = RunCells[First + min(Front, Last - 2)], There = RunCells[First + min(Front + 2, Last)];
 	const float3 Way = CellAt[There].xyz - CellAt[Here].xyz;
@@ -292,7 +304,7 @@ void ThickTakeCS(uint3 Group : SV_GroupID, uint InGroup : SV_GroupIndex)
 	{
 		// (What stands out over a drained coat are the runs.)
 		const float Is = min(VolumeWas.SampleLevel(VolumeSampler, (CellAt[i].xyz - VolumeFrom) / (VoxelWide * float3(VolumeSize)), 0).x, 0.6 * max(max(Thick.x, Thick.y), max(Thick.z, Thick.w)));
-		Has[i] = float4(Is, FreshOn(i), 0.0, Is);
+		Has[i] = float4(Is, dot(FilmOn(i), Thick), 0.0, Is);
 	}
 	if (i < NumRuns)
 	{
@@ -310,11 +322,14 @@ void ThickFillCS(uint3 Group : SV_GroupID, uint InGroup : SV_GroupIndex)
 	}
 	const uint4 Of = VoxelOf[v];
 	const uint Nth = Of.x & 0xFFFFFFu;
-	const float4 Is = float4(Had[Of.y & 0xFFFFu].w, Had[Of.y >> 16].w, Had[Of.z & 0xFFFFu].w, Had[Of.z >> 16].w);
+	const float2 A = Had[Of.y & 0xFFFFu].wz, B = Had[Of.y >> 16].wz, C = Had[Of.z & 0xFFFFu].wz, D = Had[Of.z >> 16].wz;
 	const float3 Three = float3(Of.w & 255u, (Of.w >> 8) & 255u, (Of.w >> 16) & 255u) / 255.0;
-	const float May = (Of.x >> 24) / 255.0, Here = dot(Is, float4(Three, 1.0 - dot(Three, 1.0)));
+	const float4 Counts = float4(Three, 1.0 - dot(Three, 1.0));
+	const float May = (Of.x >> 24) / 255.0, Here = dot(float4(A.x, B.x, C.x, D.x), Counts);
+	// (a run goes with the film under it: what washes the one off takes the other along)
+	const float Stands = 1.0 - saturate(dot(max(-float4(A.y, B.y, C.y, D.y), 0.0), Counts));
 	// (A hollow is filled as soon as there is two fifths of a fresh coat, and what it is filled with may be there: it is of the same colour as the coat round it.)
 	const float Coat = max(max(max(Thick.x, Thick.y), max(Thick.z, Thick.w)), 0.01), Fills = (Of.w >> 24) * (HOLLOW_MOST / 255.0) * smoothstep(0.0, 1.0, Here / max(0.4 * Coat * May, 0.02));
 	const uint2 Its = RunAt[v];
-	Volume[uint3(Nth % VolumeSize.x, Nth / VolumeSize.x % VolumeSize.y, Nth / (VolumeSize.x * VolumeSize.y))] = float2(Here + Fills + max(RunOver(Its.x), RunOver(Its.y)) * smoothstep(0.7, 0.95, May), min(May + Fills / Coat, 1.0));
+	Volume[uint3(Nth % VolumeSize.x, Nth / VolumeSize.x % VolumeSize.y, Nth / (VolumeSize.x * VolumeSize.y))] = float2(Here + Fills + max(RunOver(Its.x), RunOver(Its.y)) * Stands * smoothstep(0.7, 0.95, May), min(May + Fills / Coat, 1.0));
 }

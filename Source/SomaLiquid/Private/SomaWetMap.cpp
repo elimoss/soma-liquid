@@ -766,6 +766,23 @@ void FSomaWetMap::PaintVertices(TArray<float>&& HowWet, uint32 Channel)
 	}
 }
 
+void FSomaWetMap::Bares(const void* Who, TArray<float>&& HowMuch)
+{
+	uint32 Which = 0;
+	for (int32 k = 0; k < FMath::Min(Four->Each.Num(), 4); ++k)
+	{
+		Which |= Four->Each[k].Users.ContainsByPredicate([this, Who](const FFour::FUser& User) { return User.On == this && User.Who == Who; }) ? 1u << k : 0u;
+	}
+	if (Which != 0 && IsReady() && HowMuch.Num() == Gpu->NumVertices())
+	{
+		Gpu->PaintVertices(Target(), MoveTemp(HowMuch), NoChannel, Which);
+		if (Thick.IsValid())
+		{
+			Thick->Stirs();
+		}
+	}
+}
+
 void FSomaWetMap::Dips(double Surface)
 {
 	if (Thick.IsValid())

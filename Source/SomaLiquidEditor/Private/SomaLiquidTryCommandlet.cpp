@@ -616,6 +616,41 @@ namespace SomaLiquidTry
 			}
 		}
 		On.Finds(Reads > 0 && Astray.IsEmpty(), FString::Printf(TEXT("the materials of several liquids drawn as one read %d numbers of a look at their places in the table%s%s"), Reads, Astray.IsEmpty() ? TEXT("") : TEXT("; all but these, make them again (-run=SomaLiquidLooks):"), *Astray));
+
+		// A column that takes on a second look reads each number of a look twice, once for each (ColumnTwoLooks). Of one that was made before a number was added to FSomaLiquidLook, or that isn't there, some have no second.
+		const auto Named2 = [](const ESomaLiquidSurface Of)
+		{
+			TSet<FName> Out;
+			TArray<FMaterialParameterInfo> Numbers, Colours;
+			TArray<FGuid> Not;
+			if (const UMaterialInterface* const Base = USomaLiquidMaterials::BaseMaterial(Of))
+			{
+				Base->GetAllScalarParameterInfo(Numbers, Not);
+				Base->GetAllVectorParameterInfo(Colours, Not);
+			}
+			for (const FMaterialParameterInfo& Each : Numbers)
+			{
+				Out.Add(Each.Name);
+			}
+			for (const FMaterialParameterInfo& Each : Colours)
+			{
+				Out.Add(Each.Name);
+			}
+			return Out;
+		};
+		const TSet<FName> InBoth = Named2(ESomaLiquidSurface::ColumnTwoLooks);
+		int32 Twice = 0;
+		FString Once;
+		for (const FName Each : Named2(ESomaLiquidSurface::Column))
+		{
+			if (FSomaLiquidLook::StaticStruct()->FindPropertyByName(Each))
+			{
+				const bool bHas = InBoth.Contains(FName(*(TEXT("Second") + Each.ToString())));
+				Twice += bHas ? 1 : 0;
+				Once += bHas ? FString() : TEXT(" ") + Each.ToString();
+			}
+		}
+		On.Finds(Twice > 0 && Once.IsEmpty(), FString::Printf(TEXT("a column with a second look reads %d numbers of a look for both%s%s"), Twice, Once.IsEmpty() ? TEXT("") : TEXT("; all but these, make its material again (-run=SomaLiquidLooks -Only=ColumnTwoLooks):"), *Once));
 	}
 
 	/** A thin film of a dark liquid: it is seen into further, the thinner it is to look, and the patches of its sheen cover as much as they are told to, however thin it is. */
@@ -1577,6 +1612,19 @@ int32 USomaLiquidTryCommandlet::Main(const FString& Params)
 		On.Finds(bNamed && bAlone && SlimeGiven.Look.Metal > 0.5f && SlimeGiven.Behaviour.Viscosity == Clear.Behaviour.Viscosity && SlimeGiven.Name == Clear.Name && SlimeAgain.Look.Metal < 0.5f && SlimeAgain.Look.Colour == Clear.Look.Colour,
 			FString::Printf(TEXT("the slime as a preset with a look of the game's own: in that look by its preset %s, by its name %s, honey as it was %s, and once that is forgotten its own again %s"),
 				SlimeGiven.Look.Metal > 0.5f ? TEXT("yes") : TEXT("no"), bNamed ? TEXT("yes") : TEXT("no"), bAlone ? TEXT("yes") : TEXT("no"), SlimeAgain.Look.Metal < 0.5f ? TEXT("yes") : TEXT("no")));
+	}
+
+	// What a wash of one liquid takes along of another: thin liquids rinse everything off, a thick one only what is no stickier than itself.
+	{
+		const auto Takes = [](ESomaLiquidPreset One, ESomaLiquidPreset Other) { return USomaLiquids::Preset(One).Behaviour.TakesAlong(USomaLiquids::Preset(Other).Behaviour); };
+		const bool bRinse = Takes(ESomaLiquidPreset::Water, ESomaLiquidPreset::Glue) && Takes(ESomaLiquidPreset::Iridescent, ESomaLiquidPreset::Glue) && Takes(ESomaLiquidPreset::Water, ESomaLiquidPreset::Oil);
+		const bool bLeave = !Takes(ESomaLiquidPreset::Oil, ESomaLiquidPreset::Glue) && !Takes(ESomaLiquidPreset::Honey, ESomaLiquidPreset::Glue) && !Takes(ESomaLiquidPreset::Slime, ESomaLiquidPreset::Glue)
+			&& !Takes(ESomaLiquidPreset::Quicksilver, ESomaLiquidPreset::Glue);
+		const bool bOver = Takes(ESomaLiquidPreset::Glue, ESomaLiquidPreset::Slime) && Takes(ESomaLiquidPreset::Slime, ESomaLiquidPreset::Honey) && Takes(ESomaLiquidPreset::Honey, ESomaLiquidPreset::Oil);
+		FSomaLiquid Solvent = USomaLiquids::Preset(ESomaLiquidPreset::Oil);
+		const bool bTold = USomaLiquids::SetByName(Solvent, TEXT("bRinses"), TEXT("true")) && Solvent.Behaviour.TakesAlong(USomaLiquids::Preset(ESomaLiquidPreset::Glue).Behaviour);
+		On.Finds(bRinse && bLeave && bOver && bTold, FString::Printf(TEXT("water rinses glue and oil off: %s; oil, honey, slime and quicksilver leave glue where it is: %s; a stickier liquid takes a less sticky one along: %s; an oil that is told to rinse takes glue off: %s"),
+			bRinse ? TEXT("yes") : TEXT("no"), bLeave ? TEXT("yes") : TEXT("no"), bOver ? TEXT("yes") : TEXT("no"), bTold ? TEXT("yes") : TEXT("no")));
 	}
 
 	// What is thick lies round over whoever comes out of it, and is not their cast: two poles as thick as arms and a hand's breadth from each other, that press it out by 9 cm at a walk.

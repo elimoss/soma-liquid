@@ -19,6 +19,7 @@
 #include "Materials/MaterialExpressionPreviousFrameSwitch.h"
 #include "Materials/MaterialExpressionPreSkinnedNormal.h"
 #include "Materials/MaterialExpressionPreSkinnedPosition.h"
+#include "Materials/MaterialExpressionLinearInterpolate.h"
 #include "Materials/MaterialExpressionScalarParameter.h"
 #include "Materials/MaterialExpressionSceneTexture.h"
 #include "Materials/MaterialExpressionSingleLayerWaterMaterialOutput.h"
@@ -99,6 +100,8 @@ namespace
 		bool bMixed = false;
 		/** For a metal: solid (Solid). */
 		bool bSolid = false;
+		/** For a column of two looks: a number of the look is between those of both (Between). */
+		bool bTwoLooks = false;
 
 		template <typename T>
 		T* Add()
@@ -171,6 +174,36 @@ namespace
 			Mask->B = bColour || Part == 2;
 			Mask->A = !bColour && Part == 3;
 			return Mask;
+		}
+
+		/** Between a number, or a colour, of a column's second look (a parameter of its name with "Second" before it) and that of its first: by the red of the vertex colour, which is 1 where it has the first. */
+		UMaterialExpression* Between(UMaterialExpression* First, FName Name)
+		{
+			const FName Its(*(TEXT("Second") + Name.ToString()));
+			UMaterialExpression* Second = nullptr;
+			if (const UMaterialExpressionVectorParameter* const Colour = Cast<UMaterialExpressionVectorParameter>(First))
+			{
+				UMaterialExpressionVectorParameter* Given = Add<UMaterialExpressionVectorParameter>();
+				Given->ParameterName = Its;
+				Given->DefaultValue = Colour->DefaultValue;
+				Given->Group = TEXT("Second look");
+				Second = Given;
+			}
+			else
+			{
+				UMaterialExpressionScalarParameter* Given = Add<UMaterialExpressionScalarParameter>();
+				Given->ParameterName = Its;
+				Given->DefaultValue = CastChecked<UMaterialExpressionScalarParameter>(First)->DefaultValue;
+				Given->Group = TEXT("Second look");
+				Second = Given;
+			}
+			int32 Red = 0;
+			UMaterialExpression* const Told = Source(TEXT("ToldR"), Red);
+			UMaterialExpressionLinearInterpolate* Is = Add<UMaterialExpressionLinearInterpolate>();
+			Is->A.Connect(0, Second);
+			Is->B.Connect(0, First);
+			Is->Alpha.Connect(Red, Told);
+			return Is;
 		}
 
 		/**
@@ -271,6 +304,10 @@ namespace
 					Given->DefaultValue = Number ? Number->GetPropertyValue_InContainer(&AsItComes) : Name == TEXT("RidesShow") ? 1.f : 0.f;
 					Given->Group = Number ? TEXT("Look") : TEXT("Drawn");
 					Fresh = Given;
+				}
+				if (bTwoLooks && (Found || Name == TEXT("LitDeep")))
+				{
+					Fresh = Between(Fresh, Name);
 				}
 			}
 			Nodes.Add(Name, Fresh);
@@ -587,16 +624,22 @@ namespace
 	}
 
 	/**
-	 * Where each corner of a loose liquid's skin was in the frame before: as far back as it goes in one, which its colour says (SomaLiquidGoes.ush, and why it has to). In the frame that is drawn it is moved by nothing.
+	 * How far off each corner of a loose liquid's skin was in the frame before: as far back as it goes in one, which its colour says (SomaLiquidGoes.ush, and why it has to). In the frame that is drawn: nothing.
 	 */
-	void SomaLiquidLooksGoes(FSomaLiquidLooksGraph& Graph)
+	UMaterialExpression* SomaLiquidLooksWent(FSomaLiquidLooksGraph& Graph)
 	{
 		UMaterialExpressionCustom* Was = Graph.Code(CMOT_Float3, { TEXT("Blue=ToldB"), TEXT("Hides=ToldA") }, TEXT("return SomaLiquidGoes(Blue, Hides) * -View.DeltaTime;"));
 		Was->IncludeFilePaths.Add(TEXT("/Plugin/SomaLiquid/Private/SomaLiquidGoes.ush"));
 		UMaterialExpressionPreviousFrameSwitch* Which = Graph.Add<UMaterialExpressionPreviousFrameSwitch>();
 		Which->CurrentFrame.Connect(0, Graph.Add<UMaterialExpressionConstant3Vector>());
 		Which->PreviousFrame.Connect(0, Was);
-		Graph.Material->GetEditorOnlyData()->WorldPositionOffset.Connect(0, Which);
+		return Which;
+	}
+
+	/** The same for a skin that nothing else moves the corners of. */
+	void SomaLiquidLooksGoes(FSomaLiquidLooksGraph& Graph)
+	{
+		Graph.Material->GetEditorOnlyData()->WorldPositionOffset.Connect(0, SomaLiquidLooksWent(Graph));
 	}
 
 	/**
@@ -801,9 +844,10 @@ namespace
 	bool SomaLiquidLooksLoose(ESomaLiquidSurface As)
 	{
 		const bool bWornMetal = As == ESomaLiquidSurface::WornMetal, bWorn = As == ESomaLiquidSurface::Worn || bWornMetal, bMetal = As == ESomaLiquidSurface::Metal || bWornMetal;
-		const bool bMixed = As == ESomaLiquidSurface::Mixed, bLayer = As == ESomaLiquidSurface::Layer, bColumn = As == ESomaLiquidSurface::Column;
-		FSomaLiquidLooksGraph Graph = SomaLiquidLooksBegin(bWornMetal ? TEXT("M_SomaLiquidWornMetal") : bWorn ? TEXT("M_SomaLiquidWorn") : bLayer ? TEXT("M_SomaLiquidLayer") : bMixed ? TEXT("M_SomaLiquidMixed") : bMetal ? TEXT("M_SomaLiquidMetal") : bColumn ? TEXT("M_SomaLiquidColumn") : TEXT("M_SomaLiquidLoose"));
+		const bool bMixed = As == ESomaLiquidSurface::Mixed, bLayer = As == ESomaLiquidSurface::Layer, bTwoLooks = As == ESomaLiquidSurface::ColumnTwoLooks, bColumn = As == ESomaLiquidSurface::Column || bTwoLooks;
+		FSomaLiquidLooksGraph Graph = SomaLiquidLooksBegin(bWornMetal ? TEXT("M_SomaLiquidWornMetal") : bWorn ? TEXT("M_SomaLiquidWorn") : bLayer ? TEXT("M_SomaLiquidLayer") : bMixed ? TEXT("M_SomaLiquidMixed") : bMetal ? TEXT("M_SomaLiquidMetal") : bTwoLooks ? TEXT("M_SomaLiquidColumnTwoLooks") : bColumn ? TEXT("M_SomaLiquidColumn") : TEXT("M_SomaLiquidLoose"));
 		Graph.bMixed = bMixed;
+		Graph.bTwoLooks = bTwoLooks;
 		UMaterial* Material = Graph.Material;
 		Material->TwoSided = false;
 		Material->SetShadingModel(MSM_SingleLayerWater);
@@ -921,7 +965,7 @@ namespace
 				Given->ParameterName = Name;
 				Given->DefaultValue = FLinearColor(0.f, 0.f, 0.f, 0.f);
 				Given->Group = TEXT("Drawn");
-				Graph.Nodes.Add(Name, Given);
+				Graph.Nodes.Add(Name, Graph.bTwoLooks && FName(Name) == TEXT("LitIn") ? Graph.Between(Given, Name) : Given);
 			}
 		};
 		if (bColumn)
@@ -2188,13 +2232,15 @@ namespace
 			Given(Made, TEXT("Turn"), Four(TEXT("Turn"), FLinearColor(0.f, 0.f, 0.f, 1.f)), 5);
 			Given(Made, TEXT("Half"), Four(TEXT("Half"), FLinearColor(100.f, 100.f, 10.f, 10.f)), 5);
 			Given(Made, TEXT("Its"), Four(TEXT("Its"), FLinearColor(1.f, 4.f, 1.f, 3.f)), 5);
-			Given(Made, TEXT("Shows"), Four(TEXT("Shows"), FLinearColor(0.85f, 0.3f, 0.8f, 0.5f)), 5);
+			Given(Made, TEXT("Shows"), Four(TEXT("Shows"), FLinearColor(0.85f, 0.6f, 0.9f, 0.45f)), 5);
 			Given(Made, TEXT("More"), Four(TEXT("More"), FLinearColor(0.5f, 0.5f, 0.f, 3.f)), 5);
 			Given(Made, TEXT("Joints"), Four(TEXT("Joints"), FLinearColor(5.f, 0.8f, 0.f, 0.f)), 5);
+			Given(Made, TEXT("Strays"), Four(TEXT("Strays"), FLinearColor(0.f, 20.f, 0.f, 0.f)), 5);
 			return Made;
 		};
 		UMaterialExpressionCustom* Onto = Node({ TEXT("Faces"), TEXT("Said") },
-			TEXT("return SomaMeltedOnto(float4(From0, From1), Faces, GetTranslatedWorldPosition(Parameters), Middle, PhotoDeep, PhotoDeepSampler, Turn, Half, Its, More);"));
+			TEXT("return SomaMeltedOnto(float4(From0, From1), Faces, GetTranslatedWorldPosition(Parameters), Went, Middle, PhotoDeep, PhotoDeepSampler, Turn, Half, Its, More);"));
+		Given(Onto, TEXT("Went"), SomaLiquidLooksWent(Graph), 0);
 		// (where a point of the skin is, and where it was before the vertices were moved: by that alone both know alike how far it has gone)
 		UMaterialExpressionWorldPosition* Was = Graph.Add<UMaterialExpressionWorldPosition>();
 		Was->WorldPositionShaderOffset = WPT_CameraRelativeNoOffsets;
@@ -2202,7 +2248,7 @@ namespace
 		UMaterialExpressionCustom* Look = Node({ TEXT("Faces"), TEXT("Looks"), TEXT("Said"), TEXT("World"), TEXT("Red=ToldR"), TEXT("Green=ToldG"), TEXT("Chilled"), TEXT("Frosts") }, TEXT(
 			"const float3 X = DDX(GetTranslatedWorldPosition(Parameters)), Y = DDY(GetTranslatedWorldPosition(Parameters));\n"
 			"const float3 Own = SomaMeltedLook(float4(From0, From1), Faces, Looks, GetTranslatedWorldPosition(Parameters), Was, Middle, PhotoColour, PhotoColourSampler, PhotoRelief, PhotoReliefSampler, PhotoDeep, PhotoDeepSampler,\n"
-			"	PhotoRest, PhotoRestSampler, Turn, Half, Its, Shows, More, Joints, OutFaces, OutRough, OutShines, OutOpen, OutMetal, OutInto);\n"
+			"	PhotoRest, PhotoRestSampler, Turn, Half, Its, Shows, More, Joints, Strays, OutFaces, OutRough, OutShines, OutOpen, OutMetal, OutInto);\n"
 			"return SomaMeltedFrosted(Own, World, OutFaces, normalize(Looks), max(length(X), length(Y)), saturate(1.0 - Red) * Chilled, saturate(1.0 - Green) * Chilled, Frosts, OutRough, OutShines, OutOpen, OutMetal);"));
 		Given(Look, TEXT("Was"), Was, 0);
 		for (const TPair<const TCHAR*, ECustomMaterialOutputType>& Each : { TPair<const TCHAR*, ECustomMaterialOutputType>(TEXT("OutFaces"), CMOT_Float3), TPair<const TCHAR*, ECustomMaterialOutputType>(TEXT("OutRough"), CMOT_Float1),
@@ -2396,6 +2442,7 @@ int32 USomaLiquidLooksCommandlet::Main(const FString& Params)
 	{
 		{ TEXT("Loose"), [] { return SomaLiquidLooksLoose(ESomaLiquidSurface::Loose); } },
 		{ TEXT("Column"), [] { return SomaLiquidLooksLoose(ESomaLiquidSurface::Column); } },
+		{ TEXT("ColumnTwoLooks"), [] { return SomaLiquidLooksLoose(ESomaLiquidSurface::ColumnTwoLooks); } },
 		{ TEXT("Mixed"), [] { return SomaLiquidLooksLoose(ESomaLiquidSurface::Mixed); } },
 		{ TEXT("Layer"), [] { return SomaLiquidLooksLoose(ESomaLiquidSurface::Layer); } },
 		{ TEXT("Film"), [] { return SomaLiquidLooksFilm(false); } },

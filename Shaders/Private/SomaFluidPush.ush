@@ -42,7 +42,7 @@ void LeansCS(uint i : SV_DispatchThreadID)
 		return;
 	}
 	const float3 P = AtNow[i].xyz;
-	const uint Solid = asuint(TouchGoing[i].w), Has = NearNum[i];
+	const uint Solid = OnWhich(asuint(TouchGoing[i].w)), Has = NearNum[i];
 	const float Off = TouchFaces[i].w;
 	const bool bTouches = Solid != NOTHING && Off < Spacing;
 	float Least = bTouches ? Off : 1.e9f;

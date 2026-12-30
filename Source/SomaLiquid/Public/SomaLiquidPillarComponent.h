@@ -129,6 +129,16 @@ public:
 	float TouchesAgainIn = 0.5f;
 
 	/**
+	 * A column of a liquid that rinses (FSomaLiquidBehaviour::bRinses: water and what is as thin) washes the body that is in it: glue, honey and any other liquid come off the skin that is inside the column, and that skin is wet afterwards.
+	 * Off, or with a liquid that doesn't rinse: a body leaves the column as it came in. For a game's own things on a body there is USomaLiquids::OnBodyWashed.
+	 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Soma|Touch", meta = (EditCondition = "bParts"))
+	bool bWashes = true;
+	/** How fast that goes (1/s). With 12, nine tenths of a liquid are off after 0.2 s in the column. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Soma|Touch", meta = (ClampMin = "0", EditCondition = "bParts && bWashes"))
+	float WashesBy = 12.f;
+
+	/**
 	 * What is struck out of the column becomes drops; the edge of the cube that one of them stands for (cm); and how many times the volume that is struck out flies off, for the look of the splash.
 	 * What falls back into the column is gone, and the rest dries up within two seconds. While no player sees the column, none are thrown.
 	 */
@@ -186,9 +196,13 @@ public:
 	UFUNCTION(BlueprintCallable, Category = "Soma")
 	void EndReach();
 
-	/** The liquid spreads over somebody's body, beginning where it is nearest to From (the world) and at so many cm/s, and lies over it wherever it moves. LetOff: it falls back into the column. */
+	/**
+	 * The liquid spreads over somebody's body, beginning where it is nearest to From (the world) and at so many cm/s, and lies over it wherever it moves. LetOff: it falls back into the column.
+	 * OutTo: only so far out of the column (cm), and less and less on the way there, so that it closes like a collar round a limb that sticks out further. 0: however far out the body is. (A slender limb far out in the open is too thin for the
+	 * grid of the surface, which then stands about it in flat blades.)
+	 */
 	UFUNCTION(BlueprintCallable, Category = "Soma")
-	void Engulf(AActor* Who, FVector From, float Pace = 600.f);
+	void Engulf(AActor* Who, FVector From, float Pace = 600.f, float OutTo = 0.f);
 	UFUNCTION(BlueprintCallable, Category = "Soma")
 	void LetOff(AActor* Who);
 
@@ -254,6 +268,8 @@ private:
 	void Wakes();
 	/** Its rods for this frame, with those of the arm and of whoever it lies over. True: somebody is near. */
 	bool Gathers(double Dt);
+	/** What it washes off the bodies in it, in this round of washes. */
+	void Washes();
 	/** Its grid lies closer on the side to which it reaches out. */
 	void Faces(double Dt);
 	bool MakesLoose();

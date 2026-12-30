@@ -72,6 +72,23 @@ bool SetIn(uint Is)
 	return (Is & 0x10000) != 0;
 }
 
+// Which solid a particle touches or lies on, and how much that bends there, in one number: the highest eight bits are FSomaFluidTouch::Bends (OnBends: as a share of one), the others are which. NOTHING: none.
+
+uint OnAs(uint Solid, uint Bends)
+{
+	return Solid == NOTHING ? NOTHING : (Solid & 0xFFFFFFu) | (Bends << 24);
+}
+
+uint OnWhich(uint Is)
+{
+	return Is == NOTHING ? NOTHING : Is & 0xFFFFFFu;
+}
+
+float OnBends(uint Is)
+{
+	return Is == NOTHING ? 0.f : float(Is >> 24) / 254.f;
+}
+
 // ---- Small things
 
 /** How much a particle counts for at so far from another (the square of that, as a share of the reach): SomaFluidCounts. */

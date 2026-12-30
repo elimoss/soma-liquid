@@ -31,10 +31,11 @@ float WideCell;
 // Which of the map's four each liquid is (four bits a liquid).
 uint2 ChannelOf;
 
-// Painted by how wet each vertex is: that, and which of the map's four it is wet with. Dried: how much less of each of
-// the four there is than there was (out of 255). Over all the tiles, so many groups in a row.
+// Painted by how wet each vertex is: that, and which of the map's four it is wet with (Channel). Bares, if it isn't 0: a bit for each of the four that are taken off the vertices by so much instead, with the others left as they are.
+// Dried: how much less of each of the four there is than there was (out of 255). Over all the tiles, so many groups in a row.
 StructuredBuffer<float> HowWet;
 uint Channel;
+uint Bares;
 uint4 Less;
 uint GroupsAcross;
 // A copy of a map of the same lay, that is taken over as it is.
@@ -279,7 +280,7 @@ void WetPaintCS(uint3 Group : SV_GroupID, uint k : SV_GroupIndex)
 	Wet(Texel, Wets / max(All, 1.f), min(All, 1.f));
 }
 
-/** Wets the whole surface as wet as its vertices are said to be. */
+/** Wets the whole surface as wet as its vertices are said to be, or takes so much of some of the four off it. */
 [numthreads(64, 1, 1)]
 void WetVerticesCS(uint3 Group : SV_GroupID, uint k : SV_GroupIndex)
 {
@@ -293,7 +294,13 @@ void WetVerticesCS(uint3 Group : SV_GroupID, uint k : SV_GroupIndex)
 	const float2 Shares = float2(Packed & 0xFFFFu, Packed >> 16) / 65535.f;
 	const float A = HowWet[Corners[First]], B = HowWet[Corners[First + 1]], C = HowWet[Corners[First + 2]];
 	const float Much = saturate(A + (B - A) * Shares.x + (C - A) * Shares.y);
-	if (Much > 0.f)
+	if (Much > 0.f && Bares != 0)
+	{
+		// (no more than that is left of each, however often it is said)
+		const uint Was = Kept[Texel];
+		Keep(Texel, Was, min(Opened(Was), 1.f - Much * float4(Bares & 1u, (Bares >> 1) & 1u, (Bares >> 2) & 1u, (Bares >> 3) & 1u)));
+	}
+	else if (Much > 0.f)
 	{
 		Wet(Texel, Much * float4(Channel == 0, Channel == 1, Channel == 2, Channel == 3), Much);
 	}

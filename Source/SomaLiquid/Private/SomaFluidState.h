@@ -206,6 +206,16 @@ struct FSomaFluidMoved
 	uint32 Stamp = 0;
 };
 
+/** What a particle that is put in lies on from its first step on (USomaFluidComponent::AddLying). */
+struct FSomaFluidLain
+{
+	/** Where the surface is, from the particle's middle (cm). Zero: it lies on nothing that is known. */
+	FVector3f Off = FVector3f::ZeroVector;
+	/** The skinned mesh whose surface that is, and the vertex of it at that place. None: only the place is known. */
+	TWeakObjectPtr<const USkinnedMeshComponent> Mesh;
+	int32 Vertex = INDEX_NONE;
+};
+
 /** A particle asked for while a step was being worked out beside the game: it goes in when that step is taken up. */
 struct FSomaFluidPoured
 {
@@ -221,6 +231,7 @@ struct FSomaFluidPoured
 	/** How cold it is, and for how long it stays so (FSomaFluidSolver::Cold and Stays). */
 	float Cold = 0.f;
 	float Stays = 0.f;
+	FSomaFluidLain Lies;
 };
 
 namespace SomaFluidFilm
@@ -559,6 +570,8 @@ struct FSomaFluidState
 	/** How cold what is being put in just now is, and for how long it stays so (FSomaFluidSolver::Cold and Stays; AddFrozen). */
 	float PutsCold = 0.f;
 	float PutsStays = 0.f;
+	/** And what it lies on (AddLying). */
+	FSomaFluidLain PutsOn;
 	TArray<FSomaOrbStruck> OrbsStruck;
 	TArray<FSomaOrbStruck> OrbsBurst;
 	/** USomaFluidComponent::GetClock. */

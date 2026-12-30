@@ -2,6 +2,7 @@
 // FSomaFluidSolver::Shape (SomaFluidSolver.cpp), which says why each part is as it is.
 
 #include "SomaFluidCommon.ush"
+#include "SomaFluidSolids.ush"
 
 // ---- What the last step left (as SomaFluidStep.usf has it)
 
@@ -18,7 +19,7 @@ RWStructuredBuffer<uint> NearNum;
 // ---- What is found
 
 // What lies on a solid: which way that faces under it, w: how far over it the particle is; how it goes there, w: how
-// much of the particle lies so (0 to 1); which solid that is and which point of it. As a round reads and leaves them.
+// much of the particle lies so (0 to 1); which solid that is, with how much it bends there (OnAs), and which point of it. As a round reads and leaves them.
 RWStructuredBuffer<float4> LieFrom;
 RWStructuredBuffer<float4> LieGoesFrom;
 RWStructuredBuffer<uint2> LieOnFrom;
@@ -332,7 +333,7 @@ void ShapeCS(uint i : SV_DispatchThreadID)
 	if (Lies > 0.01f)
 	{
 		const float3 Way = Under.xyz, Foot = P - Way * Under.w;
-		float Company = 0.f, Bent = 0.f, Apart = 0.f;
+		float Company = 0.f, Bent = 0.f, Apart = 0.f, Held = 0.f;
 		for (k = 0; k < Has; ++k)
 		{
 			const uint j = Near[NearAt(i, k)];
@@ -342,7 +343,9 @@ void ShapeCS(uint i : SV_DispatchThreadID)
 				continue;
 			}
 			const float4 Other = LieFrom[j];
-			const float3 Turns = Other.xyz - Way, Off = AtNow[j].xyz - Other.xyz * Other.w - Foot;
+			const float3 There = AtNow[j].xyz, Turns = Other.xyz - Way, Off = There - Other.xyz * Other.w - Foot, By = P - There;
+			const float Lift = dot(By, Other.xyz);
+			Held = max(Held, Theirs * Eased(0.3f * Rest, 0.7f * Rest, Lift) * (1.f - Eased(0.5f * Rest, Rest, sqrt(max(dot(By, By) - Lift * Lift, 0.f)))));
 			Company += Theirs;
 			Bent += Theirs * dot(Turns, Turns);
 			Apart += Theirs * (dot(Off, Off) + 0.25f * Rest * Rest);
@@ -357,11 +360,23 @@ void ShapeCS(uint i : SV_DispatchThreadID)
 			Across = lerp(Across, 2.2f * Spaced, Wet);
 			Film = lerp(Film, 1.f, Wet);
 		}
-		if (Apart > 1.e-5f && Bent > 1.e-8f * Apart)
+		const bool bByThem = Apart > 1.e-5f && Bent > 1.e-8f * Apart;
+		const float Bends = OnBends(LieOnFrom[i].x);
+		if (bByThem || Bends > 0.f)
 		{
-			const float Flat = 0.5f * sqrt(Apart / Bent);
+			const float Flat = min(bByThem ? 0.5f * sqrt(Apart / Bent) : 1.e9f, Bends > 0.f ? 0.24f * Rest / sqrt(Bends) : 1.e9f), LiesFlat = Eased(0.8f * Rest, 1.3f * Rest, Flat);
 			Across = min(Across, max(Flat, Rest));
-			Lies *= Eased(0.8f * Rest, 1.3f * Rest, Flat);
+			const float Drop = Lies * (1.f - LiesFlat) * AsLayer;
+			Lies *= LiesFlat;
+			if (Drop > 0.01f)
+			{
+				// (a drop on what is too round for a layer is drawn on the point of it that is nearest)
+				const float4 There = PointNearest(OnWhich(LieOnFrom[i].x), P);
+				const float3 Goes = There.w > 0.f ? There.xyz - P : Way * -Under.w;
+				const float Away = length(Goes);
+				const float Hangs = clamp(Under.w - 0.45f * Rest, 0.f, 0.55f * Rest) * (1.f - Eased(1.2f * Rest, 1.6f * Rest, Under.w)) * (1.f - Held);
+				Middle += Goes * (Drop * (max(Away - Under.w, 0.f) + 0.15f * Rest + Hangs) / max(Away, 0.1f * Rest));
+			}
 		}
 		if (Lies > 0.01f)
 		{

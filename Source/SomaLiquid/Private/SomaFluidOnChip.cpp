@@ -29,6 +29,22 @@ static int32 SomaFluidNumber(float Bits)
 	return BitCast<int32>(Bits);
 }
 
+/** Which solid is touched and how much that bends there, in one number (OnAs, OnWhich and OnBends in SomaFluidCommon.ush): FSomaFluidTouch::Solid and Bends. */
+static int32 SomaFluidOnAs(int32 Solid, uint8 Bends)
+{
+	return Solid == INDEX_NONE ? INDEX_NONE : int32((uint32(Solid) & 0xFFFFFFu) | uint32(Bends) << 24);
+}
+
+static int32 SomaFluidOnWhich(int32 Is)
+{
+	return Is == INDEX_NONE ? INDEX_NONE : int32(uint32(Is) & 0xFFFFFFu);
+}
+
+static uint8 SomaFluidOnBends(int32 Is)
+{
+	return Is == INDEX_NONE ? 0 : uint8(uint32(Is) >> 24);
+}
+
 /**
  * One core more is called for so many particles, or points, on their way to the chip and back. Each is some dozens of numbers that are copied, and a thousand of them take a core some hundredths of a
  * millisecond: with one to every four thousand, sixteen thousand had five cores at work and no more.
@@ -376,7 +392,7 @@ bool FSomaFluidSolver::SendsToChip(float Dt, int32 Steps, const FSomaFluidSolids
 		// (one number for both: a whole one below 2^24 is kept as it is)
 		Liquid.CarriedOn[k] = SomaFluidFour(bOn ? CarriedOn[i] : FVector3f::ZeroVector, float(Veins[i]) + 65536.f * float(FMath::RoundToInt32(255.f * (1.f - FMath::Clamp(Shows[i], 0.f, 1.f)))));
 		Liquid.TouchFaces[k] = SomaFluidFour(Touch.Faces, Touch.Distance);
-		Liquid.TouchGoing[k] = SomaFluidFour(Touch.Going, SomaFluidBits(Touch.Solid));
+		Liquid.TouchGoing[k] = SomaFluidFour(Touch.Going, SomaFluidBits(SomaFluidOnAs(Touch.Solid, Touch.Bends)));
 	});
 	if (CutFrom.Num() == Count && Frame.Skins.ContainsByPredicate([](const FSomaFluidGpuFrame::FSkin& Each) { return Each.To.IsValid() && Each.To->bCut; }))
 	{
@@ -525,7 +541,8 @@ bool FSomaFluidSolver::TakesFromChip()
 		Touch.Faces = SomaFluidThree(Liquid.TouchFaces[k]);
 		Touch.Distance = Liquid.TouchFaces[k].W;
 		Touch.Going = SomaFluidThree(Liquid.TouchGoing[k]);
-		Touch.Solid = SomaFluidNumber(Liquid.TouchGoing[k].W);
+		Touch.Solid = SomaFluidOnWhich(SomaFluidNumber(Liquid.TouchGoing[k].W));
+		Touch.Bends = SomaFluidOnBends(SomaFluidNumber(Liquid.TouchGoing[k].W));
 		Touch.Element = int32(Liquid.TouchPart[k]);
 		Neighbours[i] = uint8(Liquid.NearNum[k]);
 		if (bNear)
@@ -632,7 +649,7 @@ bool FSomaFluidSolver::TakesFromChip()
 			Rides[i] = Liquid.LiesGoing[k].W;
 			RideOff[i] = SomaFluidThree(Lies) * -Lies.W;
 			RideGoing[i] = SomaFluidThree(Liquid.LiesGoing[k]);
-			RideSolid[i] = Liquid.LiesOn[k].X;
+			RideSolid[i] = SomaFluidOnWhich(Liquid.LiesOn[k].X);
 			RideElement[i] = Liquid.LiesOn[k].Y;
 			FilmThick[i] = Rides[i] > 0.05f ? Liquid.Deep[k].Y : Spacing;
 			if (bBack)
@@ -790,7 +807,7 @@ void FSomaFluidSolver::ChecksChip(float Dt, const FSomaFluidSolids& Solids, int3
 	Substep(Dt, Solids, 0, Of);
 	const double HereTook = FPlatformTime::Seconds() - Here;
 	// (shaped here from where the step here left it, which is where the one there did, to the last few digits)
-	Shape();
+	Shape(true, &Solids);
 	const double ShapeTook = FPlatformTime::Seconds() - Here - HereTook;
 	double OffSum = 0.0, SpeedSum = 0.0;
 	float OffMost = 0.f, SpeedMost = 0.f, CrowdMost = 0.f, BareMost = 0.f;

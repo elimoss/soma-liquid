@@ -102,8 +102,11 @@ public:
 		const TSharedPtr<FSomaThickCoatGpu, ESPMode::ThreadSafe>& Coat = nullptr, const FVector4f& Thick = FVector4f(0.f, 0.f, 0.f, 0.f));
 	/** Hands its lay over to the chip and sets aside there what it keeps for each texel: 16 bytes a texel, 40 MB for all of a body's skin. Left until something is painted, the chip stands still for that in the very frame that the first drop lies on it. */
 	void MakesReady(TFunction<FRHITexture*()>&& Target);
-	/** Wets it with one of its four (Channel) as wet as each vertex is said to be (0 to 1). */
-	void PaintVertices(TFunction<FRHITexture*()>&& Target, TArray<float>&& HowWet, uint32 Channel);
+	/**
+	 * Wets it with one of its four (Channel) as wet as each vertex is said to be (0 to 1). Bares, if it isn't 0: a bit for each of the four that are taken off each vertex by so much instead (1: wholly). The others stay as they
+	 * are, and Channel is not looked at.
+	 */
+	void PaintVertices(TFunction<FRHITexture*()>&& Target, TArray<float>&& HowWet, uint32 Channel, uint32 Bares = 0);
 	/** Dries it by so much of each of the four (out of 255). */
 	void Dries(TFunction<FRHITexture*()>&& Target, const FUintVector4& Less);
 	/** It has what that one has from now on, whatever it had: one that was copied of a map of the same lay (Copies). */

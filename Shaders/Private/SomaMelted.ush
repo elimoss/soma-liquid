@@ -23,6 +23,7 @@
  *                Specular); how hard it has set again (0 to 1); and how far apart the liquid's particles lie (cm)
  *   Joints       how deep the thing's joints are drawn under its surface at the most (cm; many materials draw them deeper than the mesh is); how much of their dark stays on what is molten; how far past the thing
  *                the photograph goes, where what is round it lies over the liquid's edge (cm); and how much higher its pattern is seen than it says that it lies (cm, SomaMeltStands.h)
+ *   Strays       of what has come out of it, molten: how light it is at the least (0: as dark as the thing is); and how high over the thing it is all of that (cm)
  *
  * What of it has got cold has frost on it, as all loose liquid has (SomaLiquidFrost.ush): SomaMeltedFrosted lays that over what SomaMeltedLook gives.
  */
@@ -83,11 +84,14 @@ float SomaMeltedThere(float4 From, float3 Is, float4 Its)
 	return smoothstep(Its.z, Its.w, length(Is - From.xyz));
 }
 
-/** For the vertices: where nothing has moved yet, onto the surface that the thing itself had there (cm, the world's axes). */
-float3 SomaMeltedOnto(float4 From, float3 Faces, float3 Was, float3 Middle, Texture2D Deep, SamplerState DeepSampler, float4 Turn, float4 Half, float4 Its, float4 More)
+/**
+ * For the vertices: where nothing has moved yet, onto the surface that the thing itself had there (cm, the world's axes). And in the frame before, as far off that as what has moved went since then (Went, cm; nought in the frame that is
+ * drawn): by that Unreal knows what it saw of it in the last pictures, of which it makes this one (SomaLiquidGoes.ush). What hasn't moved is seen to stand still, whatever goes on in the liquid there.
+ */
+float3 SomaMeltedOnto(float4 From, float3 Faces, float3 Was, float3 Went, float3 Middle, Texture2D Deep, SamplerState DeepSampler, float4 Turn, float4 Half, float4 Its, float4 More)
 {
 	const float3 Out = normalize(Faces);
-	const float Solid = 1.0 - SomaMeltedThere(From, Was - Middle, Its);
+	const float Molten = SomaMeltedThere(From, Was - Middle, Its), Solid = 1.0 - Molten;
 	const int Sides = int(Its.x + 0.5);
 	float3 Onto = 0.0;
 #ifdef SHADOW_DEPTH_SHADER
@@ -128,7 +132,14 @@ float3 SomaMeltedOnto(float4 From, float3 Faces, float3 Was, float3 Middle, Text
 			}
 		}
 	}
-	return SomaMeltedTurned(float4(-Turn.xyz, Turn.w), Onto) * Solid;
+	return SomaMeltedTurned(float4(-Turn.xyz, Turn.w), Onto) * Solid + Went * Molten;
+}
+
+/** A colour, made as light as so (0 to 1) if it is darker than that (USomaMeltComponent::Colours does the same for what splashes and stays on skin). */
+float3 SomaMeltedLighter(float3 Its, float Least)
+{
+	const float Light = dot(Its, float3(0.2126, 0.7152, 0.0722));
+	return Light < Least ? (Light > 0.001 ? Its * (Least / Light) : Least) : Its;
 }
 
 /** Over how much of the thing its pattern is evened out in what has been dragged far from where it was (cm). */
@@ -176,7 +187,7 @@ float SomaMeltedInto(Texture2D Deep, SamplerState DeepSampler, FSomaMeltedSide I
  * what is seen there lies, along the way one looks (cm). Faces: as the liquid's skin does; Looks: the way to the eye.
  */
 float3 SomaMeltedLook(float4 From, float3 Faces, float3 Looks, float3 Is, float3 Was, float3 Middle, Texture2D Colour, SamplerState ColourSampler, Texture2D Relief, SamplerState ReliefSampler,
-	Texture2D Deep, SamplerState DeepSampler, Texture2D Rest, SamplerState RestSampler, float4 Turn, float4 Half, float4 Its, float4 Shows, float4 More, float4 Joints,
+	Texture2D Deep, SamplerState DeepSampler, Texture2D Rest, SamplerState RestSampler, float4 Turn, float4 Half, float4 Its, float4 Shows, float4 More, float4 Joints, float4 Strays,
 	inout float3 OutFaces, inout float OutRough, inout float OutShines, inout float OutOpen, inout float OutMetal, inout float OutInto)
 {
 	const int Sides = max(int(Its.x + 0.5), 1);
@@ -263,7 +274,8 @@ float3 SomaMeltedLook(float4 From, float3 Faces, float3 Looks, float3 Is, float3
 	// What of it is under the floor round the thing isn't seen, through that one's joints neither: those are drawn as deep as they are along the way one looks, and it would otherwise be in front of them.
 	const float2 Past = abs(Here.xy) - (Half.xy - Joints.z);
 	OutInto += Joints.z > 0.0 && max(Past.x, Past.y) > 0.0 && Here.z < Half.z + 0.3 ? 1.5 * Joints.x / max(Down, 0.1) : 0.0;
-	return Drawn * lerp(1.0, Shows.z, Wet) * lerp(1.0, Also.g, saturate(Joints.y) * Molten);
+	// (A dark floor is seen by the light that falls on it from above. What of it hangs on somebody's legs is seen from the side, where little of that gets to: in the floor's own colour that is a black lump, with nothing to tell its shape by.)
+	return SomaMeltedLighter(Drawn * lerp(1.0, Shows.z, Wet), Strays.x * Stirred * Wet * smoothstep(0.0, max(Strays.y, 0.1), Here.z - Half.z)) * lerp(1.0, Also.g, saturate(Joints.y) * Molten);
 }
 
 /**

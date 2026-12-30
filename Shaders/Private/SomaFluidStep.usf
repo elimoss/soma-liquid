@@ -1804,7 +1804,7 @@ bool Walks(uint i, const bool bTogether, uint t)
 		NextTo[i] = float4(Goes, 0.f);
 		MovedTo[i] = float4(Goes, 0.f);
 		TouchFaces[i] = float4(None.Faces, None.Distance);
-		TouchGoing[i] = float4(None.Going, asfloat(None.Solid));
+		TouchGoing[i] = float4(None.Going, asfloat(OnAs(None.Solid, None.Bends)));
 		TouchPart[i] = None.Element;
 		return true;
 	}
@@ -1892,7 +1892,7 @@ bool Walks(uint i, const bool bTogether, uint t)
 		NextTo[i] = float4(Ends, 0.f);
 		MovedTo[i] = float4(Ends + Kept, Touch.Solid != NOTHING && Touch.bMore ? 1.f : 0.f);
 		TouchFaces[i] = float4(Touch.Faces, Touch.Distance);
-		TouchGoing[i] = float4(Touch.Going, asfloat(Touch.Solid));
+		TouchGoing[i] = float4(Touch.Going, asfloat(OnAs(Touch.Solid, Touch.Bends)));
 		TouchPart[i] = Touch.Element;
 	}
 	return true;

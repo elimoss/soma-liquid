@@ -154,15 +154,29 @@ public:
 	UPROPERTY(Transient, BlueprintReadWrite, Category = "Soma")
 	TArray<TObjectPtr<UPrimitiveComponent>> Passes;
 
-	/** How rough it looks solid, and molten (0, a mirror, to 1); how much darker it is molten (1: no darker); and how much of its relief, joints and chips, is still seen on it then. */
+	/**
+	 * How rough it looks solid, and molten (0, a mirror, to 1); how much darker it is molten (1: no darker); and how much of its relief, joints and chips, is still seen on it then. (Molten at a roughness of 0.3 dark stone shows a lamp behind it
+	 * as a blaze some ten times as bright as at 0.6: gold leaf on a floor of a torch-lit hall, and no wet stone.)
+	 */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Soma|Look", meta = (ClampMin = "0", ClampMax = "1"))
 	float Rough = 0.85f;
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Soma|Look", meta = (ClampMin = "0", ClampMax = "1"))
-	float RoughMolten = 0.3f;
+	float RoughMolten = 0.6f;
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Soma|Look", meta = (ClampMin = "0", ClampMax = "2"))
-	float DarkMolten = 0.75f;
+	float DarkMolten = 0.9f;
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Soma|Look", meta = (ClampMin = "0", ClampMax = "1"))
 	float ReliefMolten = 0.45f;
+
+	/**
+	 * How light what has come out of it is at the least, molten (0 to 1): what hangs on the legs of whoever wades in it, what splashes out of it, and the coat that it leaves on them. Dark stone is seen by the light that falls on a floor from above;
+	 * on somebody's legs it is seen from the side, and in a dark place it would be black there, with nothing to tell its shape by. 0: as dark as the thing is.
+	 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Soma|Look", meta = (ClampMin = "0", ClampMax = "1"))
+	float LightMolten = 0.2f;
+
+	/** What colour it is taken to be all over until its photographs tell (GetTone), some ten pictures after they were taken: what splashes out of it by then is of that. Grey stone as it comes. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Soma|Look")
+	FLinearColor Likely = FLinearColor(0.115f, 0.108f, 0.098f);
 
 	/**
 	 * What its liquid is drawn in, where it looks as the thing did: a material of a game's own in place of the plugin's (M_SomaLiquidMelted, ESomaLiquidSurface::Melted). It is told all that that one is, by the same names: the
@@ -334,6 +348,8 @@ private:
 	void Paints();
 	/** Once it is known what colour the thing is all over, that is the colour of what its liquid leaves on skin. */
 	void Tones();
+	/** Has a look be that of a thing which is of such a colour all over, molten. */
+	void Colours(FSomaLiquidLook& Look, const FLinearColor& All) const;
 	/** Melts it: all at once, or from the place nearest to that. */
 	bool Melts(const FVector* From);
 	/** It melts on from there, for one frame. */

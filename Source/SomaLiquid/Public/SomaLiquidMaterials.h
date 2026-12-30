@@ -79,6 +79,11 @@ enum class ESomaLiquidSurface : uint8
 	 * The plugin draws its own liquids' coats in it. Not one to give a liquid.
 	 */
 	Thick,
+	/**
+	 * Experimental. The surface of a column that goes over from one look into another (M_SomaLiquidColumnTwoLooks; USomaLiquidColumnComponent::bSecondLook): Column, with each number of the second look as the parameter of its name with "Second" before it (ApplySecondLook), and between the two by the red of
+	 * the vertex colour (1: the first look). Where the plugin's content has none: Column.
+	 */
+	ColumnTwoLooks,
 };
 
 /** Experimental. A joint of somebody who is inside a creature made of liquid, for the skin that its mesh wears (USomaLiquidMaterials::PushWorn). All of it in the mesh's own space, as its bones are in it. */
@@ -148,6 +153,10 @@ public:
 	/** Sets a look's numbers on an instance of one of the plugin's liquid materials (each as the parameter of its name). */
 	UFUNCTION(BlueprintCallable, Category = "Soma|Liquid")
 	static void ApplyLook(UMaterialInstanceDynamic* To, const FSomaLiquidLook& Look, bool bLeft = false, bool bShallow = false);
+
+	/** Experimental. Sets the numbers of the second look on an instance of the material for a column of two looks (ESomaLiquidSurface::ColumnTwoLooks). */
+	UFUNCTION(BlueprintCallable, Category = "Soma|Liquid")
+	static void ApplySecondLook(UMaterialInstanceDynamic* To, const FSomaLiquidLook& Look);
 
 	/**
 	 * Somebody inside a creature pushes against the skin that its mesh wears (an instance of the plugin's material for that, ESomaLiquidSurface::Worn): each of their limbs, given as rows of joints, takes along the part of it that it pushes against, by

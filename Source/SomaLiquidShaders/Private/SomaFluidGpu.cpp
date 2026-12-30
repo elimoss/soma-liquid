@@ -154,7 +154,11 @@ BEGIN_SHADER_PARAMETER_STRUCT(FSomaFluidShapeParameters, )
 	SHADER_PARAMETER(float, Far)
 	SHADER_PARAMETER(float, Per)
 	SHADER_PARAMETER(FVector3f, Upward)
+	SHADER_PARAMETER(uint32, NumClouds)
 	SHADER_PARAMETER_SRV(StructuredBuffer<FSomaFluidStuffHere>, Stuffs)
+	SHADER_PARAMETER_SRV(StructuredBuffer<FSomaFluidCloudHere>, Clouds)
+	SHADER_PARAMETER_SRV(StructuredBuffer<uint>, CloudStart)
+	SHADER_PARAMETER_SRV(StructuredBuffer<float4>, CloudAt)
 	SHADER_PARAMETER_UAV(RWStructuredBuffer<float4>, AtNow)
 	SHADER_PARAMETER_UAV(RWStructuredBuffer<float4>, Going)
 	SHADER_PARAMETER_UAV(RWStructuredBuffer<float4>, CarriedOn)
@@ -871,6 +875,9 @@ BEGIN_SHADER_PARAMETER_STRUCT(FSomaFluidShapePassParameters, )
 	SHADER_PARAMETER_RDG_BUFFER_UAV_ARRAY(RWStructuredBuffer<uint>, Arrays, [ESomaFluidArray::Num])
 	SHADER_PARAMETER_RDG_BUFFER_UAV_ARRAY(RWStructuredBuffer<uint>, Shaped, [ESomaFluidShaped::Num])
 	SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint>, Stuffs)
+	SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint>, Clouds)
+	SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint>, CloudStart)
+	SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint>, CloudAt)
 END_SHADER_PARAMETER_STRUCT()
 
 /** What a skin is worked out in, and what of it is drawn. */
@@ -950,6 +957,9 @@ static void SomaFluidShapes(FSomaFluidTape& Cmd, const FSomaFluidShapePassParame
 	const auto View = [&Pass](int32 Which) { return Pass.Shaped[Which]->GetRHI(); };
 	const auto Own = [&Pass](int32 Which) { return Pass.Arrays[Which]->GetRHI(); };
 	By.Stuffs = Pass.Stuffs->GetRHI();
+	By.Clouds = Pass.Clouds->GetRHI();
+	By.CloudStart = Pass.CloudStart->GetRHI();
+	By.CloudAt = Pass.CloudAt->GetRHI();
 	By.AtNow = Own(ESomaFluidArray::AtNow);
 	By.Going = Own(ESomaFluidArray::Going);
 	By.CarriedOn = Own(ESomaFluidArray::CarriedOn);
@@ -1606,12 +1616,16 @@ public:
 			Shaping->Arrays[Which] = Pass->Arrays[Which];
 		}
 		Shaping->Stuffs = Pass->Given[ESomaFluidGiven::Stuffs];
+		Shaping->Clouds = Pass->Given[ESomaFluidGiven::Clouds];
+		Shaping->CloudStart = Pass->Given[ESomaFluidGiven::CloudStart];
+		Shaping->CloudAt = Pass->Given[ESomaFluidGiven::CloudAt];
 		FMemory::Memzero(ShapeBy);
 		ShapeBy.Count = uint32(Count);
 		ShapeBy.Spacing = Frame.Spacing;
 		ShapeBy.Far = Frame.Spacing / 0.6f;
 		ShapeBy.Per = 0.6f / Frame.Spacing;
 		ShapeBy.Upward = (-Frame.Gravity).GetSafeNormal(1.e-6f, FVector3f::UpVector);
+		ShapeBy.NumClouds = By.NumClouds;
 	}
 	void Shape(FSomaFluidTape& Cmd) const { SomaFluidShapes(Cmd, *Shaping, ShapeBy); }
 

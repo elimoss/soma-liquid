@@ -27,6 +27,9 @@ struct FSomaColumnPath
 	/** Whether the first and the last end lie in the open (on a ring neither does): the column is rounded off there, and nothing runs in or out. Any other end comes out of something solid. */
 	bool bOpenFirst = false;
 	bool bOpenLast = false;
+	/** Whether what such an end comes out of takes the liquid along as it moves. Otherwise that stays behind there as it does anywhere on the line. */
+	bool bFastFirst = false;
+	bool bFastLast = false;
 
 	/**
 	 * Lays the line through points, with a place about every Cell cm. Widths: the radius at each point (a single number: the same everywhere). bSmooth: a centripetal Catmull-Rom curve through all of them; otherwise straight
@@ -40,6 +43,8 @@ struct FSomaColumnPath
 
 	/** The share of its radius that the column has at a distance along the line (cm): 1, and less within one radius of an open end, as on a sphere. */
 	double CapAt(double Along) const;
+	/** How far the liquid can be off the line at a place of it (cm): so many of its radii, and less near an end that has it fast. */
+	double LagsAt(int32 n, double InRadii) const;
 	bool IsOpen() const { return !bRing && (bOpenFirst || bOpenLast); }
 
 	/** The line at a distance along it (cm), between places too. */

@@ -849,10 +849,22 @@ void FSomaPillarSheet::Reaches(double Seconds, TConstArrayView<FRod> Rods, const
 		{
 			const double Share = Many > 1 ? double(k) / double(Many - 1) : 0.0, Wide = FMath::Lerp(Rod.Radius, WideB, Share);
 			const FVector P = Rod.A + Along * Share;
-			Covers(P, Wide + ReachOver, ReachBeyond, Rod.Held, Wants);
-			if (Firm > 0.f)
+			double Lies = 1.0;
+			if (Rod.OutTo > 0.0)
 			{
-				Covers(P, Wide + 0.6 * ReachOver, 1.0001, double(Firm), Solid);
+				const FOn On = FindsOn(P);
+				const int32 Row = FMath::FloorToInt32(On.Row);
+				const double Off = On.Dist - FMath::Lerp(Profile[Row].Off, Profile[FMath::Min(Row + 1, Rows - 1)].Off, On.Row - double(Row));
+				Lies = 1.0 - double(Smooth(float(Off / Rod.OutTo)));
+				if (Lies < 0.01)
+				{
+					continue;
+				}
+			}
+			Covers(P, Wide + ReachOver, ReachBeyond, Rod.Held * Lies, Wants);
+			if (Firm > 0.f && Lies > 0.5)
+			{
+				Covers(P, Wide + 0.6 * ReachOver, 1.0001, double(Firm) * (2.0 * Lies - 1.0), Solid);
 			}
 		}
 	}

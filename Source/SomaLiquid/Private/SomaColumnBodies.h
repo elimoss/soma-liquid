@@ -1,12 +1,15 @@
 #pragma once
 
 #include "Components/SceneComponent.h"
+#include "Components/SkinnedMeshComponent.h"
 #include "CoreMinimal.h"
 #include "SomaLiquidGuests.h"
+#include "SomaLiquidWash.h"
 
 class AActor;
 class UActorComponent;
 struct FSomaColumnTouch;
+struct FSomaLiquid;
 
 /**
  * The bodies near a column of liquid (USomaLiquidColumnComponent, USomaLiquidPillarComponent): characters, by the shapes that their mesh has in physics, and things that physics moves. Gives them as rods with round ends in the column's own space, with the velocity of
@@ -24,9 +27,14 @@ struct FSomaColumnBodies
 		/** When it was last near, and last in the liquid (s, the column's clock). */
 		double Seen = 0.0;
 		double Touched = -1000.0;
+		/** Since when it is in the liquid this time. */
+		double Since = -1000.0;
 
 		/** It is of this actor: Who, or the one that has the mesh, which may hang on Who. */
 		bool IsOf(const AActor* Whom) const { return Whom && (Who.Get() == Whom || (Is.Is.IsValid() && Is.Is->GetOwner() == Whom)); }
+
+		/** The actor with the skin that a liquid can lie on. None for a thing without a skeleton. */
+		AActor* HasSkin() const { return Cast<USkinnedMeshComponent>(Is.Is.Get()) ? Is.Is->GetOwner() : nullptr; }
 	};
 	TArray<FWho> Who;
 
@@ -60,4 +68,28 @@ struct FSomaColumnBodies
 
 	/** Whose rod it is, and on which bone it is. */
 	void Names(const FRod& Rod, FSomaColumnTouch& Out) const;
+};
+
+/** The washes that a column of water gives to the bodies in it. They are worked out while the column looks at its bodies, and given at the end of its tick, for whoever hears of a wash may take the column away. */
+struct FSomaColumnWashes
+{
+	/** Whether the next round of washes is due by the column's clock, and how much of what is on a skin it takes off, for a rate in 1/s (FSomaLiquidWash::Takes). */
+	bool IsDue(double Clock) const { return Clock - Last >= Every; }
+	float Takes(double Clock, float Rate) const { return FSomaLiquidWash::OfRate(Rate, float(FMath::Min(Clock - Last, 2.0 * Every))); }
+
+	/** One body's wash of this round. */
+	void Add(AActor* Whose, const FSomaLiquidWash& By, double Clock)
+	{
+		Last = Clock;
+		Round.Emplace(Whose, By);
+	}
+
+	/** Gives them. False: the column is gone (bLasts says no). */
+	bool Gives(const FSomaLiquid& Liquid, TFunctionRef<bool()> bLasts);
+
+private:
+	/** 20 rounds a second (s). */
+	static constexpr double Every = 0.05;
+	double Last = -1000.0;
+	TArray<TPair<TWeakObjectPtr<AActor>, FSomaLiquidWash>, TInlineAllocator<2>> Round;
 };

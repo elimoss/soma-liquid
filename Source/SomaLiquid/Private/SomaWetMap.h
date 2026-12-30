@@ -86,6 +86,11 @@ public:
 	/** Wets it with one of its four as wet as each of its vertices is said to be (0 to 1). Not until it is ready. NoChannel: with none of them, so that each place is only so much drier. */
 	SOMALIQUID_API void PaintVertices(TArray<float>&& HowWet, uint32 Channel);
 	static constexpr uint32 NoChannel = 15;
+	/**
+	 * Takes what Who has wetted it with off again at some places: by so much at each of its vertices (0 to 1), once and for all. What others have wetted it with stays there, unless it looks the same (they have one of the four between
+	 * them). For a film that goes piece by piece: dried as a whole (Dry) and painted anew, the rest of it would be out of the picture, or show what is under it, until all who paint the map have done so again.
+	 */
+	SOMALIQUID_API void Bares(const void* Who, TArray<float>&& HowMuch);
 	/** The mesh is in a pool now whose liquid wets this map: at what height in the world its surface is (cm). Called each frame while it is. For the thick coat, which is a fresh one again on whatever comes out. */
 	SOMALIQUID_API void Dips(double Surface);
 	/** For whoever checks what is drawn (SomaWetSeams): the map itself, and how the four look by it, as the material has them. None until it is ready. */

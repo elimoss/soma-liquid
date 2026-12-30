@@ -24,6 +24,8 @@ namespace
 	constexpr double JumpsFrom = 80.0;
 	/** The liquid's middle is never further from the line than so many radii. From ShedsFrom of them on the gravity toward the line can't hold it all: some is left behind as drops. */
 	constexpr double LagsMost = 12.0;
+	/** (from an end that has it fast it is so many times as far to where it can be as far off as that) */
+	constexpr double LagsOver = 3.0;
 	constexpr double ShedsFrom = 1.6;
 	/** (at most this share of it per second) */
 	constexpr double ShedsMost = 1.8;
@@ -223,6 +225,12 @@ double FSomaColumnPath::CapAt(double Along) const
 	}
 	const auto Rounds = [](double From, double Wide) { return FMath::Sqrt(FMath::Max(0.0, 1.0 - FMath::Square(1.0 - FMath::Clamp(From / Wide, 0.0, 1.0)))); };
 	return FMath::Min(bOpenFirst ? Rounds(Along, Places[0].Wide) : 1.0, bOpenLast ? Rounds(Long - Along, Places[Places.Num() - 1].Wide) : 1.0);
+}
+
+double FSomaColumnPath::LagsAt(int32 n, double InRadii) const
+{
+	const double Most = InRadii * Places[n].Wide, End = FMath::Min(bFastFirst ? double(n) * Step : Long, bFastLast ? Long - double(n) * Step : Long);
+	return bFastFirst || bFastLast ? Most * FMath::SmoothStep(0.0, FMath::Min(LagsOver * Most, 0.5 * Long), End) : Most;
 }
 
 FSomaColumnPath::FPlace FSomaColumnPath::Of(double Along) const
@@ -609,7 +617,7 @@ void FSomaColumnSheet::Follows(const FSomaColumnPath& Now, const FTransform& Mov
 		if (!bPut)
 		{
 			const FVector Gone = To.At - Moved.TransformPosition(Was.At);
-			const FVector Lags = (Moved.TransformVector(Was.Aside * double(Off[0][n]) + Was.Over * double(Off[1][n])) - Gone).GetClampedToMaxSize(LagsMost * To.Wide);
+			const FVector Lags = (Moved.TransformVector(Was.Aside * double(Off[0][n]) + Was.Over * double(Off[1][n])) - Gone).GetClampedToMaxSize(Now.LagsAt(n, LagsMost));
 			const FVector Goes = Moved.TransformVector(Was.Aside * double(OffGoes[0][n]) + Was.Over * double(OffGoes[1][n]));
 			Off[0][n] = float(Lags | To.Aside);
 			Off[1][n] = float(Lags | To.Over);
@@ -1283,7 +1291,7 @@ void FSomaColumnSheet::Swings(double Seconds, const FHow& How)
 			[&](int32 n) { const double Far2 = FMath::Square(double(Off[0][n])) + FMath::Square(double(Off[1][n])); return How.Pulls / FMath::Sqrt(FMath::Square(Wide(n)) + Far2); },
 			[&](int32 n) { return 0.25 * How.Pulls * Wide(n) + How.Skin / Wide(n); },
 			[&](int32 n) { return How.Calms + 0.5 * How.Thick / FMath::Square(Wide(n)) + 1.2 * double(FMath::Max(0.f, 1.f - Much[n] / Rest[n])); },
-			[&](int32 n) { return (LagsMost + 2.0) * Path.Places[n].Wide; });
+			[&](int32 n) { return Path.LagsAt(n, LagsMost + 2.0); });
 	}
 	for (int32 i = 0; i < Shape.Num(); ++i)
 	{

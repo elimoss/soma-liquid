@@ -85,6 +85,8 @@ struct FTouch
 	float3 Going;
 	uint Solid;
 	uint Element;
+	// (how much that bends within reach: FSomaFluidTouch::Bends)
+	uint Bends;
 	// (whether there may be another solid here that faces another way)
 	bool bMore;
 };
@@ -97,6 +99,7 @@ FTouch NoTouch()
 	Touch.Going = float3(0.f, 0.f, 0.f);
 	Touch.Solid = NOTHING;
 	Touch.Element = NOTHING;
+	Touch.Bends = 0;
 	Touch.bMore = false;
 	return Touch;
 }
@@ -228,6 +231,8 @@ void NearestOfCloud(uint c, float3 P, inout FTouch Out, inout float Best, inout 
 	const uint Across = uint(Cloud.Cells.x), FirstX = uint(Here.x - 1) & (Across - 1), Runs = FirstX > Across - 3 ? 2 : 1;
 	float Weight = 0.f, OverIt = 0.f, NearestSquared = CoversSquared;
 	float3 Ways = 0.f, Goes = 0.f;
+	// (and the ways of those alone that are turned here, w: what they count for)
+	float4 WaysHere = 0.f;
 	uint NearestAt = NOTHING;
 	for (uint Round = 0; Round < Runs; ++Round)
 	{
@@ -264,9 +269,11 @@ void NearestOfCloud(uint c, float3 P, inout FTouch Out, inout float Best, inout 
 				{
 					float Counts = 1.f - Squared[n] * OverSquared;
 					Counts *= Counts;
+					const float Over = dot(Off[n], Facing[n]);
 					Weight += Counts;
-					OverIt += Counts * dot(Off[n], Facing[n]);
+					OverIt += Counts * Over;
 					Ways += Facing[n] * Counts;
+					WaysHere += float4(Facing[n], 1.f) * (Over > 0.f ? Counts : 0.f);
 					Goes += Gone[n] * Counts;
 					if (Squared[n] < NearestSquared)
 					{
@@ -304,7 +311,50 @@ void NearestOfCloud(uint c, float3 P, inout FTouch Out, inout float Best, inout 
 		Out.Going = Goes / Weight;
 		Out.Solid = c;
 		Out.Element = asuint(CloudAt[NearestAt].w);
+		Out.Bends = uint(254.f * saturate(1.f - (Agree > 0.5f ? Agree : WaysHere.w > 1.e-6f ? length(WaysHere.xyz) / WaysHere.w : 1.f)) + 0.5f);
 	}
+}
+
+/** The point of a cloud nearest a place, of those that speak for it and are no further off than they speak for (w: 1; 0: there is none, or it is no cloud): FSomaFluidSolids::PointNearest. */
+float4 PointNearest(uint c, float3 P)
+{
+	float4 Found = 0.f;
+	if (c >= NumClouds)
+	{
+		return Found;
+	}
+	const FSomaFluidCloudHere Cloud = Clouds[c];
+	const int3 Here = int3(floor(P / Cloud.Cell));
+	if (!InBox(P, Cloud.Least, Cloud.Most) || !CloudIsNear(Cloud, Here))
+	{
+		return Found;
+	}
+	const uint Across = uint(Cloud.Cells.x), FirstX = uint(Here.x - 1) & (Across - 1), Runs = FirstX > Across - 3 ? 2 : 1;
+	float Least = Cloud.Covers * Cloud.Covers;
+	for (uint Round = 0; Round < Runs; ++Round)
+	{
+		const FNineRuns Rows = CloudRows(Cloud, Here, FirstX, Round > 0);
+		for (uint First = 0; First < Rows.Num; First += AT_ONCE)
+		{
+			uint n, Unused;
+			float3 Place[AT_ONCE];
+			[unroll] for (n = 0; n < AT_ONCE; ++n)
+			{
+				Place[n] = CloudAt[InRuns(Rows, min(First + n, Rows.Num - 1), Unused)].xyz;
+			}
+			[unroll] for (n = 0; n < AT_ONCE; ++n)
+			{
+				const float3 Off = P - Place[n];
+				const float Squared = dot(Off, Off);
+				if (Squared < Least)
+				{
+					Least = Squared;
+					Found = float4(Place[n], 1.f);
+				}
+			}
+		}
+	}
+	return Found;
 }
 
 void NearestOfSurface(uint s, float3 P, float3 Was, inout FTouch Out, inout float Best, inout bool bFolds)
@@ -411,6 +461,7 @@ void NearestOfSurface(uint s, float3 P, float3 Was, inout FTouch Out, inout floa
 		Out.Distance = Distance;
 		Out.Faces = Way;
 		Out.Going = Surface.Going + cross(Surface.Turning, P - Surface.Middle);
+		Out.Bends = 0;
 		Out.Solid = NumClouds + s;
 		Out.Element = Uses;
 	}
@@ -557,6 +608,7 @@ void NearestOfShape(uint s, float3 P, float3 Was, inout FTouch Out, inout float 
 		Out.Distance = Distance;
 		Out.Faces = Faces;
 		Out.Going = Shape.Going + cross(Shape.Turning, P - Shape.Middle);
+		Out.Bends = 0;
 		Out.Solid = NumClouds + NumSurfaces + s;
 		Out.Element = NOTHING;
 	}

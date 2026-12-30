@@ -633,6 +633,31 @@ void FSomaFluidSolids::Enters(const FShape& Shape, const FVector3f& From, const 
 	}
 }
 
+bool FSomaFluidSolids::PointNearest(int32 Index, const FVector3f& Place, FVector3f& Out) const
+{
+	if (!IsCloud(Index))
+	{
+		return false;
+	}
+	const FCloud& Cloud = Clouds[Index];
+	float Least = FMath::Square(Cloud.Covers);
+	int32 Is = INDEX_NONE;
+	EachNear(Index, Place, Cloud.Covers, [&Least, &Is](int32 p, float OffSquared)
+	{
+		if (OffSquared < Least)
+		{
+			Least = OffSquared;
+			Is = p;
+		}
+	}, true);
+	if (Is == INDEX_NONE)
+	{
+		return false;
+	}
+	Out = Cloud.At[Is];
+	return true;
+}
+
 bool FSomaFluidSolids::Nearest(const FVector3f& Point, const FVector3f& From, float Reach, FSomaFluidTouch& Out) const
 {
 	float Best = Reach;
@@ -652,8 +677,9 @@ bool FSomaFluidSolids::Nearest(const FVector3f& Point, const FVector3f& From, fl
 		const FCloud::FCells& By = Cloud.Speaking;
 		const FVector3f In = Point / Cloud.Cell;
 		const int32 X = FMath::FloorToInt32(In.X), Y = FMath::FloorToInt32(In.Y), Z = FMath::FloorToInt32(In.Z);
-		float Weight = 0.f, Over = 0.f, NearestSquared = CoversSquared;
-		FVector3f Faces = FVector3f::ZeroVector, Going = FVector3f::ZeroVector;
+		float Weight = 0.f, Over = 0.f, NearestSquared = CoversSquared, WeightHere = 0.f;
+		// (Here: of those alone that are turned here)
+		FVector3f Faces = FVector3f::ZeroVector, Going = FVector3f::ZeroVector, FacesHere = FVector3f::ZeroVector;
 		int32 NearestPoint = INDEX_NONE;
 		const uint8* const Missed = Sought && Cloud.Missed.Num() > 0 ? Cloud.Missed.GetData() : nullptr;
 		bool bSought = false;
@@ -676,10 +702,16 @@ bool FSomaFluidSolids::Nearest(const FVector3f& Point, const FVector3f& From, fl
 						bSought = bSought || (Missed && Missed[p] != 0);
 						float Counts = 1.f - Squared * OverSquared;
 						Counts *= Counts;
+						const float Past = Off | Cloud.Faces[p];
 						Weight += Counts;
-						Over += Counts * (Off | Cloud.Faces[p]);
+						Over += Counts * Past;
 						Faces += Cloud.Faces[p] * Counts;
 						Going += Cloud.Going[p] * Counts;
+						if (Past > 0.f)
+						{
+							WeightHere += Counts;
+							FacesHere += Cloud.Faces[p] * Counts;
+						}
 						if (Squared < NearestSquared)
 						{
 							NearestSquared = Squared;
@@ -720,6 +752,7 @@ bool FSomaFluidSolids::Nearest(const FVector3f& Point, const FVector3f& From, fl
 			Out.Going = Going / Weight;
 			Out.Solid = c;
 			Out.Element = NearestPoint;
+			Out.Bends = uint8(254.f * FMath::Clamp(1.f - (Agree > 0.5f ? Agree : WeightHere > 1.e-6f ? FacesHere.Size() / WeightHere : 1.f), 0.f, 1.f) + 0.5f);
 			bFound = true;
 		}
 	}
@@ -821,6 +854,7 @@ bool FSomaFluidSolids::Nearest(const FVector3f& Point, const FVector3f& From, fl
 			Out.Going = Surface->Going + (Surface->Turning ^ (Point - Surface->Middle));
 			Out.Solid = NumClouds + s;
 			Out.Element = Uses;
+			Out.Bends = 0;
 			bFound = true;
 		}
 	}
@@ -847,6 +881,7 @@ bool FSomaFluidSolids::Nearest(const FVector3f& Point, const FVector3f& From, fl
 			Out.Going = Shape.Going + (Shape.Turning ^ (Point - Shape.Middle));
 			Out.Solid = NumClouds + Surfaces.Num() + int32(s);
 			Out.Element = INDEX_NONE;
+			Out.Bends = 0;
 			bFound = true;
 		}
 	}
@@ -3979,6 +4014,31 @@ void FSomaFluidSolver::Step(float Dt, const FSomaFluidSolids& Solids)
 		{
 			return;
 		}
+		if (bRides && bByPoint && RideSolid[i] < INDEX_NONE)
+		{
+			// Just put on a place of a mesh (LiesOn): it begins where that place was at the beginning of the frame, and goes with it as fast as that goes in this
+			// one. Where the particle was put says less: that was told by the mesh as it was a frame ago or as it is now, and a leg that is torn out of glue goes
+			// 5 to 30 cm in a frame. (By that alone the solid was not found or another part of it was, and the coat of a foot flew up out of the glue without it at 7 to 9 m/s.)
+			const int32 Tag = INDEX_NONE - 1 - RideSolid[i], Place = RideElement[i];
+			RideSolid[i] = RideElement[i] = INDEX_NONE;
+			for (int32 Cloud = 0; Cloud < Solids.NumClouds; ++Cloud)
+			{
+				const FSomaFluidSolids::FCloud& On = Solids.Clouds[Cloud];
+				const int32 Point = On.Tag == Tag ? On.PointOf(Place) : INDEX_NONE;
+				if (On.Going.IsValidIndex(Point))
+				{
+					const FVector3f Where = On.At[Point] - RideOff[i];
+					Touches[i] = FSomaFluidTouch();
+					Solids.Nearest(Where, Where, Far, Touches[i]);
+					LooksRound(i, Where, Solids);
+					Going[i] = RideGoing[i] = Carried[i] = On.Going[Point];
+					CarriedFor[i] = On.Took > 0.f ? On.Took : Dt;
+					CarriedBy[i] = 1;
+					At[i] = Where - Carried[i] * CarriedFor[i];
+					return;
+				}
+			}
+		}
 		if (Touches[i].Solid == INDEX_NONE && (Age[i] == 0.f || Touches[i].Element == FSomaFluidTouch::NotLookedFor))
 		{
 			// (only just put down or come back, and nothing has said yet what it lies on: without that it would fall freely for a
@@ -4060,6 +4120,21 @@ void FSomaFluidSolver::Step(float Dt, const FSomaFluidSolids& Solids)
 				return;
 			}
 			bUnder = Solids.Nearest(Foot, Foot, Far, Under);
+			if (!bUnder && Age[i] == 0.f)
+			{
+				// (Just put down on it: that can have been where the solid is at the end of the frame. Then it goes there from where the solid was at its beginning.)
+				const FVector3f OnIt = At[i] + RideOff[i];
+				if (Solids.Nearest(OnIt, OnIt, Far, Under))
+				{
+					bUnder = true;
+					At[i] -= Under.Going * Took;
+				}
+				else if (const float Most = SlipsAtMost(ThickOf(i)); Going[i].SizeSquared() > Most * Most)
+				{
+					// (What it was put on is neither here nor there. A thick liquid doesn't come off it as fast as that went: it is left behind, and falls.)
+					Going[i] *= Most / Going[i].Size();
+				}
+			}
 			UnderSolid = UnderWas = bUnder ? Under.Solid : INDEX_NONE;
 			CarriedBy[i] = bUnder ? 2 : 3;
 		}
@@ -4079,8 +4154,19 @@ void FSomaFluidSolver::Step(float Dt, const FSomaFluidSolids& Solids)
 			// it is taken is how far the solid went)
 			CarriedFor[i] = UnderSolid >= 0 && UnderSolid < Solids.NumClouds && Solids.Clouds[UnderSolid].Took > 0.f ? Solids.Clouds[UnderSolid].Took : Dt;
 			const float Deep = FMath::Max(RideOff[i].Size() + Rest - Stand, Rest);
-			const float Holds = 3.f * ThickOf(i) * Dt / (Deep * Deep);
+			const float Thick = ThickOf(i), Holds = 3.f * Thick * Dt / (Deep * Deep), Slipped = (Going[i] - RideGoing[i]).SizeSquared();
 			Going[i] += (Under.Going - RideGoing[i]) * (Rides[i] * Holds / (1.f + Holds));
+			// (What it doesn't take on it goes against the solid from here on, and a thick liquid only so fast: SlipsAtMost. Without that, a
+			// limb that was torn loose out of a pool of glue at 10 to 20 m/s, and stood still again two frames later, threw its whole coat up to
+			// the ceiling. A particle that was faster than that along the solid before, one of a jet that has just struck it, isn't slowed down.
+			// And it slips along the solid, not away from it, the thicker the less: half a centimetre away in a frame was enough for the coat of a
+			// foot that swings forward to come off it.)
+			const FVector3f Past = Going[i] - Under.Going;
+			if (const float Most = FMath::Max(FMath::Square(SlipsAtMost(Thick)), Slipped); Past.SizeSquared() > Most)
+			{
+				const FVector3f Slips = Past * FMath::Sqrt(Most / Past.SizeSquared()), Out = -RideOff[i].GetSafeNormal();
+				Going[i] = Under.Going + Slips - Out * (FMath::Max(FVector3f::DotProduct(Slips, Out), 0.f) * (1.f - SlipsAtMost(Thick) / SlipsAtMost(0.f)));
+			}
 		}
 	});
 	RodeLast[0] = RodeLast[1] = RodeLast[2] = RodeLast[3] = 0;
@@ -4186,7 +4272,7 @@ static void SomaFluidAxes(float M[3][3], float Axes[3][3], float Lengths[3])
 	}
 }
 
-void FSomaFluidSolver::Shape(bool bToBeDrawn)
+void FSomaFluidSolver::Shape(bool bToBeDrawn, const FSomaFluidSolids* Solids)
 {
 	const int32 Count = Num();
 	if (bShapedOnChip && Rides.Num() == Count)
@@ -4218,6 +4304,7 @@ void FSomaFluidSolver::Shape(bool bToBeDrawn)
 	LieGoing.SetNumUninitialized(Count, EAllowShrinking::No);
 	LieSolid.SetNumUninitialized(Count, EAllowShrinking::No);
 	LieElement.SetNumUninitialized(Count, EAllowShrinking::No);
+	LieBends.SetNumUninitialized(Count, EAllowShrinking::No);
 	const float Lies0 = Stand + 0.55f * Rest, Lies1 = Stand + 1.1f * Rest;
 	for (int32 i = 0; i < Count; ++i)
 	{
@@ -4236,6 +4323,7 @@ void FSomaFluidSolver::Shape(bool bToBeDrawn)
 		LieGoing[i] = Goes;
 		LieSolid[i] = bKnown ? Touches[i].Solid : INDEX_NONE;
 		LieElement[i] = bKnown && Touches[i].Solid != INDEX_NONE ? Touches[i].Element : INDEX_NONE;
+		LieBends[i] = bKnown && Touches[i].Solid != INDEX_NONE ? Touches[i].Bends : 0;
 	}
 	if (bKnown)
 	{
@@ -4252,6 +4340,7 @@ void FSomaFluidSolver::Shape(bool bToBeDrawn)
 			LieGoingNext = LieGoing;
 			LieSolidNext = LieSolid;
 			LieElementNext = LieElement;
+			LieBendsNext = LieBends;
 			ParallelFor(TEXT("SomaFluidLies"), Count, 1024, [this, OverSquared, Rest, Upward, Deep0, Deep1, Hangs0, Hangs1, Lies0](int32 i)
 			{
 				// (nor does what is still in the pipe it comes out of lie on anything)
@@ -4312,6 +4401,7 @@ void FSomaFluidSolver::Shape(bool bToBeDrawn)
 						// (and which point of the solid that is: as the one under it that holds it most says)
 						LieSolidNext[i] = Most != INDEX_NONE ? LieSolid[Most] : INDEX_NONE;
 						LieElementNext[i] = Most != INDEX_NONE ? LieElement[Most] : INDEX_NONE;
+						LieBendsNext[i] = Most != INDEX_NONE ? LieBends[Most] : 0;
 					}
 				}
 			});
@@ -4321,6 +4411,7 @@ void FSomaFluidSolver::Shape(bool bToBeDrawn)
 			Swap(LieGoing, LieGoingNext);
 			Swap(LieSolid, LieSolidNext);
 			Swap(LieElement, LieElementNext);
+			Swap(LieBends, LieBendsNext);
 		}
 	}
 	// (what lies on a solid is taken along by it in the next step)
@@ -4484,7 +4575,7 @@ void FSomaFluidSolver::Shape(bool bToBeDrawn)
 	{
 		return;
 	}
-	ParallelFor(TEXT("SomaFluidShape"), Count, 512, [this, bKnown](int32 i)
+	ParallelFor(TEXT("SomaFluidShape"), Count, 512, [this, bKnown, Solids](int32 i)
 	{
 		const FVector3f P = At[i];
 		// (each by its own size; and one much smaller than it says little about how the liquid round it is spread)
@@ -4555,7 +4646,6 @@ void FSomaFluidSolver::Shape(bool bToBeDrawn)
 			Free[4] = Inv.X * X.X * X.Z + Inv.Y * Y.X * Y.Z + Inv.Z * Z.X * Z.Z;
 			Free[5] = Inv.X * X.Y * X.Z + Inv.Y * Y.Y * Y.Z + Inv.Z * Z.Y * Z.Z;
 		}
-		DrawAt[i] = Middle;
 		DrawTurn[i] = Turned;
 		DrawSpread[i] = Ratio;
 		// What lies on something solid is part of the layer there: its volume is spread over the solid's surface round
@@ -4589,7 +4679,7 @@ void FSomaFluidSolver::Shape(bool bToBeDrawn)
 		{
 			const FVector3f Way = LieFaces[i];
 			const FVector3f Foot = P - Way * LieOver[i];
-			float Company = 0.f, Bent = 0.f, Apart = 0.f;
+			float Company = 0.f, Bent = 0.f, Apart = 0.f, Held = 0.f;
 			for (int32 k = 0; k < Has; ++k)
 			{
 				const int32 j = Mine[k];
@@ -4598,6 +4688,9 @@ void FSomaFluidSolver::Shape(bool bToBeDrawn)
 				{
 					continue;
 				}
+				const FVector3f By = P - At[j];
+				const float Lift = By | LieFaces[j];
+				Held = FMath::Max(Held, Theirs * FMath::SmoothStep(0.3f * Rest, 0.7f * Rest, Lift) * (1.f - FMath::SmoothStep(0.5f * Rest, Rest, FMath::Sqrt(FMath::Max(By.SizeSquared() - Lift * Lift, 0.f)))));
 				Company += Theirs;
 				Bent += Theirs * FVector3f::DistSquared(LieFaces[j], Way);
 				// (two that lie one over the other have the same place under them, near enough: what their two ways differ
@@ -4618,12 +4711,30 @@ void FSomaFluidSolver::Shape(bool bToBeDrawn)
 				Across = FMath::Lerp(Across, 2.2f * Spaced, Wet);
 				Film = FMath::Lerp(Film, 1.f, Wet);
 			}
-			if (Apart > 1.e-5f && Bent > 1.e-8f * Apart)
+			// (by how the ways differ that those round it have under them; and by how the solid itself bends there, for on a leg it can have none but those over and under it round it, whose ways are all alike.
+			// Coarse liquid in patches on a shin was drawn as flat plates without that, which stood out on both sides of the leg and had square steps for edges)
+			const bool bByThem = Apart > 1.e-5f && Bent > 1.e-8f * Apart;
+			FSomaFluidTouch On;
+			On.Bends = LieBends[i];
+			if (const float Bends = On.Bent(); bByThem || Bends > 0.f)
 			{
 				// (half as far as the solid's surface takes to turn through one radian)
-				const float Flat = 0.5f * FMath::Sqrt(Apart / Bent);
+				const float Flat = FMath::Min(bByThem ? 0.5f * FMath::Sqrt(Apart / Bent) : 1.e9f, Bends > 0.f ? 0.24f * Rest / FMath::Sqrt(Bends) : 1.e9f), LiesFlat = FMath::SmoothStep(0.8f * Rest, 1.3f * Rest, Flat);
 				Across = FMath::Min(Across, FMath::Max(Flat, Rest));
-				Lies *= FMath::SmoothStep(0.8f * Rest, 1.3f * Rest, Flat);
+				const float Drop = Lies * (1.f - LiesFlat) * AsLayer;
+				Lies *= LiesFlat;
+				if (Drop > 0.01f)
+				{
+					// (What is no layer for that is a drop, and is drawn on the solid. A layer begins there wherever its particles are; a drop would be seen where its particle came to rest, and that is not on a thin limb: how far off a solid
+					// is told as a mean of all that lies within reach of the particle, and most of a finger or a thin arm lies further back than what is next to it. Lumps hung in the air there, up to a particle's width beside a hand. So it goes to
+					// the very point of the solid that is nearest, by as much as that is further off than was told, a little into it, and all the way if it stopped short of it with nothing under it. What is deep hangs nowhere.)
+					const float Told = LieOver[i];
+					FVector3f There;
+					const FVector3f Goes = Solids && Solids->PointNearest(LieSolid[i], P, There) ? There - P : Way * -Told;
+					const float Off = Goes.Size();
+					const float Hangs = FMath::Clamp(Told - 0.45f * Rest, 0.f, 0.55f * Rest) * (1.f - FMath::SmoothStep(1.2f * Rest, 1.6f * Rest, Told)) * (1.f - Held);
+					Middle += Goes * (Drop * (FMath::Max(Off - Told, 0.f) + 0.15f * Rest + Hangs) / FMath::Max(Off, 0.1f * Rest));
+				}
 			}
 			if (Lies > 0.01f)
 			{
@@ -4646,7 +4757,7 @@ void FSomaFluidSolver::Shape(bool bToBeDrawn)
 			Lies = 0.f;
 		}
 		FSomaFluidBlob& Blob = Shaped[i];
-		Blob.At = Middle;
+		Blob.At = DrawAt[i] = Middle;
 		Blob.Xx = Free[0];
 		Blob.Yy = Free[1];
 		Blob.Zz = Free[2];

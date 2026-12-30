@@ -413,6 +413,9 @@ void USomaSplashComponent::Strike(FSomaSplashPool& Each, float DeltaTime)
 	How.Least = double(LeastHeight);
 	How.Size = FMath::Pow(double(To->GetParticleVolume()), 1.0 / 3.0);
 	How.Viscosity = double(Liquid.Behaviour.Viscosity);
+	// (Drops of a thick liquid go no higher than about half a metre, for it is drawn out into threads that hold them back. By how fast a hand goes that is torn loose out of glue, 13 m/s, they flew up to the
+	// ceiling, and came down on whoever was there a second later.)
+	How.Reaches = Liquid.Behaviour.Viscosity > 10.f ? 45.0 : 0.0;
 	int32 Kind = INDEX_NONE;
 	const FSomaSplashes::FTold Told = Each.Splashes.Step(MakeArrayView(Each.Rods), double(DeltaTime), How,
 		[Pool, &Middle](const FVector& At) { return Pool->IsOver(FVector(At.X, At.Y, Middle.Z)) && !Pool->IsSolid(FVector(At.X, At.Y, Middle.Z)); },

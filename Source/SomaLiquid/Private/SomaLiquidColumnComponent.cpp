@@ -34,6 +34,8 @@ namespace
 	constexpr double SomaColumnEnds = 3.0;
 	/** From further away than so many radii its waves are drawn on the coarse mesh. */
 	constexpr double SomaColumnFineFor = 330.0;
+	/** How fast the water that a body parts runs down that body (cm/s), and how far at most (cm). */
+	constexpr double SomaColumnRunsDown = 150.0, SomaColumnRunsDownMost = 200.0;
 	/** Fourier modes of the cross-section, from the ellipse up. */
 	constexpr int32 SomaColumnCorners = 4;
 
@@ -92,6 +94,7 @@ struct FSomaColumnState
 	TArray<FSomaColumnSheet::FRod> Rods;
 	TArray<FSomaColumnSheet::FRod> Shifted;
 	double LooksAgain = 0.0;
+	FSomaColumnWashes Washes;
 
 	/** Its drops: their liquid's number and its pull in the shared component, and until when it stays awake for them. */
 	int32 Kind = INDEX_NONE;
@@ -101,6 +104,26 @@ struct FSomaColumnState
 	/** (for soma.ColumnTrace: how many it has thrown and taken back since its last line) */
 	int32 Threw = 0;
 	int32 Took = 0;
+
+	/** Its second look: that it has begun to take that on, from this share of its path to both sides; how far that has run (cm), how fast it runs (cm/s), and that it is all over it. And that one material has both looks: without one it changes from one to the other as it begins. */
+	bool bSecond = false;
+	double SecondFrom = 0.0;
+	double SecondRan = 0.0;
+	double SecondPace = 0.0;
+	bool bSecondAll = false;
+	bool bBothLooks = false;
+
+	/** How much of the first look it has at a distance along a path so long (1 all of it, 0 none). Over: the length over which the one goes over into the other (cm). */
+	double FirstAt(double Along, double Long, bool bRing, double Over) const
+	{
+		if (!bSecond || bSecondAll)
+		{
+			return bSecond ? 0.0 : 1.0;
+		}
+		double Off = FMath::Abs(Along - SecondFrom * Long);
+		Off = bRing ? FMath::Min(Off, Long - Off) : Off;
+		return FMath::SmoothStep(SecondRan - FMath::Max(Over, 0.1), SecondRan, Off);
+	}
 
 	/** What it is drawn with: a fine mesh, and a coarse one for a column that nothing disturbs, or that is seen from afar. One of them is shown, and only that one is worked out. */
 	struct FDrawn
@@ -113,6 +136,8 @@ struct FSomaColumnState
 		/** Its path isn't the one that this was last drawn along; and the mesh's rings aren't on it yet. */
 		bool bTurned = false;
 		bool bBehind = false;
+		/** How far its second look had run as its colours were given last (cm; less than 0: all over it). */
+		double Ran = 0.0;
 	};
 	FDrawn Drawn[2];
 	int32 Shown = 0;
@@ -329,7 +354,7 @@ void USomaLiquidColumnComponent::LaysOut()
 	FSomaColumnState& Its = *State;
 	const FTransform Stands = Own();
 	const bool bLaid = Its.Sheet.IsLaid();
-	const FVector4 As(double(CellSize), double(Flares), double(FlaresOver), (bRing ? 1.0 : 0.0) + (bSmooth ? 2.0 : 0.0) + (bOpenStart ? 4.0 : 0.0) + (bOpenEnd ? 8.0 : 0.0));
+	const FVector4 As(double(CellSize), double(Flares), double(FlaresOver), (bRing ? 1.0 : 0.0) + (bSmooth ? 2.0 : 0.0) + (bOpenStart ? 4.0 : 0.0) + (bOpenEnd ? 8.0 : 0.0) + (bFastAtEnds ? 16.0 : 0.0));
 	const bool bAsWas = bLaid && Its.LaidAs == As;
 	bool bSame = bAsWas && !Its.bRelay;
 	if (bSame && !bAlongSpline)
@@ -374,6 +399,8 @@ void USomaLiquidColumnComponent::LaysOut()
 	}
 	Path.bOpenFirst = bOpenStart && !bRing;
 	Path.bOpenLast = bOpenEnd && !bRing;
+	Path.bFastFirst = bFastAtEnds && !bOpenStart && !bRing;
+	Path.bFastLast = bFastAtEnds && !bOpenEnd && !bRing;
 	Path.Flares(double(FlaresOver), double(Flares));
 	if (bAsWas)
 	{
@@ -461,7 +488,7 @@ void USomaLiquidColumnComponent::Resolves()
 		}
 		else if (!Material)
 		{
-			Mine = SomaColumnLooks(this, ESomaLiquidSurface::Column, Now.Look, Glow, GlowDeep);
+			Mine = MakesLooks(Now.Look);
 			if (Mine)
 			{
 				Mine->SetScalarParameterValue(TEXT("ColumnRuns"), Runs);
@@ -565,6 +592,84 @@ void USomaLiquidColumnComponent::Empty()
 	}
 	SetsPull();
 	Wakes();
+}
+
+UMaterialInstanceDynamic* USomaLiquidColumnComponent::MakesLooks(const FSomaLiquidLook& First)
+{
+	FSomaColumnState& Its = *State;
+	Its.bBothLooks = false;
+	if (!bSecondLook)
+	{
+		return SomaColumnLooks(this, ESomaLiquidSurface::Column, First, Glow, GlowDeep);
+	}
+	// (a metal is solid, and has a material of its own)
+	const UMaterialInterface* const Both = USomaLiquidMaterials::BaseMaterial(ESomaLiquidSurface::ColumnTwoLooks);
+	Its.bBothLooks = Both && Both != USomaLiquidMaterials::BaseMaterial(ESomaLiquidSurface::Column) && First.Metal <= 0.5f && SecondLook.Metal <= 0.5f;
+	if (!Its.bBothLooks)
+	{
+		return Its.bSecond ? SomaColumnLooks(this, ESomaLiquidSurface::Column, SecondLook, SecondGlow, SecondGlowDeep) : SomaColumnLooks(this, ESomaLiquidSurface::Column, First, Glow, GlowDeep);
+	}
+	UMaterialInstanceDynamic* const Made = SomaColumnLooks(this, ESomaLiquidSurface::ColumnTwoLooks, First, Glow, GlowDeep);
+	if (Made)
+	{
+		USomaLiquidMaterials::ApplySecondLook(Made, SecondLook);
+		Made->SetVectorParameterValue(TEXT("SecondLitIn"), SecondGlow);
+		Made->SetScalarParameterValue(TEXT("SecondLitDeep"), SecondGlowDeep);
+	}
+	return Made;
+}
+
+void USomaLiquidColumnComponent::TakesSecondLook(FVector From, float Pace)
+{
+	FSomaColumnState& Its = *State;
+	if (!bSecondLook || Its.bSecondAll)
+	{
+		return;
+	}
+	LaysOut();
+	if (!Its.bSecond)
+	{
+		double Along = 0.0;
+		if (Its.Sheet.IsLaid())
+		{
+			const FSomaColumnPath& Path = Its.Sheet.GetPath();
+			Path.Nearest(Own().InverseTransformPosition(From), Along);
+			Along /= FMath::Max(Path.Long, 1.0);
+		}
+		Its.bSecond = true;
+		Its.SecondFrom = Along;
+		Its.SecondRan = 0.0;
+		// (no material for both: read anew, for the other look)
+		bTold &= Its.bBothLooks;
+	}
+	Its.SecondPace = double(Pace);
+	Its.bSecondAll = Pace <= 0.f;
+	Its.bStale = true;
+	Wakes();
+}
+
+void USomaLiquidColumnComponent::TakesFirstLook()
+{
+	FSomaColumnState& Its = *State;
+	if (Its.bSecond)
+	{
+		Its.bSecond = Its.bSecondAll = false;
+		Its.SecondRan = 0.0;
+		Its.bStale = true;
+		bTold &= Its.bBothLooks;
+		Wakes();
+	}
+}
+
+float USomaLiquidColumnComponent::GetSecondLook() const
+{
+	const FSomaColumnState& Its = *State;
+	if (!Its.bSecond || Its.bSecondAll || !Its.Sheet.IsLaid())
+	{
+		return Its.bSecondAll ? 1.f : 0.f;
+	}
+	const double Long = FMath::Max(Its.Sheet.GetPath().Long, 1.0), Ran = FMath::Max(Its.SecondRan - 0.5 * double(SecondLookOver), 0.0);
+	return float(FMath::Clamp(bRing ? 2.0 * Ran / Long : (FMath::Min(Ran, Its.SecondFrom * Long) + FMath::Min(Ran, (1.0 - Its.SecondFrom) * Long)) / Long, 0.0, 1.0));
 }
 
 void USomaLiquidColumnComponent::Stir(FVector At, FVector Velocity, float Swells, float Over)
@@ -870,9 +975,25 @@ void USomaLiquidColumnComponent::Draws(bool bCoarse)
 				Is.Places[k] = FVector2D(Is.Mesh.AlongOf(k / Across), UE_DOUBLE_TWO_PI * double(k % Across) / double(Across - 1));
 			}
 		}
+		// (how much of its first look each of its rings has, for the material: told as it changes)
+		const double Ran = !Its.bSecond ? 0.0 : Its.bSecondAll ? -1.0 : Its.SecondRan;
+		const bool bSays = !Its.bDrawn || Is.Says.Num() != Num || Is.Ran != Ran || (Is.bTurned && Ran > 0.0);
+		if (bSays)
+		{
+			const FSomaColumnPath& Path = Its.Sheet.GetPath();
+			Is.Ran = Ran;
+			Is.Says.SetNumUninitialized(Num);
+			for (int32 Ring = 0, k = 0; Ring < Is.Mesh.GetRings(); ++Ring)
+			{
+				const FColor First(uint8(FMath::RoundToInt32(255.0 * Its.FirstAt(Is.Mesh.AlongOf(Ring), Path.Long, Path.bRing, double(SecondLookOver)))), 255, 255, 255);
+				for (int32 j = 0; j < Across; ++j, ++k)
+				{
+					Is.Says[k] = First;
+				}
+			}
+		}
 		if (!Its.bDrawn)
 		{
-			Is.Says.Init(FColor::White, Num);
 			Surface->CreateMeshSection(n, Is.Mesh.Corners, Is.Mesh.Triangles, Is.Mesh.Normals, Is.Pictures, Is.Places, None, None, Is.Says, Is.Along, false);
 			Surface->SetMeshSectionVisible(n, n == Which);
 			if (UMaterialInterface* const In = Material ? Material.Get() : static_cast<UMaterialInterface*>(Mine.Get()))
@@ -883,7 +1004,7 @@ void USomaLiquidColumnComponent::Draws(bool bCoarse)
 		else
 		{
 			const bool bAll = Is.bTurned;
-			Surface->UpdateMeshSection(n, Is.Mesh.Corners, Is.Mesh.Normals, Is.Pictures, bAll ? Is.Places : None, None, None, bAll ? Is.Says : TArray<FColor>(), bAll ? Is.Along : TArray<FProcMeshTangent>());
+			Surface->UpdateMeshSection(n, Is.Mesh.Corners, Is.Mesh.Normals, Is.Pictures, bAll ? Is.Places : None, None, None, bSays ? Is.Says : TArray<FColor>(), bAll ? Is.Along : TArray<FProcMeshTangent>());
 		}
 		Is.bTurned = false;
 	}
@@ -946,6 +1067,10 @@ void USomaLiquidColumnComponent::TickComponent(float DeltaTime, ELevelTick TickT
 	bool bLets = false;
 	FVector LetsFrom = FVector::ZeroVector;
 	const FTransform In = Own();
+	// (for each of Near.Who: where in the world the column runs round them in this frame)
+	const bool bWashesNow = bWashes && Told.Behaviour.bRinses && Its.Washes.IsDue(Its.Clock);
+	TArray<FBox, TInlineAllocator<4>> RunsRound;
+	RunsRound.Init(FBox(ForceInit), bWashesNow ? Its.Near.Who.Num() : 0);
 	for (int32 n = 0; n < Steps; ++n)
 	{
 		const double Ago = Each * double(Steps - 1 - n);
@@ -971,10 +1096,15 @@ void USomaLiquidColumnComponent::TickComponent(float DeltaTime, ELevelTick TickT
 			FSomaColumnBodies::FWho& Whose = Its.Near.Who[Of.Whose];
 			const bool bNew = Its.Clock - Whose.Touched > double(TouchesAgainIn);
 			Whose.Touched = Its.Clock;
+			if (RunsRound.IsValidIndex(Of.Whose))
+			{
+				RunsRound[Of.Whose] += FBox::BuildAABB(In.TransformPosition(Touch.At), FVector(Of.Radius, Of.Radius, 0.0));
+			}
 			if (!bNew)
 			{
 				continue;
 			}
+			Whose.Since = Its.Clock;
 			FSomaColumnTouch& Is = Told2.AddDefaulted_GetRef();
 			Its.Near.Names(Of, Is);
 			Is.Along = float(Touch.Along);
@@ -988,7 +1118,38 @@ void USomaLiquidColumnComponent::TickComponent(float DeltaTime, ELevelTick TickT
 			}
 		}
 	}
+	const float WashTakes = bWashesNow ? Its.Washes.Takes(Its.Clock, WashesBy) : 0.f;
+	for (int32 n = 0; n < RunsRound.Num(); ++n)
+	{
+		const FSomaColumnBodies::FWho& Whose = Its.Near.Who[n];
+		AActor* const Is = RunsRound[n].IsValid ? Whose.HasSkin() : nullptr;
+		if (!Is)
+		{
+			continue;
+		}
+		// The water parts round the limbs that it meets, and runs down the body from there
+		const FBox& Round = RunsRound[n];
+		const FVector Middle = Round.GetCenter(), Half = Round.GetExtent();
+		const double Down = FMath::Min((Its.Clock - Whose.Since) * SomaColumnRunsDown, SomaColumnRunsDownMost);
+		FSomaLiquidWash By;
+		By.From = FVector(Middle.X, Middle.Y, Round.Max.Z + Wide + 2.0);
+		By.To = FVector(Middle.X, Middle.Y, Round.Min.Z - Wide - 6.0 - Down);
+		By.Radius = float(FMath::Max(Half.X, Half.Y) + 3.0);
+		By.Fades = 6.f;
+		By.Streaks = Down > 0.0 ? 8.f : 0.f;
+		By.Takes = WashTakes;
+		Its.Washes.Add(Is, By, Its.Clock);
+	}
 	const bool bMoves = !Its.Sheet.IsStill();
+	const bool bRunsOver = Its.bSecond && !Its.bSecondAll;
+	if (bRunsOver)
+	{
+		// (its second look runs on, until the end that is furthest from where it began has it)
+		const double Long = Its.Sheet.GetPath().Long, Furthest = bRing ? 0.5 * Long : FMath::Max(Its.SecondFrom, 1.0 - Its.SecondFrom) * Long;
+		Its.SecondRan += Its.SecondPace * FMath::Min(double(DeltaTime), 0.25);
+		Its.bSecondAll = Its.SecondRan >= Furthest + FMath::Max(double(SecondLookOver), 0.1);
+		Its.bStale = true;
+	}
 	const double From = SeenFrom();
 	const bool bRuffles = Ruffles > 0.f && Its.Sheet.GetFilled() > 0.0 && From >= 0.0 && From < double(RufflesFor);
 	Its.bStale |= bMoves || bRuffles || !Its.bDrawn || Its.bTurned || (Surface && Surface->GetVisibleFlag() != (Its.Sheet.GetFilled() > 0.0 && IsVisible()));
@@ -1008,7 +1169,7 @@ void USomaLiquidColumnComponent::TickComponent(float DeltaTime, ELevelTick TickT
 			bMoves ? TEXT("moves") : bRuffles ? TEXT("ruffles alone") : TEXT("rests"), bNear ? TEXT(", somebody near") : TEXT(""), Its.Threw, Its.Took, CostMs);
 		Its.Threw = Its.Took = 0;
 	}
-	if (bMoves || bNear || bRuffles || Its.bStale || Its.Clock < Its.DropsUntil)
+	if (bMoves || bNear || bRuffles || bRunsOver || Its.bStale || Its.Clock < Its.DropsUntil)
 	{
 		SetComponentTickInterval(0.f);
 	}
@@ -1022,6 +1183,10 @@ void USomaLiquidColumnComponent::TickComponent(float DeltaTime, ELevelTick TickT
 	}
 
 	// Last of all: whoever hears of it may take the component away
+	if (!Its.Washes.Gives(Told, [this, &Lasts] { return State == Lasts && IsRegistered(); }))
+	{
+		return;
+	}
 	for (const FSomaColumnTouch& Is : Told2)
 	{
 		OnTouched.Broadcast(this, Is);

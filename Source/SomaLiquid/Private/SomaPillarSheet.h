@@ -57,6 +57,8 @@ public:
 		double RadiusB = -1.0;
 		/** 0: it moves through the liquid. 1: the liquid reaches over it wherever it is. */
 		double Held = 0.0;
+		/** So far out of the column it reaches over it (cm), less and less on the way there: round what goes on beyond that it ends in a collar. 0: however far out it is. */
+		double OutTo = 0.0;
 		/** Nothing is there: it only leads the liquid. */
 		bool bGhost = false;
 	};

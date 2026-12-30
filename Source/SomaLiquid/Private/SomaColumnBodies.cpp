@@ -177,3 +177,19 @@ void FSomaColumnBodies::Names(const FRod& Rod, FSomaColumnTouch& Out) const
 	const int32 Bone = Whose.Is.Shapes[Rod.Shape].Bone;
 	Out.Bone = Mesh && Bone != INDEX_NONE ? Mesh->GetBoneName(Bone) : NAME_None;
 }
+
+bool FSomaColumnWashes::Gives(const FSomaLiquid& Liquid, TFunctionRef<bool()> bLasts)
+{
+	// (taken out first: whoever hears of the first may end the column, and this with it)
+	const TArray<TPair<TWeakObjectPtr<AActor>, FSomaLiquidWash>, TInlineAllocator<2>> Now = MoveTemp(Round);
+	Round.Reset();
+	for (const TPair<TWeakObjectPtr<AActor>, FSomaLiquidWash>& Each : Now)
+	{
+		USomaFluidComponent::RunsOver(Each.Key.Get(), Liquid, Each.Value);
+		if (!bLasts())
+		{
+			return false;
+		}
+	}
+	return true;
+}

@@ -219,6 +219,9 @@ void ASomaLiquidLab::Melt()
 	Its->Grain = 0.9f;
 	Its->MostParticles = 40000;
 	Its->Spreads = 14.f;
+	// (it shines like wet paint: as it comes, what is molten is as dull as stone)
+	Its->RoughMolten = 0.3f;
+	Its->DarkMolten = 0.75f;
 	// (once more, now that it is to be so fine)
 	Its->Prepare();
 	At(0.4, [Its] { Its->MeltFrom(FVector(0.0, 0.0, 70.0)); });

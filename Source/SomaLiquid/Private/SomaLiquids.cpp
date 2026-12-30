@@ -36,6 +36,8 @@ FSomaLiquidBehaviour USomaLiquids::BehaviourOfThickness(float Thick)
 	Is.Slips = T <= 0.65f ? FMath::Lerp(0.2f, 0.95f, T / 0.65f) : FMath::Lerp(0.95f, 0.25f, (T - 0.65f) / 0.35f);
 	// (Sticky: nothing thinner than oil is; honey a little.)
 	Is.Sticks = T > 0.65f ? 0.0125f * FMath::Square((T - 0.65f) / 0.35f) : 0.f;
+	// (Water and milk dilute the film of glue or honey that they run over, and take it along. Oil and anything thicker runs over such a film and leaves it there.)
+	Is.bRinses = T <= 0.3f;
 	// (In the cold: water is ice, and slippery. Oil is hard to move and no more than that. What is thicker than oil sets as toffee does, and is
 	// no more slippery than that.)
 	Is.Hardens = T <= 0.3f ? 1.f : T <= 0.65f ? FMath::Lerp(1.f, 0.6f, (T - 0.3f) / 0.35f) : FMath::Lerp(0.6f, 1.f, FMath::Min((T - 0.65f) / 0.2f, 1.f));
@@ -638,6 +640,7 @@ FSomaLiquid USomaLiquids::PresetAsItComes(ESomaLiquidPreset Which)
 		Is.Name = TEXT("Quicksilver");
 		Is.Behaviour = BehaviourOfThickness(0.f);
 		Is.Behaviour.Viscosity = 0.015f;
+		Is.Behaviour.bRinses = false;
 		Is.Behaviour.Coheres = 0.5f;
 		Is.Behaviour.Clings = Is.Behaviour.Wets = Is.Behaviour.Drags = Is.Behaviour.Pins = 0.f;
 		Is.Behaviour.Density = 13.5f;

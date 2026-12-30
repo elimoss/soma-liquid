@@ -150,6 +150,16 @@ struct SOMALIQUID_API FSomaLiquidBehaviour
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Soma", meta = (ClampMin = "0", ClampMax = "1"))
 	float Sticks = 0.f;
 
+	/**
+	 * Experimental. Whether this liquid rinses away the film of a stickier one that it runs over, as water rinses away glue. On: where this liquid lies squarely on a place, the film there is this liquid's from then on. Off: a
+	 * film that sticks more than this liquid does (Sticks) stays where it is, so honey or a slime that runs over glue leaves the glue on the skin. USomaLiquids::BehaviourOfThickness turns it on for liquids about as thin
+	 * as water, and off for thicker ones.
+	 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Soma")
+	bool bRinses = true;
+	/** Whether this liquid takes the film of another one along where it runs over it: it rinses, or the other one sticks no more than this one does. */
+	bool TakesAlong(const FSomaLiquidBehaviour& Other) const { return bRinses || Other.Sticks <= Sticks; }
+
 	/** Experimental. How readily cold goes into it (FSomaCold, which a freezing breath is made of): 1, as into water; 2, twice as readily; 0, not at all. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Soma", meta = (ClampMin = "0", ClampMax = "10"))
 	float Freezes = 1.f;

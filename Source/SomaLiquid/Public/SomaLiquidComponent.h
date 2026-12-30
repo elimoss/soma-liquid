@@ -374,8 +374,10 @@ protected:
 	/**
 	 * What comes up out of the liquid brings a coat of it along: so much skin (cm2) at a place, facing a way, that comes
 	 * at a pace (cm/s). It is owed to the loose liquid, and let go as a particle of it whenever a particle's worth is.
+	 * On and Vertex: the mesh whose skin that is, and the vertex at the place, on which the particle is then laid
+	 * (USomaFluidComponent::AddLying).
 	 */
-	void BringsUp(float& Owes, float Area, const FVector& Where, const FVector& Faces, const FVector& Going);
+	void BringsUp(float& Owes, float Area, const FVector& Where, const FVector& Faces, const FVector& Going, const USkinnedMeshComponent* On = nullptr, int32 Vertex = INDEX_NONE);
 	/** Whether what it wets is shown by a map of that mesh (in the plugin's own look, with no material of the game's for it). */
 	bool ShowsByMap(const UMaterialInterface* Own) const;
 	/**

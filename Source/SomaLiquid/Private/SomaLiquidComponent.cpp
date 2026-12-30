@@ -877,7 +877,7 @@ void USomaLiquidComponent::Wave(double Dt)
 	}
 }
 
-void USomaLiquidComponent::BringsUp(float& Owes, float Area, const FVector& Where, const FVector& Faces, const FVector& Going)
+void USomaLiquidComponent::BringsUp(float& Owes, float Area, const FVector& Where, const FVector& Faces, const FVector& Going, const USkinnedMeshComponent* On, int32 Vertex)
 {
 	// The coat is as thick as a plate drawn up out of a liquid brings (the root of how hard the liquid is to shear
 	// times how fast it comes, over gravity), and no thicker than CoatsAtMost. Water brings a few hundredths of a cm,
@@ -910,7 +910,9 @@ void USomaLiquidComponent::BringsUp(float& Owes, float Area, const FVector& Wher
 		// deep the coat is, where that is more than one of them)
 		const double Aside = Owed > 1 ? Reach * FMath::Sqrt((k + 0.5) / Owed) : 0.0, Round = 2.399963 * k;
 		const double Lifted = 0.5 * Grain + FMath::Frac(0.618034 * k) * FMath::Max(Deep - Grain, 0.0);
-		if (!Fluid->AddParticle(Kind, Where + Up * Lifted + SideA * (Aside * FMath::Cos(Round)) + SideB * (Aside * FMath::Sin(Round)), Going))
+		// (It lies on the skin from the first. Only put beside it, with its velocity, the coat of legs that were torn loose out of glue at 6 to 15 m/s flew on without them, thousands of drops at once.)
+		const FVector Off = Up * Lifted + SideA * (Aside * FMath::Cos(Round)) + SideB * (Aside * FMath::Sin(Round));
+		if (!Fluid->AddLying(Kind, Where + Off, Going, -Off, On, Vertex))
 		{
 			// (no room for more: what is owed is not brought)
 			Owes = 0.f;

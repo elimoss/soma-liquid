@@ -34,6 +34,8 @@ static constexpr float SomaMeltUnseen = 0.5f;
 static constexpr float SomaMeltPatience = 3.f;
 /** How much of the skin under it what stays of it on somebody hides (1: all). */
 static constexpr float SomaMeltCovers = 0.96f;
+/** So high over the thing (cm) all of what has come out of it is as light as that is to be at the least (LightMolten): on somebody's shins. Its own surface isn't, however it is stirred. */
+static constexpr float SomaMeltStrays = 20.f;
 /** A skin that was asked for so many frames ago is there, wherever it is made. */
 static constexpr int32 SomaMeltSkinned = 4;
 /** What melts on from a place does so by no even circle: here and there by so much further or less far (as a share of the way), in lumps of about that size (cm). */
@@ -293,6 +295,7 @@ bool USomaMeltComponent::Photographs(int32 Many)
 	Paint->SetVectorParameterValue(TEXT("Turn"), FLinearColor(float(Back.X), float(Back.Y), float(Back.Z), float(Back.W)));
 	Paint->SetVectorParameterValue(TEXT("Half"), FLinearColor(Half.X, Half.Y, Half.Z, SomaMeltBeyond));
 	Paint->SetVectorParameterValue(TEXT("Shows"), FLinearColor(Rough, RoughMolten, DarkMolten, ReliefMolten));
+	Paint->SetVectorParameterValue(TEXT("Strays"), FLinearColor(LightMolten, SomaMeltStrays, 0.f, 0.f));
 	// (the colours of its skin's points say how cold it is there, as those of every loose liquid's do: USomaFluidComponent)
 	Paint->SetScalarParameterValue(TEXT("Chilled"), 1.f);
 	return true;
@@ -339,8 +342,9 @@ bool USomaMeltComponent::Fills()
 		Will.Look.Veins = 0.f;
 		// (as the thing did, it casts a shadow and has on it what lies on the floor as a decal)
 		Will.bLooksSolid = true;
-		// (What it leaves on whoever is in it would be the plain liquid's own colour, and not the stone's: nothing, until that is known. Tones.)
+		// (Nothing of it stays on whoever is in it until the thing's own colour is known: Tones. What splashes out of it before that is of the colour that it most likely has, and never of the plain liquid's.)
 		Will.bLeavesFilm = false;
+		Colours(Will.Look, Likely);
 	}
 	Will.Name = FName(*(Will.Name.ToString() + TEXT("_Melted")));
 	FSomaLiquid First = Will;
@@ -712,18 +716,29 @@ void USomaMeltComponent::Tones()
 	{
 		return;
 	}
-	const FLinearColor Its(All.R * DarkMolten, All.G * DarkMolten, All.B * DarkMolten);
-	FSomaLiquidLook& Look = Will.Look;
 	Will.bLeavesFilm = true;
+	Colours(Will.Look, All);
+	FSomaLiquid Now = Will;
+	Now.Behaviour.Viscosity = Told;
+	Fluid->SetLiquid(Number, Now);
+}
+
+void USomaMeltComponent::Colours(FSomaLiquidLook& Look, const FLinearColor& All) const
+{
+	// (as SomaMeltedLighter of SomaMelted.ush has it, so that a lump on somebody and the coat round it are alike)
+	FLinearColor Its(All.R * DarkMolten, All.G * DarkMolten, All.B * DarkMolten);
+	const float Light = Its.GetLuminance();
+	if (Light < LightMolten)
+	{
+		Its = Light > 0.001f ? Its * (LightMolten / Light) : FLinearColor(LightMolten, LightMolten, LightMolten);
+	}
+	Its.A = 1.f;
 	Look.Colour = Look.RimColour = Look.BeadColour = Look.CoatColour = Its;
 	Look.Iridescence = Look.CoatTints = 0.f;
 	// (nothing is seen through stone, however thin it lies)
 	Look.CoatShows = Look.CoatShowsLeft = SomaMeltCovers;
 	Look.CoatRoughness = Look.CoatRoughnessOnCloth = RoughMolten;
 	Look.CoatShine = 0.5f;
-	FSomaLiquid Now = Will;
-	Now.Behaviour.Viscosity = Told;
-	Fluid->SetLiquid(Number, Now);
 }
 
 bool USomaMeltComponent::GetTone(FLinearColor& OutTone) const
