@@ -13,6 +13,10 @@ namespace
 {
 	/** Somebody who isn't near any more is forgotten after so long (s). */
 	constexpr double SomaColumnForgets = 0.8;
+	/** How fast the water that a body parts runs down that body (cm/s), and how far at most (cm). */
+	constexpr double SomaColumnRunsDown = 150.0, SomaColumnRunsDownMost = 200.0;
+	/** How much further from the axis of the body it has come for each cm on its way down: at the height of the feet it is on both legs of somebody who runs (cm). */
+	constexpr double SomaColumnRunsOut = 0.25;
 }
 
 FSomaColumnBodies::FWho& FSomaColumnBodies::Knows(UActorComponent& For, USceneComponent& Is, AActor* Of, double Clock)
@@ -176,6 +180,19 @@ void FSomaColumnBodies::Names(const FRod& Rod, FSomaColumnTouch& Out) const
 	const USkeletalMeshComponent* const Mesh = Cast<USkeletalMeshComponent>(Whose.Is.Is.Get());
 	const int32 Bone = Whose.Is.Shapes[Rod.Shape].Bone;
 	Out.Bone = Mesh && Bone != INDEX_NONE ? Mesh->GetBoneName(Bone) : NAME_None;
+}
+
+FSomaLiquidWash FSomaColumnWashes::RunsDown(const FBox& Round, double For, double Over)
+{
+	const FVector Middle = Round.GetCenter(), Half = Round.GetExtent();
+	const double Down = FMath::Min(For * SomaColumnRunsDown, SomaColumnRunsDownMost);
+	FSomaLiquidWash By;
+	By.From = FVector(Middle.X, Middle.Y, Round.Max.Z + Over);
+	By.To = FVector(Middle.X, Middle.Y, Round.Min.Z - Over - 4.0 - Down);
+	By.Radius = float(FMath::Max(Half.X, Half.Y) + 3.0 + SomaColumnRunsOut * Down);
+	By.Fades = 6.f;
+	By.Streaks = Down > 0.0 ? 8.f : 0.f;
+	return By;
 }
 
 bool FSomaColumnWashes::Gives(const FSomaLiquid& Liquid, TFunctionRef<bool()> bLasts)

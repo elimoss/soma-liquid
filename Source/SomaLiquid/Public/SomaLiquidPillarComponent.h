@@ -9,6 +9,7 @@
 class AActor;
 class UMaterialInstanceDynamic;
 class UMaterialInterface;
+class ULightComponent;
 class UPointLightComponent;
 class UPostProcessComponent;
 class USomaFluidComponent;
@@ -100,11 +101,35 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Soma|Liquid", meta = (ClampMin = "10"))
 	float ShinesFar = 450.f;
 
+	/**
+	 * The column has a second look, which it can take on during play: TakesSecondLook has that spread through it from any place, in billows, as a dye does in water. SecondLook: the look; SecondGlow and SecondGlowDeep: its light, as Glow and GlowDeep; SecondShinesIn: the colour of its two lamps then.
+	 * SecondLookOver: the width over which one look goes over into the other (cm). What is made as a part of the column (MakePart, MakeCurrent) goes along with it, and what stretches out of its side has it as soon as it begins.
+	 * It is still the same liquid: how it moves stays as it is. Set before the column is seen: both looks are in one material (ESomaLiquidSurface::ColumnTwoLooks), which is made once. With the plugin's own material only.
+	 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Soma|Second look")
+	bool bSecondLook = false;
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Soma|Second look", meta = (EditCondition = "bSecondLook"))
+	FSomaLiquidLook SecondLook;
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Soma|Second look", meta = (EditCondition = "bSecondLook"))
+	FLinearColor SecondGlow = FLinearColor(0.f, 0.f, 0.f);
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Soma|Second look", meta = (ClampMin = "0.1", EditCondition = "bSecondLook"))
+	float SecondGlowDeep = 60.f;
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Soma|Second look", meta = (EditCondition = "bSecondLook"))
+	FLinearColor SecondShinesIn = FLinearColor(0.55f, 0.9f, 1.f);
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Soma|Second look", meta = (ClampMin = "1", EditCondition = "bSecondLook"))
+	float SecondLookOver = 50.f;
+	/** Lamps of the game's that stand for its own two, or beside it: as the second look spreads, each goes over from its own colour into SecondShinesIn. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Soma|Second look", meta = (EditCondition = "bSecondLook"))
+	TArray<TObjectPtr<ULightComponent>> LampsBeside;
+
 	/** How steep the short waves on its surface are (1: as on a brook; 0: a smooth surface), and how much foam it has where it is stirred (0: none). The thicker the liquid, the less of both: honey has none. Only drawn, and read as the material is made. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Soma|Liquid", meta = (ClampMin = "0", ClampMax = "3"))
 	float Ripples = 1.f;
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Soma|Liquid", meta = (ClampMin = "0", ClampMax = "4"))
 	float Foams = 1.f;
+	/** So much of that foam comes where limbs go through its side, and where it closes over somebody (Engulf). Less of it for a liquid that is to stay clear round them: foam lies on whoever is under it like paint. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Soma|Liquid", meta = (ClampMin = "0", ClampMax = "1"))
+	float FoamsAtBodies = 1.f;
 
 	/** Gravity toward the axis (cm/s2; the world's is 980). */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Soma|Flow", meta = (ClampMin = "10", ClampMax = "4000"))
@@ -137,6 +162,12 @@ public:
 	/** How fast that goes (1/s). With 12, nine tenths of a liquid are off after 0.2 s in the column. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Soma|Touch", meta = (ClampMin = "0", EditCondition = "bParts && bWashes"))
 	float WashesBy = 12.f;
+	/**
+	 * How long the water on a body goes on washing the body after that has left the column (s). It runs down from wherever the column was round the body, at 150 cm/s. The foot of somebody who runs through a column 90 cm wide is in it for as
+	 * little as 0.1 s, in which two thirds of a liquid come off, and the rest goes by this. 0: the wash ends as the body leaves the column.
+	 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Soma|Touch", meta = (ClampMin = "0", EditCondition = "bParts && bWashes"))
+	float RunsOnFor = 1.f;
 
 	/**
 	 * What is struck out of the column becomes drops; the edge of the cube that one of them stands for (cm); and how many times the volume that is struck out flies off, for the look of the splash.
@@ -190,11 +221,22 @@ public:
 	UFUNCTION(BlueprintPure, Category = "Soma")
 	float GetFilled() const;
 
-	/** An arm of the liquid stretches out from the axis to a place (the world), as thick as RootRadius at the axis and as TipRadius at its end (cm). Call it again as often as the place moves. The liquid goes there at up to 9 m/s. EndReach: it falls back. */
+	/** An arm of the liquid stretches out from the axis to a place (the world), as thick as RootRadius at the axis and as TipRadius at its end (cm). Call it again as often as the place moves. The liquid goes there at up to 9 m/s. EndReach: it falls back.
+	 * Froth: so much of the foam that this makes on the way out and back (0: the side bulges and stays clear). */
 	UFUNCTION(BlueprintCallable, Category = "Soma")
-	void ReachFor(FVector To, float RootRadius = 26.f, float TipRadius = 15.f);
+	void ReachFor(FVector To, float RootRadius = 26.f, float TipRadius = 15.f, float Froth = 1.f);
 	UFUNCTION(BlueprintCallable, Category = "Soma")
 	void EndReach();
+
+	/** The second look spreads through the column (bSecondLook), from the place in it that is nearest to From (the world), at this pace (cm/s; 0: all of the column has it at once). It goes on from where it is if it has begun: only its pace changes then. */
+	UFUNCTION(BlueprintCallable, Category = "Soma")
+	void TakesSecondLook(FVector From, float Pace = 300.f);
+	/** The second look draws back into where it began, at this pace (cm/s; 0: at once). */
+	UFUNCTION(BlueprintCallable, Category = "Soma")
+	void TakesFirstLook(float Pace = 0.f);
+	/** Share of the column that has its second look (0 to 1), by how far that has spread. */
+	UFUNCTION(BlueprintPure, Category = "Soma")
+	float GetSecondLook() const;
 
 	/**
 	 * The liquid spreads over somebody's body, beginning where it is nearest to From (the world) and at so many cm/s, and lies over it wherever it moves. LetOff: it falls back into the column.
@@ -226,6 +268,14 @@ public:
 	UFUNCTION(BlueprintCallable, Category = "Soma")
 	void Breathe(FVector At, FVector Velocity, int32 Many = 12, float Size = 1.f);
 
+	/**
+	 * A swirl in it, as clear as all the rest of it: only what it does to the bubbles that it meets and to the light that the column gives off (Glow) is seen. At: its middle, and Along: half of its length in the direction that it has (both in the world; zero: as long as it is wide). Wide: how far it reaches from its middle line (cm).
+	 * Much: how much it bends that light, as warm air bends what is behind it (0 to 1; 0: not at all). Going: how the liquid moves in it (the world, cm/s), and the bubbles there with it. Zero: they rise through it as if it weren't there.
+	 * There is one at a time, and it stays where it is until this is called again: whoever has one drift says so in every frame, and Much 0 with Going zero takes it away.
+	 */
+	UFUNCTION(BlueprintCallable, Category = "Soma", meta = (AutoCreateRefTerm = "At,Along"))
+	void Bend(const FVector& At, const FVector& Along, float Wide = 18.f, float Much = 0.5f, FVector Going = FVector::ZeroVector);
+
 	/** Distance of a place (the world) from the surface as it is now (cm; less than 0: in the liquid), and the direction out of the column there. */
 	UFUNCTION(BlueprintPure, Category = "Soma")
 	float GetDistance(FVector At, FVector& OutOutward) const;
@@ -233,6 +283,27 @@ public:
 	/** Velocity of the liquid at a place in it (the world, cm/s): the flow that its bubbles and bodies drive. */
 	UFUNCTION(BlueprintPure, Category = "Soma")
 	FVector GetFlowAt(FVector At) const;
+
+	/**
+	 * A material for something that is to look as a part of the column, such as a limb or a stream that comes out of its side: it has the look of the column's liquid, the column's light, and the column behind it. Up to so many cm from the side (Joins) it has the column's waves, which go over into its own further out.
+	 * Its mesh says in its first texture coordinates how much liquid lies behind a point (cm) and how stirred it is there (0 to 1), in the second how far along it the point is (cm) and at what angle round it (radians), and its tangents point along it (USomaPlainMeshComponent).
+	 * Wide: its radius (cm). Runs: how fast its waves run along it (cm/s). Brighter: what is thin gives little light: so many times as much as as much liquid in the column gives, the same at any distance from the column.
+	 * Denser: so many times as much liquid as there really is does each piece of it stand for, before somebody whom it lies on too. What its mesh says has to have that already.
+	 * The column keeps the material up to date for as long as both are there, also if its liquid, its light or its place change. Null if nothing is drawn in this run of the game, or if the plugin is without its content.
+	 */
+	UFUNCTION(BlueprintCallable, Category = "Soma")
+	UMaterialInstanceDynamic* MakePart(UObject* Outer, float Wide = 8.f, float Joins = 30.f, float Runs = 90.f, float Brighter = 1.f, float Denser = 1.f);
+
+	/**
+	 * A material for a current in the column, a strand of its liquid that runs through it: one sees the light of the column through it, bent, and the threads and beads of air that wind round in it; what else is behind it is hidden. Nothing of it is seen right behind the side that is toward the eye.
+	 * Outside the column it is seen only through that: the engine draws none of its water behind other water, so there the surface that such a strand has out there (MakePart) is missing in the picture, and this stands in for it. bIce: as it is once it has set into clear ice, and that is seen in the column alone.
+	 * The mesh of a current says what that of a part says (MakePart), and in the third texture coordinates how much of it is seen (0 to 1) and how faint that is (0 to 1: no more than the column's light, bent). Of the ice's only its normals count, and the first texture coordinate if it is to come to an end (EndsCurrent). Runs: how fast its threads run along it (cm/s). The column keeps this material up to date as well.
+	 */
+	UFUNCTION(BlueprintCallable, Category = "Soma")
+	UMaterialInstanceDynamic* MakeCurrent(UObject* Outer, float Runs = 90.f, bool bIce = false);
+	/** Such ice comes to an end: from where the first texture coordinate of its mesh is At on, one facet after the other is missing, and over so much more (Over) all are. */
+	UFUNCTION(BlueprintCallable, Category = "Soma")
+	static void EndsCurrent(UMaterialInstanceDynamic* Ice, float At, float Over = 45.f);
 
 	/** Time of the game's thread that it took, on average over the last frames in which it had something to do (ms), without its drops. */
 	UFUNCTION(BlueprintPure, Category = "Soma")
@@ -256,6 +327,7 @@ protected:
 	virtual void OnRegister() override;
 	virtual void OnUnregister() override;
 	virtual void BeginPlay() override;
+	virtual void EndPlay(const EEndPlayReason::Type EndPlayReason) override;
 	virtual void OnComponentDestroyed(bool bDestroyingHierarchy) override;
 	virtual void OnUpdateTransform(EUpdateTransformFlags Flags, ETeleportType Teleport) override;
 	virtual void OnVisibilityChanged() override;
@@ -289,6 +361,19 @@ private:
 	void DrawsBubbles(double From, const FVector& Eye);
 	/** Tells a material where the column stands, how large it is and how its light falls off, under these names. */
 	void Shapes(UMaterialInstanceDynamic* In, FName At, FName Up, FName Size, FName Ends) const;
+	/** Whether it has both looks in one material. Dyes gives a material the second one, and Dyed tells it how far that has spread. */
+	bool HasBoth() const;
+	void Dyes(UMaterialInstanceDynamic* In) const;
+	void Dyed(UMaterialInstanceDynamic* In) const;
+	/** Tells its surface where the swirl is that bends its light (Bend). */
+	void Bent() const;
+	/** The second look spreads on, or draws back; and how far it has to come for all of the column to have it (cm). */
+	void Spreads(double Dt);
+	double DyesAll() const;
+	void DressesDrops();
+	/** Tells the materials that others have of it (MakePart, MakeCurrent) its look and its light, or if only its place may have changed (bPlace), that. */
+	void TellsParts(bool bPlace);
+	void Dresses(UMaterialInstanceDynamic& Part) const;
 	void SetsLights();
 	/** What a camera sees that is so far from the column (cm; 0: inside, less: nobody looks). */
 	void SeesWithin(double From);
@@ -298,7 +383,11 @@ private:
 	FSomaLiquid Told;
 	FLinearColor ToldGlow = FLinearColor(0.f, 0.f, 0.f);
 	float ToldGlowDeep = 0.f;
+	FSomaLiquid ToldSecond;
+	FLinearColor ToldSecondGlow = FLinearColor(0.f, 0.f, 0.f);
+	float ToldSecondGlowDeep = 0.f;
 	bool bTold = false;
+	bool bToldSecond = false;
 	float CostMs = 0.f;
 	TWeakObjectPtr<USomaFluidComponent> Loose;
 	UPROPERTY(Transient)
@@ -317,6 +406,8 @@ private:
 	TObjectPtr<UMaterialInstanceDynamic> MineOfWithin;
 	UPROPERTY(Transient)
 	TObjectPtr<UMaterialInterface> Drops;
+	/** (theirs, for as long as they have a use for them) */
+	TArray<TWeakObjectPtr<UMaterialInstanceDynamic>> Lent;
 #if WITH_EDITORONLY_DATA
 	UPROPERTY(Transient)
 	TObjectPtr<USomaLiquidOutlineComponent> Outline;

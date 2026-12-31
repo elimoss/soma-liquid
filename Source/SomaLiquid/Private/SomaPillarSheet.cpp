@@ -678,7 +678,7 @@ void FSomaPillarSheet::Meets(double Seconds, TConstArrayView<FRod> Rods)
 			if (Deep > -Wide && Deep < 0.4 * Wide)
 			{
 				const float Hard = Smooth(float((Fast - 90.0) / 260.0));
-				Stirs(On.Row, On.Point, 1.6 * Wide + 3.0, FMath::Min(float(Fast * Seconds) * 0.05f, 0.5f) * (0.3f + Hard));
+				Stirs(On.Row, On.Point, 1.6 * Wide + 3.0, FMath::Min(float(Fast * Seconds) * 0.05f, 0.5f) * (0.3f + Hard) * FrothyAtRods);
 				if (Hard > 0.f)
 				{
 					FThrown& One = Thrown.AddDefaulted_GetRef();
@@ -917,7 +917,7 @@ void FSomaPillarSheet::Reaches(double Seconds, TConstArrayView<FRod> Rods, const
 				}
 				if (Is > Was)
 				{
-					Stirred[At] = FMath::Min(Stirred[At] + (Is - Was) * 0.012f, 0.55f);
+					Stirred[At] = FMath::Min(Stirred[At] + (Is - Was) * 0.012f * Frothy, 0.55f);
 				}
 			}
 			else
@@ -930,7 +930,7 @@ void FSomaPillarSheet::Reaches(double Seconds, TConstArrayView<FRod> Rods, const
 					Is = Want;
 					Pace = FMath::Max(Pace, -60.f);
 				}
-				Stirred[At] = FMath::Min(Stirred[At] - Pace * Dt * 0.008f, 0.8f);
+				Stirred[At] = FMath::Min(Stirred[At] - Pace * Dt * 0.008f * Frothy, 0.8f);
 			}
 			if (Is <= 0.f)
 			{

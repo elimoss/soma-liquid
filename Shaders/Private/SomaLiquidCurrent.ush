@@ -1,0 +1,159 @@
+/**
+ * A current inside a wide column of liquid, and the same once it has set into ice (M_SomaLiquidCurrent, M_SomaLiquidCurrentIce; SomaLiquidLooksCommandlet.cpp, USomaLiquidPillarComponent::MakeCurrent). The engine's water shows what is solid behind its surface and no other water. So both
+ * are solid to it, and give off the light that would come through them from the rest of the column: whatever else is behind them is hidden.
+ */
+#pragma once
+
+#include "/Plugin/SomaLiquid/Private/SomaLiquidColumn.ush"
+
+/** Three numbers from 0 to 1 that belong to a cell. */
+float3 SomaCurrentHash(float3 Cell)
+{
+	const float3 P = float3(dot(Cell, float3(127.1, 311.7, 74.7)), dot(Cell, float3(269.5, 183.3, 246.1)), dot(Cell, float3(113.5, 271.9, 124.6)));
+	return frac(sin(P) * 43758.547);
+}
+
+/** Uneven, from 0 to 1, and smooth. */
+float SomaCurrentNoise(float3 P)
+{
+	const float3 In = floor(P);
+	float3 On = P - In;
+	On = On * On * (3.0 - 2.0 * On);
+	const float4 Low = float4(SomaCurrentHash(In).x, SomaCurrentHash(In + float3(1.0, 0.0, 0.0)).x, SomaCurrentHash(In + float3(0.0, 1.0, 0.0)).x, SomaCurrentHash(In + float3(1.0, 1.0, 0.0)).x);
+	const float4 Top = float4(SomaCurrentHash(In + float3(0.0, 0.0, 1.0)).x, SomaCurrentHash(In + float3(1.0, 0.0, 1.0)).x, SomaCurrentHash(In + float3(0.0, 1.0, 1.0)).x, SomaCurrentHash(In + 1.0).x);
+	const float4 Both = lerp(Low, Top, On.z);
+	return lerp(lerp(Both.x, Both.y, On.x), lerp(Both.z, Both.w, On.x), On.y);
+}
+
+/** The color that lamps show a strand of a column's liquid in: that of the light which the column gives off, for clear liquid has next to none of its own, or the liquid's own (Colour) in a column without light. Its largest number is 1. */
+float3 SomaCurrentOwn(float3 Colour, float3 Lit)
+{
+	const float Most = max(Lit.r, max(Lit.g, Lit.b));
+	return lerp(Colour / max(max(Colour.r, max(Colour.g, Colour.b)), 0.001), Lit / max(Most, 0.00001), saturate(200.0 * Most));
+}
+
+/** How much of what is inside a wide column is seen there (0 to 1): nothing of it right at its side, its foot and its top, where it goes over into the rest. At: the place; Foot, Up, Size as SomaPillarGlow has them. */
+float SomaCurrentInside(float3 At, float3 Foot, float3 Up, float3 Size)
+{
+	const float3 Off = At - Foot;
+	const float High = dot(Off, Up), Dome = saturate((High - Size.y + Size.z) / max(Size.z, 0.01));
+	return smoothstep(0.5, 10.0, Size.x * sqrt(saturate(1.0 - Dome * Dome)) - length(Off - Up * High)) * smoothstep(0.0, 30.0, High);
+}
+
+/**
+ * How much of a strand is there inside a wide column (0 to 1): so much as it says of itself (Seen). And how much of it is there because it is seen through the column (OutThrough, 0 to 1). The engine draws none of its water behind other water, so in that place the
+ * strand's own surface is missing, and this one, which is solid to the engine, stands in for it. On the far side of the column the strand comes out of the liquid little by little.
+ * At: a place on the strand; Eye: the direction to the eye, and Far: the distance to it (cm); Foot, Up, Size as SomaPillarGlow has them. Out: how far outside of the column that is (cm; less than 0: inside).
+ */
+float SomaCurrentThere(float3 At, float3 Eye, float Far, float Seen, float3 Foot, float3 Up, float3 Size, out float Out, out float OutThrough)
+{
+	const float3 Off = At - Foot;
+	const float High = dot(Off, Up), Rise = dot(Eye, Up);
+	const float3 Aside = Off - Up * High, Across = Eye - Up * Rise;
+	const float A = max(dot(Across, Across), 0.0001), B = dot(Aside, Across), Wide = length(Aside);
+	Out = Wide - Size.x;
+	// (how near the line of sight comes to the axis, and where it leaves the column toward the eye)
+	const float Misses = sqrt(max(Wide * Wide - B * B / A, 0.0)), Leaves = -B / A + sqrt(max(Size.x * Size.x - Misses * Misses, 0.0) / A);
+	const float Is = High + Rise * Leaves, Dome = saturate((Is - Size.y + Size.z) / max(Size.z, 0.01));
+	const float Has = max(saturate(Seen) * (Out > 0.0 ? 1.0 : smoothstep(0.0, 30.0, High)), smoothstep(0.0, 50.0, Out));
+	OutThrough = B >= 0.0 || Leaves >= Far || Is <= 0.0 || Is >= Size.y ? 0.0 : Has * smoothstep(-2.0, 2.0, Size.x * sqrt(saturate(1.0 - Dome * Dome)) - Misses);
+	return saturate(Seen) * SomaCurrentInside(At, Foot, Up, Size);
+}
+
+/**
+ * The light that comes from a current, a strand of the column's own liquid that runs through it. One sees the light of the column through it, bent, and a rim that mirrors the lamps; and the streaks and the beads of fine air that wind round in it and are carried along. In w: how much of what is
+ * behind it hides (0 to 1).
+ * At, Faces: a place on it, and the mesh's normal there; Goes: the direction in which it runs; Looks: the direction to the eye; Along, Turn: how far along it (cm) and at what angle round it (radians) that is; Thick: how thick it is (cm); Runs: how fast it runs (cm/s); Point: size of a pixel there (cm);
+ * Seen: how much of it is there (0 to 1): below 1 it comes apart into its streaks, the last of which are gone at 0; Faint: how little of its streaks, its air and its rim is seen (0 to 1: nothing of them, only the column's light bent in it); Colour: the liquid's own; the rest as SomaPillarGlow has it. Skin: its color by the light of whatever lamps there are outside.
+ */
+float4 SomaCurrentShows(float3 At, float3 Faces, float3 Goes, float3 Looks, float Along, float Turn, float Thick, float Runs, float Point, float Seen, float Faint, float3 Colour, float3 Foot, float3 Up, float3 Size, float3 Ends, float3 Lit, float Deep, float When, out float3 Skin)
+{
+	const float Wide = max(0.5 * Thick, 0.5), S = Along - Runs * When;
+	const float3 Eye = normalize(Looks), Pale = lerp(Lit, max(Lit.r, max(Lit.g, Lit.b)), 0.6);
+	// (streaks that wind round it: uneven stuff, drawn out along a screw)
+	const float Winds = Turn - 0.11 * S;
+	const float3 Broad = float3(1.15 * cos(Winds), 1.15 * sin(Winds), 0.022 * S), Fine = float3(3.1 * cos(Winds + 0.02 * S), 3.1 * sin(Winds + 0.02 * S), 0.05 * S + 9.0);
+	const float Streak = SomaCurrentNoise(Broad * 1.6), Thread = SomaCurrentNoise(Fine);
+	// (they are ridges as well, and so it glints along them)
+	const float3 T = normalize(Goes), Aside = cross(T, normalize(Faces));
+	const float Next = SomaCurrentNoise(float3(3.1 * cos(Winds + 0.02 * S + 0.12), 3.1 * sin(Winds + 0.02 * S + 0.12), 0.05 * S + 9.0));
+	const float3 N = normalize(SomaColumnFaces(Faces, Goes, SomaColumnWaves(S, Turn, Wide, When, Point), 0.12) - Aside * (1.6 * (Next - Thread)));
+	const float C = saturate(dot(N, Eye)), Slant = 1.0 - C;
+	const float3 Bent = refract(-Eye, N, 0.86);
+	const float3 Window = SomaPillarGlow(At, dot(Bent, Bent) > 0.5 ? Bent : -Eye, Foot, Up, Size, Ends, Lit, Deep, 0.0, 1.e5, When, SomaPillarOuts);
+	const float3 Back = SomaPillarGlow(At, reflect(-Eye, N), Foot, Up, Size, Ends, Lit, Deep, 0.0, 1.e5, When, SomaPillarOuts);
+	const float Air = saturate(smoothstep(0.50, 0.86, 0.55 * Streak + 0.45 * Thread) + 0.5 * smoothstep(0.70, 0.95, Thread));
+	// (beads of it, in cells that go round without a seam)
+	const float Round = max(floor(6.2831853 * Wide / 3.4), 3.0);
+	const float2 Cell = float2(S / 4.6, Turn / 6.2831853 * Round), In = floor(Cell);
+	const float3 Has = SomaCurrentHash(float3(In.x, fmod(In.y + Round, Round), 3.0));
+	const float Large = 0.04 + 0.16 * Has.z * Has.z * Has.z;
+	const float Bead = Has.x > 0.55 ? 1.0 - smoothstep(0.5 * Large, Large + 0.12 * Point, length(Cell - In - float2(0.25 + 0.5 * Has.y, 0.25 + 0.5 * frac(Has.y * 7.0)))) : 0.0;
+	const float Rim = smoothstep(0.25, 0.95, Slant);
+	// (a faint one is the light of the column behind it, bent, and next to nothing else)
+	const float Bold = 1.0 - saturate(Faint);
+	float Out = 0.0, Through = 0.0;
+	const float There = SomaCurrentThere(At, Eye, length(DFHackToFloat(PrimaryView.WorldCameraOrigin) - At), Seen, Foot, Up, Size, Out, Through);
+	// (outside there is no light of the column in it but its own)
+	const float3 Light = Window * lerp(1.0, 1.15 + 0.25 * C, Bold) + (Lit * (0.5 + 0.8 * smoothstep(-30.0, 0.0, Out) + 0.9 * Streak) + Back * (0.6 * Rim) + Pale * (2.0 * Air * (0.45 + 0.55 * C) + 1.7 * Rim * Rim + 2.4 * Bead)) * Bold;
+	Skin = lerp(0.07, lerp(0.34, 0.8, Bead), saturate(0.8 * Air + Bead)) * SomaCurrentOwn(Colour, Lit) * Bold;
+	// (it comes apart into its streaks in the liquid. What is seen through the column is only thinner where it begins: in rags it would look torn off there)
+	return float4(Light, max(Through, There >= 0.999 ? 1.0 : smoothstep(0.0, 0.18, max(Air, Bead) + 1.18 * There - 1.0) * saturate(8.0 * There)));
+}
+
+/** The splinter of ice that a place is in, P counted in their size. In xyz: three numbers of its own (0 to 1); in w: how far it is from there to the next one, as a share of their size. */
+float4 SomaCurrentSplinters(float3 P)
+{
+	const float3 In = floor(P), On = P - In;
+	float First = 9.0, Second = 9.0;
+	float3 Own = 0.0;
+	LOOP
+	for (int n = 0; n < 27; ++n)
+	{
+		const float3 Cell = float3(n % 3, (n / 3) % 3, n / 9) - 1.0, Is = SomaCurrentHash(In + Cell), Off = Cell + 0.15 + 0.7 * Is - On;
+		const float Far = dot(Off, Off);
+		if (Far < First)
+		{
+			Second = First;
+			First = Far;
+			Own = Is;
+		}
+		else if (Far < Second)
+		{
+			Second = Far;
+		}
+	}
+	return float4(Own, sqrt(Second) - sqrt(First));
+}
+
+/**
+ * The light that comes from a current that has set into ice: clear and blue where one sees into it, in broad facets that each bend the column's light their own way and glint, with a few long cracks through it and white frost on its rim and in drifts. In w: how much it hides (0 to 1).
+ * Seen: how much of it is there at all (0 to 1): below 1 its facets are gone one after the other. Skin: its color by the light of whatever lamps there are outside; Colour: the liquid's own.
+ */
+float4 SomaCurrentIce(float3 At, float3 Faces, float3 Looks, float Seen, float3 Colour, float3 Foot, float3 Up, float3 Size, float3 Ends, float3 Lit, float Deep, float When, out float3 Skin)
+{
+	const float3 P = At - Foot, F = normalize(Faces), Eye = normalize(Looks);
+	const float4 Large = SomaCurrentSplinters(P / 7.5), Small = SomaCurrentSplinters(P / 3.1 + 7.3);
+	// (the facets are rounded off toward their edges, so that none of these is a line)
+	const float3 N = normalize(F + 0.75 * (Large.xyz - 0.5) * smoothstep(0.0, 0.22, Large.w) + 0.35 * (Small.xyz - 0.5) * smoothstep(0.0, 0.25, Small.w));
+	const float C = saturate(dot(N, Eye)), Middle = saturate(dot(F, Eye)), Slant = 1.0 - C, Rim = 1.0 - Middle;
+	const float Most = max(Lit.r, max(Lit.g, Lit.b));
+	const float3 Pale = lerp(Lit, Most, 0.6);
+	const float3 Bent = refract(-Eye, N, 0.76);
+	const float3 Window = SomaPillarGlow(At, dot(Bent, Bent) > 0.5 ? Bent : -Eye, Foot, Up, Size, Ends, Lit, Deep, 0.0, 1.e5, When, SomaPillarOuts), Back = SomaPillarGlow(At, reflect(-Eye, N), Foot, Up, Size, Ends, Lit, Deep, 0.0, 1.e5, When, SomaPillarOuts);
+	const float Throws = 0.06 + 0.8 * Slant * Slant * Slant;
+	// (cracks: where two uneven fields meet at the same height, and only here and there)
+	const float Wander = SomaCurrentNoise(P / 8.0 + 3.1) + 0.35 * SomaCurrentNoise(P / 3.0 + 11.7), Fails = SomaCurrentNoise(P / 11.0 + 21.3);
+	const float Cracks = (1.0 - smoothstep(0.0, 0.030, abs(Wander - 0.68))) * smoothstep(0.45, 0.65, Fails);
+	const float Drifts = smoothstep(0.52, 0.80, 0.62 * SomaCurrentNoise(P / 6.5 + 5.0) + 0.38 * SomaCurrentNoise(P / 1.9) + 0.16 * dot(F, Up));
+	const float Frost = saturate(0.75 * Drifts + 0.85 * smoothstep(0.45, 0.95, Rim) + 0.8 * Cracks);
+	const float Glint = pow(saturate(dot(N, normalize(float3(0.35, -0.45, 0.82)))), 40.0) + 0.6 * pow(saturate(dot(N, normalize(float3(-0.5, 0.4, 0.75)))), 40.0) + 0.5 * pow(saturate(dot(N, normalize(float3(-0.4, -0.5, -0.75)))), 24.0);
+	const float High = dot(P, Up), Fall = 1.0 / max(Ends.z, 1.0), Lamps = Ends.x * exp(-max(High, 0.0) * Fall) + Ends.y * exp(-max(Size.y - High, 0.0) * Fall);
+	const float3 Own = SomaCurrentOwn(Colour, Lit);
+	Skin = lerp((0.05 + 0.16 * Large.x) * Own, 0.42 * lerp(Own, 1.0, 0.35), Frost);
+	const float3 Clear = Window * (0.85 * (1.0 - Throws)) + Back * (1.7 * Throws) + Lit * (0.6 + 0.8 * Large.x);
+	const float3 Snow = Pale * (2.6 + 0.5 * Lamps * (0.6 + 0.4 * dot(F, Up)));
+	// (where it comes to an end its facets are gone one after the other)
+	const float There = saturate(Seen) * SomaCurrentInside(At, Foot, Up, Size);
+	return float4(lerp(Clear, Snow, 0.8 * Frost) + Pale * (3.0 * Glint), There >= 0.999 ? 1.0 : smoothstep(0.0, 0.12, 1.12 * There - (0.65 * Large.x + 0.35 * Small.y)));
+}

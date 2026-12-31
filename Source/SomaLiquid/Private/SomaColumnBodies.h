@@ -29,9 +29,17 @@ struct FSomaColumnBodies
 		double Touched = -1000.0;
 		/** Since when it is in the liquid this time. */
 		double Since = -1000.0;
+		/** Where the liquid has run round it since then: a box about the middle of its bounds, along the world's axes (cm). */
+		FBox Ran = FBox(ForceInit);
 
 		/** It is of this actor: Who, or the one that has the mesh, which may hang on Who. */
 		bool IsOf(const AActor* Whom) const { return Whom && (Who.Get() == Whom || (Is.Is.IsValid() && Is.Is->GetOwner() == Whom)); }
+
+		/** The liquid runs round it there (Round: the world, cm). */
+		void RunsRound(const FBox& Round) { Ran += Round.ShiftBy(-Is.Round().Center); }
+		/** It has left the liquid, less than so long ago (For, s): what came round it in there still runs down it, and RanRound says where that is now. */
+		bool HasRunning(double Clock, double For) const { return Touched < Clock && Clock - Touched < For && Ran.IsValid && Is.IsThere(); }
+		FBox RanRound() const { return Ran.ShiftBy(Is.Round().Center); }
 
 		/** The actor with the skin that a liquid can lie on. None for a thing without a skeleton. */
 		AActor* HasSkin() const { return Cast<USkinnedMeshComponent>(Is.Is.Get()) ? Is.Is->GetOwner() : nullptr; }
@@ -76,6 +84,9 @@ struct FSomaColumnWashes
 	/** Whether the next round of washes is due by the column's clock, and how much of what is on a skin it takes off, for a rate in 1/s (FSomaLiquidWash::Takes). */
 	bool IsDue(double Clock) const { return Clock - Last >= Every; }
 	float Takes(double Clock, float Rate) const { return FSomaLiquidWash::OfRate(Rate, float(FMath::Min(Clock - Last, 2.0 * Every))); }
+
+	/** The wash of what runs down a body from where the column came round it (Round: the world, cm), for so long by now (For, s). Over: how far above and below Round it lies on the skin (cm). */
+	static FSomaLiquidWash RunsDown(const FBox& Round, double For, double Over);
 
 	/** One body's wash of this round. */
 	void Add(AActor* Whose, const FSomaLiquidWash& By, double Clock)

@@ -14,6 +14,15 @@
 class FSomaPillarBubbles
 {
 public:
+	/** Something as clear as the liquid that goes through it and takes the bubbles along that it meets: its middle, half of its length in the direction that it has, and what the liquid does in it (cm/s; zero: there is none). They get all of that on its middle line and less further off, a third of it at Wide (cm). */
+	struct FSwirl
+	{
+		FVector At = FVector::ZeroVector;
+		FVector Along = FVector::ZeroVector;
+		FVector Goes = FVector::ZeroVector;
+		double Wide = 18.0;
+	};
+
 	struct FHow
 	{
 		/** So many bubbles are in the column at a time, and their mean radius (cm). */
@@ -28,6 +37,7 @@ public:
 		double From = 0.55;
 		/** Kinematic viscosity of the liquid (cm2/s). */
 		double Thick = 0.01;
+		FSwirl Swirl;
 	};
 
 	struct FBubble

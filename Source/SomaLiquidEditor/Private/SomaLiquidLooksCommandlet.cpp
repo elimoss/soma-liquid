@@ -176,7 +176,7 @@ namespace
 			return Mask;
 		}
 
-		/** Between a number, or a colour, of a column's second look (a parameter of its name with "Second" before it) and that of its first: by the red of the vertex colour, which is 1 where it has the first. */
+		/** Between a number, or a colour, of a column's second look (a parameter of its name with "Second" before it) and that of its first: by the red of the vertex colour, which is 1 where it has the first, or by a node "Keeps" (SomaLiquidLooksKeeps). */
 		UMaterialExpression* Between(UMaterialExpression* First, FName Name)
 		{
 			const FName Its(*(TEXT("Second") + Name.ToString()));
@@ -198,12 +198,18 @@ namespace
 				Second = Given;
 			}
 			int32 Red = 0;
-			UMaterialExpression* const Told = Source(TEXT("ToldR"), Red);
+			UMaterialExpression* const Told = Source(Nodes.Contains(TEXT("Keeps")) ? TEXT("Keeps") : TEXT("ToldR"), Red);
 			UMaterialExpressionLinearInterpolate* Is = Add<UMaterialExpressionLinearInterpolate>();
 			Is->A.Connect(0, Second);
 			Is->B.Connect(0, First);
 			Is->Alpha.Connect(Red, Told);
 			return Is;
+		}
+
+		/** From here on that is read under a name which lies between the parameter that is there now and one of the second look (Between). */
+		void HasBoth(FName Read, FName Name)
+		{
+			Nodes[Read] = Between(Nodes[Read], Name);
 		}
 
 		/**
@@ -783,6 +789,29 @@ namespace
 	 * "ShoreOpacity"), so that quicksilver was the duller the thinner it lay.
 	 */
 	/**
+	 * How much of its first look a wide column still has at a place, as a node "Keeps" for FSomaLiquidLooksGraph::Between (USomaLiquidPillarComponent::TakesSecondLook; SomaPillarTurned in SomaLiquidColumn.ush). From here on the graph has two looks.
+	 * At, Up, Size: the names under which it reads where the column stands and how large it is; Where: the place. bSkin: of the column's own surface, through which one sees some way into it. Its material is that of thin columns as well: those have no size, and the red of the vertex colour says it.
+	 */
+	void SomaLiquidLooksKeeps(FSomaLiquidLooksGraph& Graph, const TCHAR* At, const TCHAR* Up, const TCHAR* Size, const TCHAR* Where, bool bSkin)
+	{
+		Graph.bTwoLooks = true;
+		UMaterialExpressionVectorParameter* From = Graph.Add<UMaterialExpressionVectorParameter>();
+		From->ParameterName = TEXT("SecondFrom");
+		From->DefaultValue = FLinearColor(0.f, 0.f, 0.f, 0.f);
+		From->Group = TEXT("Drawn");
+		Graph.Nodes.Add(TEXT("SecondFrom"), From);
+		CastChecked<UMaterialExpressionScalarParameter>(Graph.Parameter(TEXT("SecondTo")))->DefaultValue = 0.f;
+		CastChecked<UMaterialExpressionScalarParameter>(Graph.Parameter(TEXT("SecondOver")))->DefaultValue = 50.f;
+		const FString Place = FString(TEXT("Where=")) + Where, Foot = FString(TEXT("Foot=")) + At, Axis = FString(TEXT("Up=")) + Up, Large = FString(TEXT("Size=")) + Size;
+		UMaterialExpressionCustom* const Keeps = bSkin
+			? Graph.Code(CMOT_Float1, { *Place, *Foot, *Axis, *Large, TEXT("Looks"), TEXT("From=SecondFrom"), TEXT("To=SecondTo"), TEXT("Over=SecondOver"), TEXT("T"), TEXT("Red=ToldR") },
+				TEXT("return Size.x > 0.0 ? 1.0 - 0.5 * (SomaPillarTurned(Where - Foot, Up, Size.x, float4(From, To), Over, T) + SomaPillarTurned(Where - Foot - 35.0 * normalize(Looks), Up, Size.x, float4(From, To), Over, T)) : Red;"))
+			: Graph.Code(CMOT_Float1, { *Place, *Foot, *Axis, *Large, TEXT("From=SecondFrom"), TEXT("To=SecondTo"), TEXT("Over=SecondOver"), TEXT("T") }, TEXT("return 1.0 - SomaPillarTurned(Where - Foot, Up, Size.x, float4(From, To), Over, T);"));
+		Keeps->IncludeFilePaths.Add(TEXT("/Plugin/SomaLiquid/Private/SomaLiquidColumn.ush"));
+		Graph.Nodes.Add(TEXT("Keeps"), Keeps);
+	}
+
+	/**
 	 * The surface of a column (USomaLiquidColumnComponent, USomaLiquidPillarComponent, SomaLiquidColumn.ush): short waves in its normals, and foam where it is stirred. Its mesh says in the first texture coordinates how much liquid lies behind a point (cm) and how stirred it is there (0 to 1), and in
 	 * the second how far along the path the point is (cm) and at what angle round the axis (radians). Comes before anything that reads "Faces" or "Said".
 	 */
@@ -800,7 +829,24 @@ namespace
 		Reads(TEXT("ColumnGoes"), Graph.Add<UMaterialExpressionVertexTangentWS>());
 		// (nothing of it lies on anything)
 		Reads(TEXT("Said"), Graph.Code(CMOT_Float2, { TEXT("Has=ColumnHas") }, TEXT("return float2(Has.x, 0.0);")));
-		const TPair<const TCHAR*, float> Numbers[] = { { TEXT("ColumnRuns"), 90.f }, { TEXT("ColumnRipples"), 1.f }, { TEXT("ColumnFoams"), 1.f }, { TEXT("ColumnWide"), 0.f } };
+		// (where a wide one stands, whose shape is known by a few numbers, and how bright its ends are: USomaLiquidPillarComponent. For what comes out of the side of that and is to look as a part of it: the direction from which the column counts its angles, and the light of what
+		// is so far out. And a swirl in it, that bends its light)
+		for (const TPair<const TCHAR*, FLinearColor>& Each : { TPair<const TCHAR*, FLinearColor>(TEXT("ColumnAt"), FLinearColor(0.f, 0.f, 0.f, 0.f)), TPair<const TCHAR*, FLinearColor>(TEXT("ColumnUp"), FLinearColor(0.f, 0.f, 0.f, 0.f)),
+			TPair<const TCHAR*, FLinearColor>(TEXT("ColumnSize"), FLinearColor(0.f, 0.f, 0.f, 0.f)), TPair<const TCHAR*, FLinearColor>(TEXT("LitEnds"), FLinearColor(0.f, 0.f, 0.f, 0.f)),
+			TPair<const TCHAR*, FLinearColor>(TEXT("ColumnAhead"), FLinearColor(0.f, 0.f, 0.f, 0.f)), TPair<const TCHAR*, FLinearColor>(TEXT("ColumnOuts"), FLinearColor(80.f, 1.f, 1.f, 0.f)),
+			TPair<const TCHAR*, FLinearColor>(TEXT("ColumnSwirl"), FLinearColor(0.f, 0.f, 0.f, 0.f)), TPair<const TCHAR*, FLinearColor>(TEXT("ColumnSwirlAlong"), FLinearColor(0.f, 0.f, 0.f, 0.f)) })
+		{
+			UMaterialExpressionVectorParameter* Given = Graph.Add<UMaterialExpressionVectorParameter>();
+			Given->ParameterName = Each.Key;
+			Given->DefaultValue = Each.Value;
+			Given->Group = TEXT("Drawn");
+			Reads(Each.Key, Given);
+		}
+		if (Graph.bTwoLooks)
+		{
+			SomaLiquidLooksKeeps(Graph, TEXT("ColumnAt"), TEXT("ColumnUp"), TEXT("ColumnSize"), TEXT("World"), true);
+		}
+		const TPair<const TCHAR*, float> Numbers[] = { { TEXT("ColumnRuns"), 90.f }, { TEXT("ColumnRipples"), 1.f }, { TEXT("ColumnFoams"), 1.f }, { TEXT("ColumnWide"), 0.f }, { TEXT("ColumnJoins"), 0.f }, { TEXT("ColumnJoinsRuns"), 0.f }, { TEXT("ColumnDenser"), 1.f }, { TEXT("ColumnSwirlWide"), 18.f }, { TEXT("ColumnSwirlBends"), 0.f } };
 		for (const TPair<const TCHAR*, float>& Each : Numbers)
 		{
 			CastChecked<UMaterialExpressionScalarParameter>(Graph.Parameter(Each.Key))->DefaultValue = Each.Value;
@@ -816,8 +862,10 @@ namespace
 		Foam->IncludeFilePaths.Add(File);
 		Reads(TEXT("Foam"), Foam);
 		// (a thin column has shallower waves: none is higher than a share of its radius)
-		UMaterialExpressionCustom* Faces = Graph.Code(CMOT_Float3, { TEXT("Faces=ColumnFaces"), TEXT("Goes=ColumnGoes"), TEXT("Waves=ColumnWaves"), TEXT("Has=ColumnHas"), TEXT("Much=ColumnRipples") },
-			TEXT("return SomaColumnFaces(Faces, Goes, Waves, Much * (0.12 + 0.09 * saturate(Has.y)) * saturate(Has.x / 10.0));"));
+		UMaterialExpressionCustom* Faces = Graph.Code(CMOT_Float3, { TEXT("Faces=ColumnFaces"), TEXT("Goes=ColumnGoes"), TEXT("Waves=ColumnWaves"), TEXT("Has=ColumnHas"), TEXT("Much=ColumnRipples"), TEXT("At=World"), TEXT("T"),
+			TEXT("ColumnAt"), TEXT("ColumnUp"), TEXT("ColumnSize"), TEXT("ColumnAhead"), TEXT("Joins=ColumnJoins"), TEXT("Runs=ColumnJoinsRuns") },
+			TEXT("const float Steep = Much * (0.12 + 0.09 * saturate(Has.y)) * saturate(Has.x / 10.0);\n"
+				"return SomaColumnJoins(SomaColumnFaces(Faces, Goes, Waves, Steep), Faces, At, ColumnAt, ColumnUp, ColumnAhead, Runs, ColumnSize.x, Joins, T, max(length(DDX(At)), length(DDY(At))), Steep);"));
 		Faces->IncludeFilePaths.Add(File);
 		Reads(TEXT("Faces"), Faces);
 		Graph.Material->bTangentSpaceNormal = false;
@@ -968,11 +1016,6 @@ namespace
 				Graph.Nodes.Add(Name, Graph.bTwoLooks && FName(Name) == TEXT("LitIn") ? Graph.Between(Given, Name) : Given);
 			}
 		};
-		if (bColumn)
-		{
-			// (where a wide one stands, whose shape is known by a few numbers, and how bright its ends are: USomaLiquidPillarComponent)
-			Lights({ TEXT("ColumnAt"), TEXT("ColumnUp"), TEXT("ColumnSize"), TEXT("LitEnds") });
-		}
 		UMaterialExpressionCustom* Lamps = Glows;
 		if (bMetal)
 		{
@@ -1034,13 +1077,14 @@ namespace
 			if (bColumn)
 			{
 				// (A wide one, whose shape is known by a few numbers, USomaLiquidPillarComponent: what lies before and behind each point of it is reckoned with, and it is brightest at its foot and its top. SomaLiquidColumn.ush.)
-				Lamps = SeesBehind(Graph.Code(CMOT_Float3, { TEXT("Unlit"), TEXT("Said"), TEXT("Faces"), TEXT("Looks"), TEXT("LitIn"), TEXT("LitDeep"), TEXT("Glows"), TEXT("At=World"), TEXT("T"), TEXT("ColumnAt"), TEXT("ColumnUp"), TEXT("ColumnSize"), TEXT("LitEnds"), TEXT("Runs=ColumnRuns"), TEXT("Much=ColumnRipples") },
+				Lamps = SeesBehind(Graph.Code(CMOT_Float3, { TEXT("Unlit"), TEXT("Said"), TEXT("Faces"), TEXT("Looks"), TEXT("LitIn"), TEXT("LitDeep"), TEXT("Glows"), TEXT("At=World"), TEXT("T"), TEXT("ColumnAt"), TEXT("ColumnUp"), TEXT("ColumnSize"), TEXT("LitEnds"), TEXT("Runs=ColumnRuns"), TEXT("Much=ColumnRipples"), TEXT("Outs=ColumnOuts"), TEXT("Joins=ColumnJoins"), TEXT("There=ColumnJoinsRuns"), TEXT("Denser=ColumnDenser"),
+					TEXT("Swirl=ColumnSwirl"), TEXT("Along=ColumnSwirlAlong"), TEXT("Wide=ColumnSwirlWide"), TEXT("Bends=ColumnSwirlBends") },
 					FString(TEXT("const float Point = max(length(DDX(At)), length(DDY(At)));\n"
 						"BRANCH\n"
 						"if (dot(LitIn, LitIn) > 0.0 && ColumnSize.x > 0.0)\n"
 						"{\n"
 						"	const float Own = max(Said.x, 0.0) * saturate(abs(dot(normalize(Faces), normalize(Looks))));\n"
-						"	Unlit += Glows * SomaPillarShows(At, Faces, Looks, ColumnAt, ColumnUp, ColumnSize, LitEnds, LitIn, LitDeep, Own, ")) + Behind + TEXT(", T, 0.12 * Much, Runs, Point);\n"
+						"	Unlit += Glows * SomaPillarShows(At, Faces, Looks, ColumnAt, ColumnUp, ColumnSize, LitEnds, LitIn, LitDeep, Own, ")) + Behind + TEXT(", T, 0.12 * Much, Joins > 0.0 ? There : Runs, Point, float4(Outs, Denser), float4(Swirl, Bends), float4(Along, Wide));\n"
 						"	LitIn = 0.0;\n"
 						"}\n") + SomaLiquidLooksLit(*Behind)));
 				Lamps->IncludeFilePaths.Add(TEXT("/Plugin/SomaLiquid/Private/SomaLiquidColumn.ush"));
@@ -2355,6 +2399,9 @@ namespace
 			Graph.Nodes.Add(Each.Key, Given);
 		}
 		CastChecked<UMaterialExpressionScalarParameter>(Graph.Parameter(TEXT("BubbleDeep")))->DefaultValue = 60.f;
+		SomaLiquidLooksKeeps(Graph, TEXT("BubbleAt"), TEXT("BubbleUp"), TEXT("BubbleSize"), TEXT("World"), false);
+		Graph.HasBoth(TEXT("BubbleLit"), TEXT("LitIn"));
+		Graph.HasBoth(TEXT("BubbleDeep"), TEXT("LitDeep"));
 		const TCHAR* const File = TEXT("/Plugin/SomaLiquid/Private/SomaLiquidColumn.ush");
 		UMaterialExpressionCustom* Shows = Graph.Code(CMOT_Float3, { TEXT("At=World"), TEXT("Faces"), TEXT("Looks"), TEXT("BubbleAt"), TEXT("BubbleUp"), TEXT("BubbleSize"), TEXT("BubbleEnds"), TEXT("BubbleLit"), TEXT("BubbleDeep"), TEXT("T") },
 			TEXT("return SomaBubbleShows(At, Faces, Looks, BubbleAt, BubbleUp, BubbleSize, BubbleEnds, BubbleLit, BubbleDeep, T);"));
@@ -2370,6 +2417,77 @@ namespace
 		Material->GetEditorOnlyData()->EmissiveColor.Connect(0, Shows);
 		Material->GetEditorOnlyData()->Roughness.Connect(0, Rough);
 		Material->GetEditorOnlyData()->Specular.Connect(0, Shines);
+		return SomaLiquidLooksSave(Graph);
+	}
+
+	/**
+	 * A current inside a wide column (USomaLiquidPillarComponent::MakeCurrent; SomaLiquidCurrent.ush), a strand of the column's own liquid that runs through it, or that once it has set into ice (bIce). Solid, since only that is seen through the surface of the engine's water, but for the pixels
+	 * that it leaves out: so what is behind it is seen dimly. The mesh of a current says what that of a column says (SomaLiquidLooksColumn), and in the third texture coordinates how much of it is seen (0 to 1). Of the ice's only its faces count.
+	 */
+	bool SomaLiquidLooksCurrent(bool bIce)
+	{
+		FSomaLiquidLooksGraph Graph = SomaLiquidLooksBegin(bIce ? TEXT("M_SomaLiquidCurrentIce") : TEXT("M_SomaLiquidCurrent"));
+		UMaterial* Material = Graph.Material;
+		Material->BlendMode = BLEND_Masked;
+		Material->DitherOpacityMask = true;
+		// (dithered, a pixel is left out as often as it falls short of half a one over this)
+		Material->OpacityMaskClipValue = 0.5f;
+		for (const TPair<const TCHAR*, FLinearColor>& Each : { TPair<const TCHAR*, FLinearColor>(TEXT("ColumnAt"), FLinearColor(0.f, 0.f, 0.f, 0.f)), TPair<const TCHAR*, FLinearColor>(TEXT("ColumnUp"), FLinearColor(0.f, 0.f, 1.f, 0.f)),
+			TPair<const TCHAR*, FLinearColor>(TEXT("ColumnSize"), FLinearColor(50.f, 280.f, 38.f, 0.f)), TPair<const TCHAR*, FLinearColor>(TEXT("LitEnds"), FLinearColor(1.f, 1.f, 60.f, 0.f)), TPair<const TCHAR*, FLinearColor>(TEXT("LitIn"), FLinearColor(0.f, 0.f, 0.f, 0.f)) })
+		{
+			UMaterialExpressionVectorParameter* Given = Graph.Add<UMaterialExpressionVectorParameter>();
+			Given->ParameterName = Each.Key;
+			Given->DefaultValue = Each.Value;
+			Given->Group = TEXT("Drawn");
+			Graph.Nodes.Add(Each.Key, Given);
+		}
+		CastChecked<UMaterialExpressionScalarParameter>(Graph.Parameter(TEXT("LitDeep")))->DefaultValue = 60.f;
+		CastChecked<UMaterialExpressionScalarParameter>(Graph.Parameter(TEXT("Hides")))->DefaultValue = 1.f;
+		SomaLiquidLooksKeeps(Graph, TEXT("ColumnAt"), TEXT("ColumnUp"), TEXT("ColumnSize"), TEXT("World"), false);
+		Graph.HasBoth(TEXT("LitIn"), TEXT("LitIn"));
+		Graph.HasBoth(TEXT("LitDeep"), TEXT("LitDeep"));
+		UMaterialExpressionCustom* Shows = nullptr;
+		if (bIce)
+		{
+			// (it comes to an end so far along: the first texture coordinates)
+			UMaterialExpressionVectorParameter* Gone = Graph.Add<UMaterialExpressionVectorParameter>();
+			Gone->ParameterName = TEXT("CurrentEnds");
+			Gone->DefaultValue = FLinearColor(1.e6f, 45.f, 0.f, 0.f);
+			Gone->Group = TEXT("Drawn");
+			Graph.Nodes.Add(TEXT("CurrentEnds"), Gone);
+			Shows = Graph.Code(CMOT_Float4, { TEXT("At=World"), TEXT("Faces"), TEXT("Looks"), TEXT("Said"), TEXT("Gone=CurrentEnds"), TEXT("Colour"), TEXT("ColumnAt"), TEXT("ColumnUp"), TEXT("ColumnSize"), TEXT("LitEnds"), TEXT("LitIn"), TEXT("LitDeep"), TEXT("T") },
+				TEXT("return SomaCurrentIce(At, Faces, Looks, 1.0 - smoothstep(Gone.x, Gone.x + max(Gone.y, 1.0), Said.x), Colour, ColumnAt, ColumnUp, ColumnSize, LitEnds, LitIn, LitDeep, T, Skin);"));
+		}
+		else
+		{
+			for (const TPair<const TCHAR*, int32>& Each : { TPair<const TCHAR*, int32>(TEXT("Place"), 1), TPair<const TCHAR*, int32>(TEXT("Seen"), 2) })
+			{
+				UMaterialExpressionTextureCoordinate* Given = Graph.Add<UMaterialExpressionTextureCoordinate>();
+				Given->CoordinateIndex = Each.Value;
+				Graph.Nodes.Add(Each.Key, Given);
+			}
+			Graph.Nodes.Add(TEXT("Goes"), Graph.Add<UMaterialExpressionVertexTangentWS>());
+			CastChecked<UMaterialExpressionScalarParameter>(Graph.Parameter(TEXT("ColumnRuns")))->DefaultValue = 90.f;
+			Shows = Graph.Code(CMOT_Float4, { TEXT("At=World"), TEXT("Faces"), TEXT("Goes"), TEXT("Looks"), TEXT("Has=Said"), TEXT("Place"), TEXT("Seen"), TEXT("Runs=ColumnRuns"), TEXT("Colour"), TEXT("ColumnAt"), TEXT("ColumnUp"), TEXT("ColumnSize"), TEXT("LitEnds"), TEXT("LitIn"), TEXT("LitDeep"), TEXT("T") },
+				TEXT("return SomaCurrentShows(At, Faces, Goes, Looks, Place.x, Place.y, Has.x, Runs, max(length(DDX(At)), length(DDY(At))), Seen.x, Seen.y, Colour, ColumnAt, ColumnUp, ColumnSize, LitEnds, LitIn, LitDeep, T, Skin);"));
+		}
+		FCustomOutput& Skin = Shows->AdditionalOutputs.AddDefaulted_GetRef();
+		Skin.OutputName = TEXT("Skin");
+		Skin.OutputType = CMOT_Float3;
+		Shows->RebuildOutputs();
+		Shows->IncludeFilePaths.Add(TEXT("/Plugin/SomaLiquid/Private/SomaLiquidCurrent.ush"));
+		Graph.Nodes.Add(TEXT("Shows"), Shows);
+		UMaterialExpressionCustom* Light = Graph.Code(CMOT_Float3, { TEXT("Shows") }, TEXT("return Shows.rgb;"));
+		UMaterialExpressionCustom* Mask = Graph.Code(CMOT_Float1, { TEXT("Shows"), TEXT("Hides") }, TEXT("return saturate(Shows.w * Hides);"));
+		// (what is faint doesn't mirror the lamps either)
+		UMaterialExpressionCustom* Shines = bIce ? Graph.Code(CMOT_Float1, {}, TEXT("return 1.0;")) : Graph.Code(CMOT_Float1, { TEXT("Seen") }, TEXT("return 1.0 - saturate(Seen.y);"));
+		UMaterialExpressionConstant* Rough = Graph.Add<UMaterialExpressionConstant>();
+		Rough->R = bIce ? 0.2f : 0.12f;
+		Material->GetEditorOnlyData()->BaseColor.Connect(1, Shows);
+		Material->GetEditorOnlyData()->EmissiveColor.Connect(0, Light);
+		Material->GetEditorOnlyData()->Roughness.Connect(0, Rough);
+		Material->GetEditorOnlyData()->Specular.Connect(0, Shines);
+		Material->GetEditorOnlyData()->OpacityMask.Connect(0, Mask);
 		return SomaLiquidLooksSave(Graph);
 	}
 
@@ -2406,6 +2524,10 @@ namespace
 		Reads(TEXT("Scene"), PPI_PostProcessInput0);
 		Reads(TEXT("Far"), PPI_SceneDepth);
 		Graph.Nodes.Add(TEXT("Eye"), Graph.Add<UMaterialExpressionCameraPositionWS>());
+		// (all of the picture has the look that the liquid has where the eye is)
+		SomaLiquidLooksKeeps(Graph, TEXT("ColumnAt"), TEXT("ColumnUp"), TEXT("ColumnSize"), TEXT("Eye"), false);
+		Graph.HasBoth(TEXT("LitIn"), TEXT("LitIn"));
+		Graph.HasBoth(TEXT("LitDeep"), TEXT("LitDeep"));
 		// (what is behind the far side is looked up where the line of sight gets to that goes on from there; toward the edge of the picture, beyond which there is nothing to look up, more and more where it is. Whatever stands in the liquid before it isn't seen a second time
 		// beside itself for that)
 		UMaterialExpressionCustom* Shows = Graph.Code(CMOT_Float3, { TEXT("Scene"), TEXT("Far"), TEXT("Eye"), TEXT("ColumnAt"), TEXT("ColumnUp"), TEXT("ColumnSize"), TEXT("LitEnds"), TEXT("LitIn"), TEXT("LitDeep"), TEXT("Runs=ColumnRuns"), TEXT("Much=ColumnRipples"), TEXT("Takes"), TEXT("Scatters"), TEXT("Glows"), TEXT("T") },
@@ -2452,6 +2574,8 @@ int32 USomaLiquidLooksCommandlet::Main(const FString& Params)
 		{ TEXT("Pool"), [] { return SomaLiquidLooksPool(false); } },
 		{ TEXT("Bead"), [] { return SomaLiquidLooksBead(); } },
 		{ TEXT("Bubble"), [] { return SomaLiquidLooksBubble(); } },
+		{ TEXT("Current"), [] { return SomaLiquidLooksCurrent(false); } },
+		{ TEXT("CurrentIce"), [] { return SomaLiquidLooksCurrent(true); } },
 		{ TEXT("Within"), [] { return SomaLiquidLooksWithin(); } },
 		{ TEXT("Melted"), [] { return SomaLiquidLooksMelted(); } },
 		{ TEXT("PhotoRest"), [] { return SomaLiquidLooksPhotoRest(); } },

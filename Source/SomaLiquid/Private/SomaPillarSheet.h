@@ -97,6 +97,12 @@ public:
 
 	/** Share of the liquid at rest that is there (0 to 1): the column is thinner and lower by the rest. */
 	void Fills(double Share) { Filled = FMath::Clamp(Share, 0.0, 1.0); }
+	/** Liquid that is drawn out of the surface, or falls back into it, makes so much of its usual foam (0 to 1); and what goes through the surface so much. */
+	void Froths(double Share, double AtRods = 1.0)
+	{
+		Frothy = float(FMath::Clamp(Share, 0.0, 1.0));
+		FrothyAtRods = float(FMath::Clamp(AtRods, 0.0, 1.0));
+	}
 	double GetFilled() const { return Filled; }
 
 	/** Distance of a place from the surface (cm; less than 0: inside), and the direction out of the column there. */
@@ -255,4 +261,5 @@ private:
 	bool bOut = false;
 	bool bSolid = false;
 	bool bCalm = true;
+	float Frothy = 1.f, FrothyAtRods = 1.f;
 };

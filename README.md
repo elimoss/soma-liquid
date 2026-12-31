@@ -164,7 +164,7 @@ The plugin includes eleven liquid presets:
 6. Wet surfaces (GPU): a compute pass writes thin liquid films into a texture in the UV layout of the wetted skeletal mesh. An overlay material renders the films. For a liquid with a `CoatThick` above 0 (experimental), a second compute pass simulates the flow of the coat along the surface, and the overlay material displaces the vertices by the thickness of the coat. Vertices at the same position are displaced in a common direction, so the coat has no gaps along hard edges of the mesh. On parts of the mesh with a two-sided material, such as cloth, the coat covers both sides and is displaced toward the camera.
 7. Readback: the CPU receives positions, velocities and contacts. Gameplay queries and events are based on the readback and lag the rendered liquid by one frame.
 
-Pools use a separate CPU simulation: a height field with a two-dimensional wave equation. A particle that falls into a pool is deleted and creates a wave.
+Pools use a separate CPU simulation: a height field with a two-dimensional wave equation. By default, the wave speed is that of real water waves with a length of 60 cm, for example 97 cm/s at a depth of 60 cm. A particle that falls into a pool is deleted and creates a wave.
 
 ### Solver
 
@@ -235,8 +235,8 @@ The solver buffers occupied up to 44 MB of GPU memory with 15,000 particles. The
 
 | Unreal Engine | Platform | Passed checks |
 |---|---|---|
-| 5.8.4 | Linux | 312 of 312 |
-| 5.9.0 | Linux | 312 of 312 |
+| 5.8.4 | Linux | 326 of 326 |
+| 5.9.0 | Linux | 326 of 326 |
 
 The commandlet `SomaFluidTextbook` compares the solver with analytical solutions and published formulas. Results of 25 December 2026 with Unreal Engine 5.8.4:
 

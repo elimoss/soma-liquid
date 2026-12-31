@@ -197,6 +197,12 @@ public:
 	/** How fast that goes (1/s). With 12, nine tenths of a liquid are off 0.2 s after the water has come to a place. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Soma|Touch", meta = (ClampMin = "0", EditCondition = "bParts && bWashes"))
 	float WashesBy = 12.f;
+	/**
+	 * How long the water on a body goes on running down it after the body has left the column (s), for a column that is 10 cm thick or more. The time is shorter for a thinner column, and 0 for one of 5 cm and less, which has too little water.
+	 * A body that walks through a column 10 cm thick is in it for some 0.2 s, in which the water comes 30 cm down. In one second more it comes from the chest down to the feet. 0: the wash ends as the body leaves the column.
+	 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Soma|Touch", meta = (ClampMin = "0", EditCondition = "bParts && bWashes"))
+	float RunsOnFor = 1.f;
 
 	/** It is full when play begins. Off: it waits for Fill. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Soma|Flow")

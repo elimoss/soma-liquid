@@ -41,6 +41,8 @@ UMaterialInterface* USomaLiquidMaterials::BaseMaterial(ESomaLiquidSurface Surfac
 		TEXT("/SomaLiquid/Liquid/M_SomaLiquidWithin.M_SomaLiquidWithin"),
 		TEXT("/SomaLiquid/Liquid/M_SomaLiquidThick.M_SomaLiquidThick"),
 		TEXT("/SomaLiquid/Liquid/M_SomaLiquidColumnTwoLooks.M_SomaLiquidColumnTwoLooks"),
+		TEXT("/SomaLiquid/Liquid/M_SomaLiquidCurrent.M_SomaLiquidCurrent"),
+		TEXT("/SomaLiquid/Liquid/M_SomaLiquidCurrentIce.M_SomaLiquidCurrentIce"),
 	};
 	static TWeakObjectPtr<UMaterialInterface> Loaded[UE_ARRAY_COUNT(Paths)];
 	const int32 Which = FMath::Clamp(int32(Surface), 0, int32(UE_ARRAY_COUNT(Paths)) - 1);

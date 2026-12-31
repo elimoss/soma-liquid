@@ -34,8 +34,8 @@ namespace
 	constexpr double SomaColumnEnds = 3.0;
 	/** From further away than so many radii its waves are drawn on the coarse mesh. */
 	constexpr double SomaColumnFineFor = 330.0;
-	/** How fast the water that a body parts runs down that body (cm/s), and how far at most (cm). */
-	constexpr double SomaColumnRunsDown = 150.0, SomaColumnRunsDownMost = 200.0;
+	/** A column has to be thicker than the first for its water to run on down a body that has left it, and does so for all of RunsOnFor from the second on (cm). A wire of water has too little for that. */
+	constexpr double SomaColumnRunsOnOver = 5.0, SomaColumnRunsOnAllAt = 10.0;
 	/** Fourier modes of the cross-section, from the ellipse up. */
 	constexpr int32 SomaColumnCorners = 4;
 
@@ -1095,10 +1095,13 @@ void USomaLiquidColumnComponent::TickComponent(float DeltaTime, ELevelTick TickT
 			const FSomaColumnBodies::FRod& Of = Its.Bodies[Touch.Rod];
 			FSomaColumnBodies::FWho& Whose = Its.Near.Who[Of.Whose];
 			const bool bNew = Its.Clock - Whose.Touched > double(TouchesAgainIn);
+			const FBox Round = FBox::BuildAABB(In.TransformPosition(Touch.At), FVector(Of.Radius, Of.Radius, 0.0));
 			Whose.Touched = Its.Clock;
+			Whose.Ran = bNew ? FBox(ForceInit) : Whose.Ran;
+			Whose.RunsRound(Round);
 			if (RunsRound.IsValidIndex(Of.Whose))
 			{
-				RunsRound[Of.Whose] += FBox::BuildAABB(In.TransformPosition(Touch.At), FVector(Of.Radius, Of.Radius, 0.0));
+				RunsRound[Of.Whose] += Round;
 			}
 			if (!bNew)
 			{
@@ -1119,24 +1122,25 @@ void USomaLiquidColumnComponent::TickComponent(float DeltaTime, ELevelTick TickT
 		}
 	}
 	const float WashTakes = bWashesNow ? Its.Washes.Takes(Its.Clock, WashesBy) : 0.f;
-	for (int32 n = 0; n < RunsRound.Num(); ++n)
+	const double RunsOn = bWashes && Told.Behaviour.bRinses ? double(RunsOnFor) * FMath::Clamp((2.0 * Wide - SomaColumnRunsOnOver) / (SomaColumnRunsOnAllAt - SomaColumnRunsOnOver), 0.0, 1.0) : 0.0;
+	bool bRunsOn = false;
+	for (int32 n = 0; n < Its.Near.Who.Num(); ++n)
 	{
-		const FSomaColumnBodies::FWho& Whose = Its.Near.Who[n];
-		AActor* const Is = RunsRound[n].IsValid ? Whose.HasSkin() : nullptr;
+		FSomaColumnBodies::FWho& Whose = Its.Near.Who[n];
+		// (out of the column, the body has the water on it for a while, wherever it goes)
+		const bool bOut = Whose.HasRunning(Its.Clock, RunsOn);
+		if (bOut)
+		{
+			bRunsOn = true;
+			Whose.Seen = Its.Clock;
+		}
+		AActor* const Is = bWashesNow && (bOut || RunsRound[n].IsValid) ? Whose.HasSkin() : nullptr;
 		if (!Is)
 		{
 			continue;
 		}
 		// The water parts round the limbs that it meets, and runs down the body from there
-		const FBox& Round = RunsRound[n];
-		const FVector Middle = Round.GetCenter(), Half = Round.GetExtent();
-		const double Down = FMath::Min((Its.Clock - Whose.Since) * SomaColumnRunsDown, SomaColumnRunsDownMost);
-		FSomaLiquidWash By;
-		By.From = FVector(Middle.X, Middle.Y, Round.Max.Z + Wide + 2.0);
-		By.To = FVector(Middle.X, Middle.Y, Round.Min.Z - Wide - 6.0 - Down);
-		By.Radius = float(FMath::Max(Half.X, Half.Y) + 3.0);
-		By.Fades = 6.f;
-		By.Streaks = Down > 0.0 ? 8.f : 0.f;
+		FSomaLiquidWash By = FSomaColumnWashes::RunsDown(bOut ? Whose.RanRound() : RunsRound[n], Its.Clock - Whose.Since, Wide + 2.0);
 		By.Takes = WashTakes;
 		Its.Washes.Add(Is, By, Its.Clock);
 	}
@@ -1169,7 +1173,7 @@ void USomaLiquidColumnComponent::TickComponent(float DeltaTime, ELevelTick TickT
 			bMoves ? TEXT("moves") : bRuffles ? TEXT("ruffles alone") : TEXT("rests"), bNear ? TEXT(", somebody near") : TEXT(""), Its.Threw, Its.Took, CostMs);
 		Its.Threw = Its.Took = 0;
 	}
-	if (bMoves || bNear || bRuffles || bRunsOver || Its.bStale || Its.Clock < Its.DropsUntil)
+	if (bMoves || bNear || bRunsOn || bRuffles || bRunsOver || Its.bStale || Its.Clock < Its.DropsUntil)
 	{
 		SetComponentTickInterval(0.f);
 	}

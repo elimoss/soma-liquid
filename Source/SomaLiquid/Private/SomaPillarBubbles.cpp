@@ -322,6 +322,7 @@ void FSomaPillarBubbles::Steps(double Seconds, TConstArrayView<FSomaPillarSheet:
 	}
 
 	const double Follows = 1.0 - FMath::Exp(-Seconds / BubblesFollow);
+	const bool bSwirls = !How.Swirl.Goes.IsZero();
 	for (int32 n = Bubbles.Num() - 1; n >= 0; --n)
 	{
 		FBubble& Each = Bubbles[n];
@@ -335,6 +336,12 @@ void FSomaPillarBubbles::Steps(double Seconds, TConstArrayView<FSomaPillarSheet:
 		const double Drift = Up * How.Outward * FMath::Min(Flat / (0.5 * Shape.Radius), 1.0) / FMath::Max(Flat, 1.0);
 		Want.X += Each.At.X * Drift;
 		Want.Y += Each.At.Y * Drift;
+		if (bSwirls)
+		{
+			const FVector Beside = Each.At - How.Swirl.At, Line = How.Swirl.Along;
+			const double Off2 = (Beside - Line * FMath::Clamp((Beside | Line) / FMath::Max(Line.SizeSquared(), 1.0), -1.0, 1.0)).SizeSquared();
+			Want += How.Swirl.Goes * FMath::Exp(-Off2 / FMath::Max(How.Swirl.Wide * How.Swirl.Wide, 1.0));
+		}
 		Each.Goes += (Want - Each.Goes) * Follows;
 		Each.At += Each.Goes * Seconds;
 		for (const FSomaPillarSheet::FRod& Rod : Rods)

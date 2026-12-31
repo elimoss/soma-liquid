@@ -50,6 +50,26 @@ float SomaColumnFoam(float3 Waves, float Along, float Turn, float When, float St
 }
 
 /**
+ * The normal of something that comes out of the side of a wide column and is to look as a part of it (USomaLiquidPillarComponent::MakePart): at the side it has the column's own waves, and over so many cm (Joins) those go over into its own.
+ * Own: its normal with the waves that it has further out; Faces: the mesh's; At: the place; Foot, Up: the middle of the column's foot and the direction of its axis; Ahead: the direction from which the column counts its angles; Runs: how fast its waves are carried up (cm/s); Wide: its radius (cm).
+ */
+float3 SomaColumnJoins(float3 Own, float3 Faces, float3 At, float3 Foot, float3 Up, float3 Ahead, float Runs, float Wide, float Joins, float When, float Point, float Steep)
+{
+	const float3 Off = At - Foot;
+	const float High = dot(Off, Up);
+	const float3 Aside = Off - Up * High;
+	const float Is = Joins > 0.0 && Wide > 0.0 ? 1.0 - smoothstep(0.2, 1.0, (length(Aside) - Wide) / Joins) : 0.0;
+	float3 Sum = Own;
+	BRANCH
+	if (Is > 0.0)
+	{
+		const float3 Waves = SomaColumnWaves(High - Runs * When, atan2(dot(Aside, cross(Up, Ahead)), dot(Aside, Ahead)), Wide, When, Point);
+		Sum = normalize(lerp(Own, SomaColumnFaces(Faces, Up, Waves, Steep), Is));
+	}
+	return Sum;
+}
+
+/**
  * How unevenly the light lies inside a wide column (about 1 on average): the liquid carries its cloudier parts round and up, and the waves of its skin gather the lamps' light into long upright shafts that wander. P: the place, from the column's foot, with its height above that in z (cm); When: s.
  */
 float SomaPillarVeils(float3 P, float When)
@@ -61,6 +81,23 @@ float SomaPillarVeils(float3 P, float When)
 	return max(0.62 + 0.4 * Cloud + 4.4 * Gathers * Gathers * Gathers * Gathers, 0.0);
 }
 
+/**
+ * How much of a wide column has its second look at a place (0 to 1; USomaLiquidPillarComponent::TakesSecondLook). It spreads as a dye does in water: billows of it run ahead, and between them the first look stays for a while longer. What stretches out of the column's side has it as soon as it begins.
+ * P: the place, from the column's foot; Up, Wide: its axis and its radius (cm); From: where it began, from the foot (xyz), and how far it has come (w, cm; 0: it hasn't begun); Over: the width over which the one goes over into the other (cm).
+ */
+float SomaPillarTurned(float3 P, float3 Up, float Wide, float4 From, float Over, float When)
+{
+	if (From.w <= 0.0)
+	{
+		return 0.0;
+	}
+	const float3 Bent = P - Up * (When * 11.0) + 12.0 * float3(sin(P.y * 0.061 + When * 0.9), sin(P.z * 0.053 - When * 1.3), sin(P.x * 0.067 + When * 0.8));
+	const float Billows = sin(Bent.x * 0.10 + 1.4 * sin(Bent.z * 0.06)) * sin(Bent.y * 0.11 - 1.2 * sin(Bent.x * 0.05)) + 0.45 * sin(Bent.z * 0.17 + Bent.x * 0.13) * sin(Bent.y * 0.21 - Bent.z * 0.10);
+	const float Spread = smoothstep(-0.5, 0.5, (From.w - length(P - From.xyz)) / max(Over, 1.0) - 0.5 + 0.55 * saturate(1.4 * From.w / max(Over, 1.0)) * Billows);
+	const float Out = saturate((length(P - Up * dot(P, Up)) - Wide - 3.0) / 12.0) * saturate(0.1 * From.w);
+	return max(Spread, Out);
+}
+
 /** Share of light that water throws back at its skin from outside. C: cosine of the slant it is seen at. */
 float SomaPillarThrows(float C)
 {
@@ -68,13 +105,17 @@ float SomaPillarThrows(float C)
 	return 0.02 + 0.98 * Two * Two * Slant;
 }
 
+/** What stretches out of a column is the darker the further out it is, unless something else is said (Outs in SomaPillarGlow). */
+static const float4 SomaPillarOuts = float4(80.0, 1.0, 1.0, 1.0);
+
 /**
  * Light that a wide round column gives off by itself toward the eye along a line through it (USomaLiquidPillarComponent::Glow): scattered all along the way, and dimmed by the liquid that lies before that. Closed form, but for its unevenness, which is read at three places.
  * At: where the line meets its surface; Sight: the line's direction, away from the eye; Foot, Up: the middle of its foot, and the direction of its axis; Size: its radius, its height, and the height of its rounded top alone (cm);
  * Ends: how many times as bright it is at its foot and at its top as in the middle, and over what height that is lost (cm); Lit, Deep: its glow in the middle where it is deep, and the depth over which that comes to two thirds (cm);
  * Own: how much liquid there is at that place itself (cm along the line), for what stretches out of the column; Most: the distance along the line to whatever is behind (cm).
+ * Outs: the light of what stretches out of it is lost over so many cm from its side (x), and is so many times as much as that of as much liquid in the column (y). It has light of its own from 0.2 of the column's radius off the side on, and all of it from 0.7 on: at so many times these distances (z). Each cm of it counts as so many (w): Own has that already.
  */
-float3 SomaPillarGlow(float3 At, float3 Sight, float3 Foot, float3 Up, float3 Size, float3 Ends, float3 Lit, float Deep, float Own, float Most, float When)
+float3 SomaPillarGlow(float3 At, float3 Sight, float3 Foot, float3 Up, float3 Size, float3 Ends, float3 Lit, float Deep, float Own, float Most, float When, float4 Outs)
 {
 	const float3 Off = At - Foot;
 	const float High = dot(Off, Up), Rise = dot(Sight, Up);
@@ -88,25 +129,31 @@ float3 SomaPillarGlow(float3 At, float3 Sight, float3 Foot, float3 Up, float3 Si
 	float From = max((-B - Root) / A, 0.0), To = max((-B + Root) / A, 0.0);
 	To = min(To, Rise > 0.001 ? max(Size.y - High, 0.0) / Rise : Rise < -0.001 ? max(High, 0.0) / -Rise : 1.e5);
 	// (what is stretched out: its own liquid, as far as the column behind it, and the darker the further out)
-	const float Is = saturate(Out / Size.x * 2.0 - 2.4);
-	const float Arm = min(D > 0.0 && From > 0.0 ? min(Own, From) : Own, Most) * Is;
-	From = min(max(From, Arm), Most);
+	const float Is = saturate((Out / Size.x - 1.0 - 0.2 * Outs.z) / max(0.5 * Outs.z, 0.02));
+	const bool bMeets = D > 0.0 && From > 0.0;
+	const float All = min(Own, Most * Outs.w), Arm = (bMeets ? min(All, From * Outs.w) : All) * Is;
+	From = min(max(From, Arm / max(Outs.w, 1.0)), Most);
 	To = clamp(To, From, Most);
-	// (the lamps' light is lost to the liquid on its way up and down as well, its red first and its blue last)
+	const float Before = max(From, Arm), Behind = Before + To - From;
+	// (and on behind the column, where the line no more than grazes that: else a dark stripe lies all along its edge)
+	const float Rest = bMeets ? Behind + max(All - To * Outs.w, 0.0) * Is : Behind;
+	// (the lamps' light is lost to the liquid on its way up and down as well, soonest what the liquid itself has least of: in blue water its red first and its blue last)
 	const float Loses = 1.0 / max(Deep, 0.01);
-	const float3 Fall = float3(1.9, 1.1, 0.9) / max(Ends.z, 1.0);
+	const float3 Fall = (0.9 + 1.15 * pow(saturate(1.0 - Lit / max(max(Lit.r, max(Lit.g, Lit.b)), 0.00001)), 1.6)) / max(Ends.z, 1.0);
 	const float3 Rising = Loses + Rise * Fall, Sinking = Loses - Rise * Fall;
 	const float3 SlowUp = Rising + (abs(Rising) < 0.0001 ? 0.0002 : 0.0), SlowDown = Sinking + (abs(Sinking) < 0.0001 ? 0.0002 : 0.0);
+	const float3 OwnRises = Rise * Fall / max(Outs.w, 0.01), OwnUp = Loses + OwnRises, OwnDown = Loses - OwnRises;
+	const float3 OwnSlowUp = OwnUp + (abs(OwnUp) < 0.0001 ? 0.0002 : 0.0), OwnSlowDown = OwnDown + (abs(OwnDown) < 0.0001 ? 0.0002 : 0.0);
 	const float3 FootIs = (Ends.x - 1.0) * exp(-max(High, 0.0) * Fall) * Loses / SlowUp, TopIs = (Ends.y - 1.0) * exp(-max(Size.y - High, 0.0) * Fall) * Loses / SlowDown;
-	const float InAll = exp(-Loses * From) - exp(-Loses * To), BeforeAll = 1.0 - exp(-Loses * Arm);
-	const float3 InEnds = FootIs * (exp(-SlowUp * From) - exp(-SlowUp * To)) + TopIs * (exp(-SlowDown * From) - exp(-SlowDown * To)), BeforeEnds = FootIs * (1.0 - exp(-SlowUp * Arm)) + TopIs * (1.0 - exp(-SlowDown * Arm));
+	const float InAll = exp(-Loses * Before) - exp(-Loses * Behind), OwnAll = 1.0 - exp(-Loses * Arm) + exp(-Loses * Behind) - exp(-Loses * Rest);
+	const float3 InEnds = (FootIs * (exp(-SlowUp * From) - exp(-SlowUp * To)) + TopIs * (exp(-SlowDown * From) - exp(-SlowDown * To))) * exp(-Loses * (Before - From)), OwnEnds = FootIs * (SlowUp / OwnSlowUp) * (1.0 - exp(-OwnSlowUp * Arm) + exp(-OwnSlowUp * Behind) - exp(-OwnSlowUp * Rest)) + TopIs * (SlowDown / OwnSlowDown) * (1.0 - exp(-OwnSlowDown * Arm) + exp(-OwnSlowDown * Behind) - exp(-OwnSlowDown * Rest));
 	// (three places on the way through it)
 	const float3 Side = normalize(cross(Up, abs(Up.z) < 0.9 ? float3(0.0, 0.0, 1.0) : float3(1.0, 0.0, 0.0))), Other = cross(Up, Side);
 	const float3 P0 = float3(dot(Off, Side), dot(Off, Other), High), Goes = float3(dot(Sight, Side), dot(Sight, Other), Rise);
 	const float Way = To - From;
 	const float Uneven = Way > 0.5 ? (SomaPillarVeils(P0 + Goes * (From + 0.16 * Way), When) * 0.45 + SomaPillarVeils(P0 + Goes * (From + 0.5 * Way), When) * 0.32 + SomaPillarVeils(P0 + Goes * (From + 0.84 * Way), When) * 0.23) : 1.0;
 	const float3 Pale = lerp(Lit, max(Lit.r, max(Lit.g, Lit.b)), 0.5);
-	return max((Lit * InAll + Pale * InEnds) * Uneven + (Lit * BeforeAll + Pale * BeforeEnds) * exp(-max(Out - Size.x, 0.0) / 80.0), 0.0);
+	return max((Lit * InAll + Pale * InEnds) * Uneven + (Lit * OwnAll + Pale * OwnEnds) * (Outs.y * exp(-max(Out - Size.x, 0.0) / max(Outs.x, 1.0))), 0.0);
 }
 
 /**
@@ -152,12 +199,36 @@ float3 SomaPillarMirrors(float3 Faces, float3 Looks, float3 Lit, float3 Ends)
 	return lerp(Lit, max(Lit.r, max(Lit.g, Lit.b)), 0.5) * ((0.06 + 2.2 * Vault + 1.6 * Tall) * (0.3 * max(Ends.x, Ends.y) + 0.4) * SomaPillarThrows(abs(dot(N, V))));
 }
 
-/** All the light of a wide column's own that comes from a point of its surface. Faces: its normal there with the waves; Looks: the direction to the eye. */
-float3 SomaPillarShows(float3 At, float3 Faces, float3 Looks, float3 Foot, float3 Up, float3 Size, float3 Ends, float3 Lit, float Deep, float Own, float Most, float When, float Steep, float Runs, float Point)
+/**
+ * By how much a swirl in a wide column, as clear as the rest of it, bends a line of sight that goes past or through it (USomaLiquidPillarComponent::Bends): what is to be added to the line's direction. Nothing right through its middle, nothing far beside it, and the most in between, toward its middle.
+ * From, Sight: where the line enters the column, and its direction in there; At: the middle of the swirl (xyz), and the most that it bends (w, radians; 0: there is none); Along: half of its length in the direction that it has (xyz, cm), and how far it reaches from its middle line (w, cm).
+ */
+float3 SomaPillarBend(float3 From, float3 Sight, float4 At, float4 Along)
+{
+	if (At.w <= 0.0)
+	{
+		return 0.0;
+	}
+	const float3 To = At.xyz - From, Half = Along.xyz;
+	const float Slants = dot(Half, Sight), Den = dot(Half, Half) - Slants * Slants;
+	const float3 Near = To + Half * (Den > 0.01 ? clamp((Slants * dot(Sight, To) - dot(Half, To)) / Den, -1.0, 1.0) : 0.0);
+	const float3 Aside = Near - Sight * max(dot(Near, Sight), 0.0);
+	const float Off = length(Aside), R = Off / max(Along.w, 1.0);
+	return Aside / max(Off, 0.001) * (At.w * 2.332 * R * exp(-R * R));
+}
+
+/** All the light of a wide column's own that comes from a point of its surface. Faces: its normal there with the waves; Looks: the direction to the eye; Swirl, Swirls: a swirl in it, as At and Along of SomaPillarBend. */
+float3 SomaPillarShows(float3 At, float3 Faces, float3 Looks, float3 Foot, float3 Up, float3 Size, float3 Ends, float3 Lit, float Deep, float Own, float Most, float When, float Steep, float Runs, float Point, float4 Outs, float4 Swirl, float4 Swirls)
 {
 	const float3 N = normalize(Faces), V = normalize(Looks);
-	const float3 Bent = refract(-V, N, 0.75), Sight = dot(Bent, Bent) > 0.5 ? Bent : -V;
-	const float3 Inside = SomaPillarGlow(At, Sight, Foot, Up, Size, Ends, Lit, Deep, Own, Most, When) + SomaPillarFar(At, Sight, Foot, Up, Size, Ends, Lit, Deep, Most, When, Steep, Runs, Point);
+	const float3 Bent = refract(-V, N, 0.75), Enters = dot(Bent, Bent) > 0.5 ? Bent : -V, Turned = SomaPillarBend(At, Enters, Swirl, Swirls), Sight = normalize(Enters + Turned);
+	// (Where something stretches out of its side the surface leans another way than the column's own. Through a slope that faces up one would look down at its foot, and that is mirrored in the far side as a white band, all along where the one goes over into the other: there the far side is seen as through
+	// the column's own skin, and further out not at all.)
+	const float3 Off = At - Foot;
+	const float High = dot(Off, Up), Flat = Size.x / max(Size.z, 0.01);
+	const float3 Aside = Off - Up * High, Skin = normalize(Aside + Up * (max(High - Size.y + Size.z, 0.0) * Flat * Flat) + 0.0001 * V);
+	const float3 Plain = refract(-V, normalize(lerp(N, Skin, smoothstep(0.06, 0.25, 1.0 - dot(N, Skin)))), 0.75);
+	const float3 Inside = SomaPillarGlow(At, Sight, Foot, Up, Size, Ends, Lit, Deep, Own, Most, When, Outs) + SomaPillarFar(At, normalize((dot(Plain, Plain) > 0.5 ? Plain : -V) + Turned), Foot, Up, Size, Ends, Lit, Deep, Most, When, Steep, Runs, Point) * (1.0 - smoothstep(3.0, 16.0, length(Aside) - Size.x));
 	return Inside * (1.0 - SomaPillarThrows(abs(dot(N, V)))) + SomaPillarMirrors(Faces, Looks, Lit, Ends);
 }
 
@@ -209,7 +280,7 @@ float4 SomaPillarWithin(float3 Eye, float3 Sight, float3 Foot, float3 Up, float3
 	const float3 Goes = refract(Sight, -normalize(Out - Slopes * (0.35 / (1.0 + 3.0 * length(Slopes)))), 1.16);
 	Bent = dot(Goes, Goes) > 0.01 ? Goes : Sight;
 	Passes = exp(-Dims * (min(To, Most) - From));
-	float3 Adds = SomaPillarGlow(Eye + Sight * From, Sight, Foot, Up, Size, Ends, Lit, Deep, 0.0, Most - From, When);
+	float3 Adds = SomaPillarGlow(Eye + Sight * From, Sight, Foot, Up, Size, Ends, Lit, Deep, 0.0, Most - From, When, SomaPillarOuts);
 	if (Most > To)
 	{
 		Passes *= 1.0 - Throws;
@@ -237,7 +308,7 @@ float SomaBubbleRim(float3 Faces, float3 Looks)
 float3 SomaBubbleShows(float3 At, float3 Faces, float3 Looks, float3 Foot, float3 Up, float3 Size, float3 Ends, float3 Lit, float Deep, float When)
 {
 	const float3 N = normalize(Faces), Eye = normalize(Looks);
-	const float3 Window = SomaPillarGlow(At, -Eye, Foot, Up, Size, Ends, Lit, Deep, 0.0, 1.e5, When);
+	const float3 Window = SomaPillarGlow(At, -Eye, Foot, Up, Size, Ends, Lit, Deep, 0.0, 1.e5, When, SomaPillarOuts);
 	// (what the rim mirrors: the light liquid over it, what is lit at the column's foot under it, and the darker middle of the column to its sides. Its outermost edge throws the line of sight aside by hardly anything, so it shows what is behind the bubble)
 	const float3 Back = reflect(-Eye, N);
 	const float High = dot(At - Foot, Up), Most = max(Lit.r, max(Lit.g, Lit.b)), Fall = 1.0 / max(Ends.z, 1.0), Rise = dot(Back, Up);

@@ -84,6 +84,12 @@ enum class ESomaLiquidSurface : uint8
 	 * the vertex colour (1: the first look). Where the plugin's content has none: Column.
 	 */
 	ColumnTwoLooks,
+	/**
+	 * Experimental. A current in a wide column (M_SomaLiquidCurrent; USomaLiquidPillarComponent::MakeCurrent, which says what its mesh tells it), and that once it has set into ice (M_SomaLiquidCurrentIce): solid, as whatever is in the engine's water has to be, but for the pixels that they leave out so that what is
+	 * behind them is seen dimly. Both read where the column stands and its light as Column does ("ColumnAt", "ColumnUp", "ColumnSize", "LitEnds", "LitIn", "LitDeep"), "ColumnRuns" is how fast the current runs, and "Hides" how much of what is behind them they hide (1: as it comes, 0: they aren't seen). Not ones to give a liquid.
+	 */
+	Current,
+	CurrentIce,
 };
 
 /** Experimental. A joint of somebody who is inside a creature made of liquid, for the skin that its mesh wears (USomaLiquidMaterials::PushWorn). All of it in the mesh's own space, as its bones are in it. */

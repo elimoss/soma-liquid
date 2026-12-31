@@ -699,6 +699,62 @@ namespace SomaLiquidTry
 		Floor->Destroy();
 	}
 
+	/** How fast waves go over pools whose speed nobody has set: as real ones do in water so deep. And a thick liquid, in which none run, closes a dent slowly, but closes it. */
+	void Waves(FSomaLiquidStage& On)
+	{
+		FSomaLiquidStage In(TEXT("SomaLiquidWaves"));
+		struct FTried
+		{
+			USomaLiquidComponent* Pool = nullptr;
+			FVector At;
+			// (when the ring stood highest, and how high, at each of two places: 60 and 160 cm from where it began)
+			double When[2] = { 0.0, 0.0 }, High[2] = { 0.0, 0.0 }, Dent = 0.0;
+			double GetPace() const { return 100.0 / FMath::Max(When[1] - When[0], 0.001); }
+		};
+		TArray<FTried> All;
+		const auto Pools = [&](ESomaLiquidPreset Of, float Deep, float Told)
+		{
+			FTried& Its = All.AddDefaulted_GetRef();
+			Its.At = FVector(0.0, 600.0 * double(All.Num()), 200.0);
+			Its.Pool = USomaLiquidComponent::Pour(In.Block(Its.At - FVector(0.0, 0.0, 60.0), FVector(1.0), false), Its.At, 0.f, FVector2D(240.0, 240.0), Deep);
+			Its.Pool->Preset = Of;
+			if (Told > 0.f)
+			{
+				Its.Pool->WaveSpeed = Told;
+			}
+		};
+		Pools(ESomaLiquidPreset::Water, 60.f, 0.f);
+		Pools(ESomaLiquidPreset::Water, 5.f, 0.f);
+		Pools(ESomaLiquidPreset::Water, 60.f, 200.f);
+		Pools(ESomaLiquidPreset::Honey, 130.f, 0.f);
+		In.Go(0.5);
+		for (const FTried& Its : All)
+		{
+			Its.Pool->Disturb(Its.At, -4.f, 20.f);
+		}
+		for (int32 i = 1; i <= 150; ++i)
+		{
+			In.Go(1.0 / 60.0);
+			for (FTried& Its : All)
+			{
+				const auto Stands = [&Its](double Far) { return double(Its.Pool->GetSurfaceHeight(Its.At + FVector(Far, 0.0, 0.0))) - Its.At.Z; };
+				for (int32 n = 0; n < 2; ++n)
+				{
+					if (const double High = FMath::Abs(Stands(n == 0 ? 60.0 : 160.0)); High > Its.High[n])
+					{
+						Its.High[n] = High;
+						Its.When[n] = double(i) / 60.0;
+					}
+				}
+				Its.Dent = i == 60 ? -Stands(0.0) : Its.Dent;
+			}
+		}
+		const double Deep = All[0].GetPace(), Shallow = All[1].GetPace(), Told = All[2].GetPace();
+		On.Finds(Deep > 88.0 && Deep < 104.0 && Shallow > 58.0 && Shallow < 74.0 && Told > 180.0 && Told < 215.0,
+			FString::Printf(TEXT("a ring runs at %.0f cm/s over water 60 cm deep and at %.0f where that is 5 cm deep, as real ones do (97 and 67), and at %.0f where a pool is told 200"), Deep, Shallow, Told));
+		On.Finds(All[3].Dent > 1.0 && All[3].Dent < 2.6 && All[3].High[1] < 0.01, FString::Printf(TEXT("a dent of 4 cm in honey 130 cm deep is %.2f cm deep a second later, and no ring comes of it (%.4f cm 160 cm from there)"), All[3].Dent, All[3].High[1]));
+	}
+
 	/** Water that a pull draws round a place in the air (FSomaFluidPull): held by it, and drawn by it but loose (bHolds). And whether a few quick drops ask for more steps (USomaFluidComponent::MayBeQuick). */
 	void Pulls(FSomaLiquidStage& On)
 	{
@@ -1306,14 +1362,15 @@ int32 USomaLiquidTryCommandlet::Main(const FString& Params)
 	FSomaLiquidStage::Sets(Params);
 	// (If another plugin of the project puts a class of its own in the place of this one's, that is tried: all of this is to be true of it too.)
 	FSomaLiquidStage On(TEXT("SomaLiquidTryWorld"));
-	if (FString Only; FParse::Value(*Params, TEXT("Only="), Only) && (Only == TEXT("Cold") || Only == TEXT("Splashes") || Only == TEXT("Pulls") || Only == TEXT("Materials") || Only == TEXT("Creases") || Only == TEXT("Films")))
+	if (FString Only; FParse::Value(*Params, TEXT("Only="), Only) && (Only == TEXT("Cold") || Only == TEXT("Splashes") || Only == TEXT("Pulls") || Only == TEXT("Materials") || Only == TEXT("Creases") || Only == TEXT("Films") || Only == TEXT("Waves")))
 	{
-		Only == TEXT("Cold") ? Freezes(On) : Only == TEXT("Pulls") ? Pulls(On) : Only == TEXT("Materials") ? Materials(On) : Only == TEXT("Creases") ? Creases(On) : Only == TEXT("Films") ? Films(On) : Splashes(On);
+		Only == TEXT("Cold") ? Freezes(On) : Only == TEXT("Pulls") ? Pulls(On) : Only == TEXT("Materials") ? Materials(On) : Only == TEXT("Creases") ? Creases(On) : Only == TEXT("Films") ? Films(On) : Only == TEXT("Waves") ? Waves(On) : Splashes(On);
 		return On.Ends(TEXT("LiquidTry"));
 	}
 
 	Materials(On);
 	Films(On);
+	Waves(On);
 
 	// A litre of water and one of honey, poured on a floor.
 	On.Block(FVector(0.0, 0.0, -25.0), FVector(3000.0, 3000.0, 50.0));
@@ -1370,17 +1427,19 @@ int32 USomaLiquidTryCommandlet::Main(const FString& Params)
 	int32 Before = 0, Made = 0, Took = 0;
 	Loose->GetGone(Before, Made);
 	Loose->Pour(Water, FVector(0.0, 800.0, 120.0), FVector::ZeroVector, 150.f);
-	double Stirred = 0.0;
+	double Stirred = 0.0, Pit = 0.0;
 	for (int32 i = 0; i < 60; ++i)
 	{
 		On.Go(1.0 / 60.0);
 		Stirred = FMath::Max(Stirred, FMath::Abs(double(Pool->GetSurfaceHeight(FVector(20.0, 800.0, 40.0))) - Level));
+		Pit = FMath::Max(Pit, Level - double(Pool->GetSurfaceHeight(FVector(0.0, 800.0, 40.0))));
 	}
 	Loose->GetGone(Took, Made);
 	On.Go(8.0);
 	const double Later = FMath::Abs(double(Pool->GetSurfaceHeight(FVector(20.0, 800.0, 40.0))) - Level);
 	On.Finds(FMath::Abs(Level - 40.0) < 0.2 && Took > Before, FString::Printf(TEXT("a pool stands at %.1f cm, and has %d particles that were poured into it"), Level, Took - Before));
 	On.Finds(Stirred > 0.05 && Later < 0.5 * Stirred, FString::Printf(TEXT("a ring went over it (%.2f cm), and it is smoother again eight seconds later (%.3f)"), Stirred, Later));
+	On.Finds(Pit > 2.0 && Pit < 17.0, FString::Printf(TEXT("where that fell in, the water gave way by %.1f cm, and no further than a hand is long"), Pit));
 
 	// Somebody who is drawn slowly out of a pool of glue, and then hangs a hand's breadth over it: the glue is drawn up after them, little by little, and then it levels. (It was drawn up on and on until it had reached them, and stayed there.)
 	{

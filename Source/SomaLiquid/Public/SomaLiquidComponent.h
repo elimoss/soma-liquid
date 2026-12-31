@@ -111,9 +111,24 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Soma", meta = (ClampMin = "1", ClampMax = "50"))
 	float CellSize = 5.f;
 
-	/** How fast waves cross it (cm/s). Shallow water a hand deep: about 100; knee deep: about 200. */
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Soma", meta = (ClampMin = "10", ClampMax = "600"))
-	float WaveSpeed = 150.f;
+	/**
+	 * How fast waves cross it (cm/s): one pace for all of them, whatever their length. 0: as fast as real ones go that a body stirs up in liquid of this Depth (GetWaveSpeed), 91 to 97 cm/s from 14 cm on. In a liquid as thick as oil, glue or honey no
+	 * wave runs, and this says how fast a dent closes, by its square; there 0 comes to 150 cm/s, and to less in a layer less than 23 cm deep. A number of your own goes for any liquid. Two or three times as fast as real ones waves still look like water,
+	 * but like less of it than there is.
+	 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Soma", meta = (ClampMin = "0", ClampMax = "600"))
+	float WaveSpeed = 0.f;
+
+	/** How fast waves cross it now (cm/s): WaveSpeed, or where that is 0 what it comes to in a liquid so deep and so thick. */
+	UFUNCTION(BlueprintPure, Category = "Soma")
+	float GetWaveSpeedNow() const;
+
+	/**
+	 * How fast waves of such a length go over water so deep (both in cm), in cm/s. The deeper, the faster, but no more so once it is half as deep as they are long: 60 cm long they go at 67 cm/s in 5 cm of water, at 86 in 10, and at 97 in half a
+	 * meter as in ten. (The square root of 981 times the depth, which stands in many books, goes for waves that are some twenty times as long as the water is deep: 440 cm/s over 2 m, for a wave of 40 m.)
+	 */
+	UFUNCTION(BlueprintPure, Category = "Soma")
+	static float GetWaveSpeed(float Deep, float Long = 60.f);
 
 	/** How fast waves die away (per second). */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Soma", meta = (ClampMin = "0", ClampMax = "10"))
@@ -276,7 +291,7 @@ public:
 
 	/**
 	 * A drop of loose liquid falls into it there, so fast (cm/s): it pushes the surface down a little, the further the faster it comes. Where the liquid is too thick to flow back as fast as a stream of drops comes down
-	 * on it (glue, or water that is about to freeze), those lie down on what is there already: the thicker it is, the less deep they dig.
+	 * on it (glue, or water that is about to freeze), those lie down on what is there already: the thicker it is, the less deep they dig. In water the pit under a stream is 15 cm deep at the most.
 	 */
 	void FallsIn(FVector At, float Fast);
 

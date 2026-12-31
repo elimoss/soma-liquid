@@ -52,8 +52,12 @@ namespace
 	constexpr double SomaPillarCloser = 2.3;
 	/** Its lamps' light falls off by this power of what is left of the way to where that ends (UPointLightComponent::LightFalloffExponent). */
 	constexpr float SomaPillarShinesOff = 2.f;
+	/** A swirl in it turns a line of sight by so much at the most (radians). By more the light behind it is torn into rings, and those are a shape. */
+	constexpr float SomaPillarBends = 0.5f;
 	/** Its bubbles drag its short waves up with them so fast (cm/s). */
 	constexpr float SomaPillarRuns = 9.f;
+	/** What others have of it (MakePart) gives off light of its own from right beside the side on: at so many times the distances from which its own arms do. */
+	constexpr float SomaPillarPartsFrom = 0.f;
 	/** What mirrors them shows them by so much only, and as a soft light as wide as this share of the column's radius: as points of light, or with a sharp edge, they are a white glare in every pool beside it. */
 	constexpr float SomaPillarGlints = 0.06f, SomaPillarLampWide = 0.8f;
 	/** Drops of a column that glows show so much of the liquid's own colour in the light of lamps, as a share of what they otherwise do. */
@@ -108,6 +112,22 @@ struct FSomaPillarState
 	FVector ArmTo = FVector::ZeroVector;
 	double ArmRoot = 26.0;
 	double ArmTip = 15.0;
+	/** So much of the foam that comes of it. */
+	double ArmFoams = 1.0;
+	/** Its second look: from where it spreads (its own space), how far it has come (cm; 0: nowhere), how fast that goes, and whether it spreads or draws back. */
+	FVector DyedFrom = FVector::ZeroVector;
+	double DyedTo = 0.0;
+	double DyesAt = 0.0;
+	bool bDyes = false;
+	/** (its drops have it) */
+	bool bDropsDyed = false;
+	/** The swirl in it (Bend): its middle and half of its length (its own space), how far it reaches (cm), and how much it bends (0: there is none). */
+	FVector SwirlAt = FVector::ZeroVector;
+	FVector SwirlAlong = FVector::ZeroVector;
+	double SwirlWide = 18.0;
+	double SwirlBends = 0.0;
+	/** Lamps beside it, and the colours that they had before (LampsBeside). */
+	TArray<TPair<TWeakObjectPtr<ULightComponent>, FLinearColor>> LampsWere;
 	/** The side on which its grid lies closer (radians), and how much. */
 	double Toward = 0.0;
 	double Closer = 1.0;
@@ -143,6 +163,8 @@ struct FSomaPillarState
 	FSomaPillarBubbles::FMesh AirMesh[2];
 	int32 AirShown = 0;
 	bool bAirDrawn = false;
+	/** They moved in its last frame. Where nobody sees them they rest, and none are added: those would gather, and come out through its side all at once as soon as it is seen again. */
+	bool bAirRuns = false;
 	bool bStarted = false;
 };
 
@@ -226,6 +248,7 @@ void USomaLiquidPillarComponent::BeginPlay()
 	Its.FillsBy = 0.0;
 	Its.Grips.Reset();
 	Its.bArm = false;
+	TakesFirstLook();
 	// (Laid anew: one whose level was away and comes back still had the arm stretched out that it had as it went)
 	Its.Laid.Radius = 0.0;
 	LaysOut();
@@ -239,6 +262,20 @@ void USomaLiquidPillarComponent::BeginPlay()
 		MakesLoose();
 	}
 	Wakes();
+}
+
+void USomaLiquidPillarComponent::EndPlay(const EEndPlayReason::Type EndPlayReason)
+{
+	// (the lamps beside it are the game's own, and may go on without it)
+	for (const auto& Each : State->LampsWere)
+	{
+		if (ULightComponent* const Lamp = Each.Key.Get())
+		{
+			Lamp->SetLightColor(Each.Value);
+		}
+	}
+	State->LampsWere.Reset();
+	Super::EndPlay(EndPlayReason);
 }
 
 void USomaLiquidPillarComponent::RemovesParts()
@@ -339,13 +376,19 @@ void USomaLiquidPillarComponent::Resolves()
 {
 	FSomaPillarState& Its = *State;
 	const FSomaLiquid Now = GetLiquid();
-	const bool bOther = !bTold || !USomaLiquids::Same(Now, Told);
+	FSomaLiquid Second;
+	Second.Look = SecondLook;
+	const bool bOther = !bTold || !USomaLiquids::Same(Now, Told) || bSecondLook != bToldSecond || (bSecondLook && (!USomaLiquids::Same(Second, ToldSecond) || SecondGlow != ToldSecondGlow || SecondGlowDeep != ToldSecondGlowDeep));
 	if (bOther || Glow != ToldGlow || GlowDeep != ToldGlowDeep)
 	{
 		bTold = true;
 		Told = Now;
 		ToldGlow = Glow;
 		ToldGlowDeep = GlowDeep;
+		bToldSecond = bSecondLook;
+		ToldSecond = Second;
+		ToldSecondGlow = SecondGlow;
+		ToldSecondGlowDeep = SecondGlowDeep;
 		if (!Material && Mine && !bOther)
 		{
 			// (only its light is another)
@@ -353,11 +396,12 @@ void USomaLiquidPillarComponent::Resolves()
 		}
 		else if (!Material)
 		{
-			Mine = SomaColumnLooks(this, ESomaLiquidSurface::Column, Now.Look, Glow, GlowDeep);
+			Mine = SomaColumnLooks(this, HasBoth() ? ESomaLiquidSurface::ColumnTwoLooks : ESomaLiquidSurface::Column, Now.Look, Glow, GlowDeep);
 			if (Mine)
 			{
 				Mine->SetScalarParameterValue(TEXT("ColumnRipples"), Ripples * SomaColumnLively(Now.Behaviour));
 				Mine->SetScalarParameterValue(TEXT("ColumnFoams"), Foams * SomaColumnLively(Now.Behaviour));
+				Dyes(Mine);
 			}
 			for (int32 n = 0; n < 3 && Surface && Its.bDrawn && Mine; ++n)
 			{
@@ -368,23 +412,10 @@ void USomaLiquidPillarComponent::Resolves()
 		{
 			MineOfAir->SetVectorParameterValue(TEXT("BubbleLit"), Glow);
 			MineOfAir->SetScalarParameterValue(TEXT("BubbleDeep"), GlowDeep);
+			Dyes(MineOfAir);
 		}
-		USomaLiquidColumnDrops* const All = bThrowsDrops && !Now.Material ? USomaLiquidColumnDrops::Of(this) : nullptr;
-		// (a drop shows what lights the column, whichever way that lies: it is lit as the column is on the average, over its own few cm)
-		const float Most = Glow.GetMax();
-		const FLinearColor DropsGlow = FMath::Lerp(Glow, FLinearColor(Most, Most, Most, Glow.A), SomaPillarDropsWhite) * (SomaPillarDropsGlow * (1.f + 0.25f * (GlowAtFoot + GlowAtTop)));
-		// (and what is lit that way needs little of the colour by which a drop shows in the light of lamps: with all of it they flew about the column as white flakes, for its own lamps are close)
-		FSomaLiquid Flies = Now;
-		if (Glow.GetMax() > 0.f)
-		{
-			Flies.Look.ShowsInAir *= SomaPillarDropsShow;
-			Flies.Look.ShowsThin *= SomaPillarDropsShow;
-		}
-		Drops = !bThrowsDrops ? nullptr : All ? All->Wears(*this, Flies, DropsGlow, SomaPillarDropsDeep * DropSize) : Now.Material.Get();
-		if (USomaFluidComponent* const Has = Loose.Get(); Has && Its.Kind != INDEX_NONE)
-		{
-			Has->SetLiquid(Its.Kind, SomaColumnLeavesNothing(Told, Drops));
-		}
+		DressesDrops();
+		TellsParts(false);
 	}
 	if (Mine)
 	{
@@ -396,6 +427,32 @@ void USomaLiquidPillarComponent::Resolves()
 	Its.AirHow.Many = Bubbles;
 	Its.AirHow.Size = double(BubbleSize);
 	Its.AirHow.Thick = FMath::Max(double(Told.Behaviour.Viscosity), 0.01);
+}
+
+void USomaLiquidPillarComponent::DressesDrops()
+{
+	const FSomaPillarState& Its = *State;
+	USomaLiquidColumnDrops* const All = bThrowsDrops && !Told.Material ? USomaLiquidColumnDrops::Of(this) : nullptr;
+	// (a drop shows what lights the column, whichever way that lies: it is lit as the column is on the average, over its own few cm)
+	const FLinearColor Lit = Its.bDropsDyed ? SecondGlow : Glow;
+	const float Most = Lit.GetMax();
+	const FLinearColor DropsGlow = FMath::Lerp(Lit, FLinearColor(Most, Most, Most, Lit.A), SomaPillarDropsWhite) * (SomaPillarDropsGlow * (1.f + 0.25f * (GlowAtFoot + GlowAtTop)));
+	// (and what is lit that way needs little of the colour by which a drop shows in the light of lamps: with all of it they flew about the column as white flakes, for its own lamps are close)
+	FSomaLiquid Flies = Told;
+	if (Its.bDropsDyed)
+	{
+		Flies.Look = SecondLook;
+	}
+	if (Most > 0.f)
+	{
+		Flies.Look.ShowsInAir *= SomaPillarDropsShow;
+		Flies.Look.ShowsThin *= SomaPillarDropsShow;
+	}
+	Drops = !bThrowsDrops ? nullptr : All ? All->Wears(*this, Flies, DropsGlow, SomaPillarDropsDeep * DropSize) : Told.Material.Get();
+	if (USomaFluidComponent* const Has = Loose.Get(); Has && Its.Kind != INDEX_NONE)
+	{
+		Has->SetLiquid(Its.Kind, SomaColumnLeavesNothing(Told, Drops));
+	}
 }
 
 void USomaLiquidPillarComponent::Wakes()
@@ -429,19 +486,63 @@ float USomaLiquidPillarComponent::GetFilled() const
 	return float(State->Filled);
 }
 
-void USomaLiquidPillarComponent::ReachFor(FVector To, float RootRadius, float TipRadius)
+void USomaLiquidPillarComponent::ReachFor(FVector To, float RootRadius, float TipRadius, float Froth)
 {
 	FSomaPillarState& Its = *State;
 	Its.bArm = true;
 	Its.ArmTo = Own().InverseTransformPosition(To);
 	Its.ArmRoot = FMath::Max(double(RootRadius), 2.0);
 	Its.ArmTip = FMath::Max(double(TipRadius), 2.0);
+	Its.ArmFoams = FMath::Clamp(double(Froth), 0.0, 1.0);
 	Wakes();
 }
 
 void USomaLiquidPillarComponent::EndReach()
 {
 	State->bArm = false;
+}
+
+void USomaLiquidPillarComponent::TakesSecondLook(FVector From, float Pace)
+{
+	if (!bSecondLook)
+	{
+		return;
+	}
+	FSomaPillarState& Its = *State;
+	if (Its.DyedTo <= 0.0)
+	{
+		const FVector At = Own().InverseTransformPosition(From);
+		Its.DyedFrom = FVector(FVector2D(At).GetClampedToMaxSize(double(Radius)), FMath::Clamp(At.Z, 0.0, double(Height)));
+		// (so little that nothing is seen of it yet)
+		Its.DyedTo = 0.01;
+	}
+	Its.bDyes = true;
+	Its.DyesAt = FMath::Max(double(Pace), 0.0);
+	if (Its.DyesAt <= 0.0)
+	{
+		Spreads(0.0);
+	}
+	Wakes();
+}
+
+void USomaLiquidPillarComponent::TakesFirstLook(float Pace)
+{
+	FSomaPillarState& Its = *State;
+	if (Its.DyedTo > 0.0)
+	{
+		Its.bDyes = false;
+		Its.DyesAt = FMath::Max(double(Pace), 0.0);
+		if (Its.DyesAt <= 0.0)
+		{
+			Spreads(0.0);
+		}
+		Wakes();
+	}
+}
+
+float USomaLiquidPillarComponent::GetSecondLook() const
+{
+	return bSecondLook ? float(SomaPillarEases(State->DyedTo / DyesAll())) : 0.f;
 }
 
 void USomaLiquidPillarComponent::Engulf(AActor* Who, FVector From, float Pace, float OutTo)
@@ -507,7 +608,8 @@ void USomaLiquidPillarComponent::Splash(const FVector& At, const FVector& Way, c
 	FVector Out;
 	Its.Sheet.OffFrom(Here, &Out);
 	Its.Sheet.Strikes(Here, -0.4 * double(Pace), 0.0, double(Over));
-	Its.Sheet.Foams(Here, 1.3 * double(Over), 0.5);
+	// (while the liquid lies over a body, it is that body that does this)
+	Its.Sheet.Foams(Here, 1.3 * double(Over), 0.5 * (Its.Grips.Num() > 0 ? double(FMath::Clamp(FoamsAtBodies, 0.f, 1.f)) : 1.0));
 	if (bThrowsDrops && Much * Splashes > 0.f && IsSeen())
 	{
 		FSomaColumnCrown& Is = Its.Crowns.AddDefaulted_GetRef();
@@ -527,8 +629,41 @@ void USomaLiquidPillarComponent::Breathe(FVector At, FVector Velocity, int32 Man
 {
 	FSomaPillarState& Its = *State;
 	LaysOut();
+	if (!Its.bAirRuns)
+	{
+		return;
+	}
 	const FTransform In = Own();
 	Its.Air.Bursts(In.InverseTransformPosition(At), In.InverseTransformVectorNoScale(Velocity), 4.0, FMath::Min(Many, 200), double(Size), [&Its] { return double(Its.Chance.FRand()); });
+}
+
+void USomaLiquidPillarComponent::Bend(const FVector& At, const FVector& Along, float Wide, float Much, FVector Going)
+{
+	FSomaPillarState& Its = *State;
+	const double Was = Its.SwirlBends;
+	const FTransform In = Own();
+	Its.SwirlAt = In.InverseTransformPosition(At);
+	Its.SwirlAlong = In.InverseTransformVectorNoScale(Along);
+	Its.SwirlWide = FMath::Max(double(Wide), 1.0);
+	Its.SwirlBends = FMath::Clamp(double(Much), 0.0, 1.0);
+	Its.AirHow.Swirl = { Its.SwirlAt, Its.SwirlAlong, In.InverseTransformVectorNoScale(Going), Its.SwirlWide };
+	if (Was > 0.0 || Its.SwirlBends > 0.0)
+	{
+		Bent();
+	}
+}
+
+void USomaLiquidPillarComponent::Bent() const
+{
+	const FSomaPillarState& Its = *State;
+	if (Mine)
+	{
+		const FTransform In = Own();
+		Mine->SetVectorParameterValue(TEXT("ColumnSwirl"), FLinearColor(In.TransformPosition(Its.SwirlAt)));
+		Mine->SetVectorParameterValue(TEXT("ColumnSwirlAlong"), FLinearColor(In.TransformVectorNoScale(Its.SwirlAlong)));
+		Mine->SetScalarParameterValue(TEXT("ColumnSwirlWide"), float(Its.SwirlWide));
+		Mine->SetScalarParameterValue(TEXT("ColumnSwirlBends"), SomaPillarBends * float(Its.SwirlBends));
+	}
 }
 
 // ---- what it says
@@ -642,10 +777,19 @@ void USomaLiquidPillarComponent::Washes()
 	const float Takes = Its.Washes.Takes(Its.Clock, WashesBy);
 	for (int32 n = 0; n < Its.Near.Who.Num(); ++n)
 	{
-		const FSomaColumnBodies::FWho& Whose = Its.Near.Who[n];
-		AActor* const Is = Whose.Touched == Its.Clock ? Whose.HasSkin() : nullptr;
+		FSomaColumnBodies::FWho& Whose = Its.Near.Who[n];
+		const bool bOut = Whose.HasRunning(Its.Clock, RunsOnFor);
+		AActor* const Is = bOut || Whose.Touched == Its.Clock ? Whose.HasSkin() : nullptr;
 		if (!Is)
 		{
+			continue;
+		}
+		if (bOut)
+		{
+			// (what came over the body in there goes on running down it)
+			FSomaLiquidWash Runs = FSomaColumnWashes::RunsDown(Whose.RanRound(), Its.Clock - Whose.Since, 4.0);
+			Runs.Takes = Takes;
+			Its.Washes.Add(Is, Runs, Its.Clock);
 			continue;
 		}
 		// (all that is inside of the column, and as far out as the liquid lies over the limbs of whoever it engulfs)
@@ -656,6 +800,13 @@ void USomaLiquidPillarComponent::Washes()
 			{
 				const double Out = FMath::Max(Rod.A.Size2D(), Rod.B.Size2D()) + Rod.Radius;
 				Wide = FMath::Max(Wide, Rod.OutTo > 0.0 ? FMath::Min(Out, double(Radius) + 0.5 * Rod.OutTo) : Out);
+			}
+		}
+		for (int32 k = 0; k < Its.Bodies.Num(); ++k)
+		{
+			if (const FSomaPillarSheet::FRod& Rod = Its.Rods[k]; Its.Bodies[k].Whose == n && FMath::Min(Rod.A.Size2D(), Rod.B.Size2D()) < Wide + Rod.Radius)
+			{
+				Whose.RunsRound(FBox::BuildAABB(In.TransformPosition(Rod.A), FVector(Rod.Radius)) + FBox::BuildAABB(In.TransformPosition(Rod.B), FVector(Rod.Radius)));
 			}
 		}
 		FSomaLiquidWash By;
@@ -999,6 +1150,12 @@ void USomaLiquidPillarComponent::Draws(int32 Which)
 	Its.Shown = Which;
 	Its.bDrawn = true;
 	Shapes(Mine, TEXT("ColumnAt"), TEXT("ColumnUp"), TEXT("ColumnSize"), TEXT("LitEnds"));
+	if (Its.SwirlBends > 0.0)
+	{
+		// (it goes along with the column, and into a look that is made anew)
+		Bent();
+	}
+	TellsParts(true);
 }
 
 void USomaLiquidPillarComponent::DrawsBubbles(double From, const FVector& Eye)
@@ -1040,6 +1197,7 @@ void USomaLiquidPillarComponent::DrawsBubbles(double From, const FVector& Eye)
 				MineOfAir = UMaterialInstanceDynamic::Create(Base, this);
 				MineOfAir->SetVectorParameterValue(TEXT("BubbleLit"), Glow);
 				MineOfAir->SetScalarParameterValue(TEXT("BubbleDeep"), GlowDeep);
+				Dyes(MineOfAir);
 			}
 		}
 		for (int32 n = 0; n < 2; ++n)
@@ -1092,6 +1250,186 @@ void USomaLiquidPillarComponent::Shapes(UMaterialInstanceDynamic* In, FName At, 
 	In->SetVectorParameterValue(Ends, FLinearColor(GlowAtFoot, GlowAtTop, GlowEndsOver));
 }
 
+// ---- its second look
+
+double USomaLiquidPillarComponent::DyesAll() const
+{
+	const FVector& From = State->DyedFrom;
+	return FVector2D(double(Radius) + FVector2D(From).Size(), FMath::Max(From.Z, double(Height) - From.Z)).Size() + 2.0 * FMath::Max(double(SecondLookOver), 1.0);
+}
+
+bool USomaLiquidPillarComponent::HasBoth() const
+{
+	// (a metal is solid, and has a material of its own)
+	const UMaterialInterface* const Both = bSecondLook && !Material ? USomaLiquidMaterials::BaseMaterial(ESomaLiquidSurface::ColumnTwoLooks) : nullptr;
+	return Both && Both != USomaLiquidMaterials::BaseMaterial(ESomaLiquidSurface::Column) && Told.Look.Metal <= 0.5f && SecondLook.Metal <= 0.5f;
+}
+
+void USomaLiquidPillarComponent::Dyes(UMaterialInstanceDynamic* In) const
+{
+	if (In && bSecondLook)
+	{
+		USomaLiquidMaterials::ApplySecondLook(In, SecondLook);
+		In->SetVectorParameterValue(TEXT("SecondLitIn"), SecondGlow);
+		In->SetScalarParameterValue(TEXT("SecondLitDeep"), SecondGlowDeep);
+		Dyed(In);
+	}
+}
+
+void USomaLiquidPillarComponent::Dyed(UMaterialInstanceDynamic* In) const
+{
+	if (In)
+	{
+		In->SetVectorParameterValue(TEXT("SecondFrom"), FLinearColor(Own().TransformVectorNoScale(State->DyedFrom)));
+		In->SetScalarParameterValue(TEXT("SecondTo"), bSecondLook ? float(State->DyedTo) : 0.f);
+		In->SetScalarParameterValue(TEXT("SecondOver"), FMath::Max(SecondLookOver, 1.f));
+	}
+}
+
+void USomaLiquidPillarComponent::Spreads(double Dt)
+{
+	FSomaPillarState& Its = *State;
+	const double Was = Its.DyedTo, All = DyesAll();
+	if (Its.bDyes)
+	{
+		Its.DyedTo = Its.DyesAt > 0.0 ? FMath::Min(Its.DyedTo + Its.DyesAt * Dt, All) : All;
+	}
+	else
+	{
+		Its.DyedTo = Its.DyesAt > 0.0 ? FMath::Max(Its.DyedTo - Its.DyesAt * Dt, 0.0) : 0.0;
+	}
+	if (Its.DyedTo == Was)
+	{
+		return;
+	}
+	if (Was <= 0.01)
+	{
+		Its.LampsWere.Reset();
+		for (ULightComponent* const Each : LampsBeside)
+		{
+			if (Each)
+			{
+				Its.LampsWere.Emplace(Each, Each->GetLightColor());
+			}
+		}
+	}
+	const float Share = GetSecondLook();
+	for (const auto& Each : Its.LampsWere)
+	{
+		if (ULightComponent* const Lamp = Each.Key.Get())
+		{
+			Lamp->SetLightColor(FMath::Lerp(Each.Value, SecondShinesIn, Share));
+		}
+	}
+	Dyed(Mine);
+	Dyed(MineOfAir);
+	Dyed(MineOfWithin);
+	for (const TWeakObjectPtr<UMaterialInstanceDynamic>& Each : Lent)
+	{
+		Dyed(Each.Get());
+	}
+	if (const bool bNow = Share > 0.4f; bNow != Its.bDropsDyed)
+	{
+		Its.bDropsDyed = bNow;
+		DressesDrops();
+	}
+}
+
+// ---- what others have of it
+
+void USomaLiquidPillarComponent::Dresses(UMaterialInstanceDynamic& Part) const
+{
+	USomaLiquidMaterials::ApplyLook(&Part, Told.Look);
+	SomaColumnLit(Part, Glow, GlowDeep);
+	const float Lively = SomaColumnLively(Told.Behaviour);
+	Part.SetScalarParameterValue(TEXT("ColumnRipples"), Ripples * Lively);
+	Part.SetScalarParameterValue(TEXT("ColumnFoams"), Foams * Lively);
+	Dyes(&Part);
+	Shapes(&Part, TEXT("ColumnAt"), TEXT("ColumnUp"), TEXT("ColumnSize"), TEXT("LitEnds"));
+}
+
+void USomaLiquidPillarComponent::TellsParts(bool bPlace)
+{
+	const FTransform Stands = Own();
+	for (int32 k = Lent.Num() - 1; k >= 0; --k)
+	{
+		UMaterialInstanceDynamic* const Part = Lent[k].Get();
+		if (!Part)
+		{
+			Lent.RemoveAtSwap(k);
+			continue;
+		}
+		if (bPlace)
+		{
+			Shapes(Part, TEXT("ColumnAt"), TEXT("ColumnUp"), TEXT("ColumnSize"), TEXT("LitEnds"));
+		}
+		else
+		{
+			Dresses(*Part);
+		}
+		Dyed(Part);
+		Part->SetVectorParameterValue(TEXT("ColumnAhead"), FLinearColor(Stands.GetUnitAxis(EAxis::X)));
+		Part->SetScalarParameterValue(TEXT("ColumnJoinsRuns"), Bubbles > 0 ? SomaPillarRuns : 0.f);
+	}
+}
+
+UMaterialInstanceDynamic* USomaLiquidPillarComponent::MakePart(UObject* Outer, float Wide, float Joins, float Runs, float Brighter, float Denser)
+{
+	if (!FApp::CanEverRender())
+	{
+		return nullptr;
+	}
+	if (!bTold && IsRegistered())
+	{
+		Resolves();
+	}
+	UMaterialInterface* const Base = Material ? Material.Get() : USomaLiquidMaterials::BaseMaterial(HasBoth() ? ESomaLiquidSurface::ColumnTwoLooks : ESomaLiquidSurface::Column);
+	UMaterialInstanceDynamic* const Part = Base ? UMaterialInstanceDynamic::Create(Base, Outer ? Outer : this) : nullptr;
+	if (Part)
+	{
+		Dresses(*Part);
+		Part->SetScalarParameterValue(TEXT("ColumnWide"), FMath::Max(Wide, 0.5f));
+		Part->SetScalarParameterValue(TEXT("ColumnRuns"), Runs);
+		Part->SetScalarParameterValue(TEXT("ColumnJoins"), FMath::Max(Joins, 0.f));
+		// (as far as anything reaches that comes out of a column, and from right beside its side on)
+		Part->SetVectorParameterValue(TEXT("ColumnOuts"), FLinearColor(1.e5f, FMath::Max(Brighter, 0.f), SomaPillarPartsFrom));
+		Part->SetScalarParameterValue(TEXT("ColumnDenser"), FMath::Max(Denser, 0.1f));
+		Lent.Add(Part);
+		TellsParts(true);
+	}
+	return Part;
+}
+
+UMaterialInstanceDynamic* USomaLiquidPillarComponent::MakeCurrent(UObject* Outer, float Runs, bool bIce)
+{
+	if (!FApp::CanEverRender())
+	{
+		return nullptr;
+	}
+	if (!bTold && IsRegistered())
+	{
+		Resolves();
+	}
+	UMaterialInterface* const Base = USomaLiquidMaterials::BaseMaterial(bIce ? ESomaLiquidSurface::CurrentIce : ESomaLiquidSurface::Current);
+	UMaterialInstanceDynamic* const Part = Base ? UMaterialInstanceDynamic::Create(Base, Outer ? Outer : this) : nullptr;
+	if (Part)
+	{
+		Dresses(*Part);
+		Part->SetScalarParameterValue(TEXT("ColumnRuns"), Runs);
+		Lent.Add(Part);
+		TellsParts(true);
+	}
+	return Part;
+}
+
+void USomaLiquidPillarComponent::EndsCurrent(UMaterialInstanceDynamic* Ice, float At, float Over)
+{
+	if (Ice)
+	{
+		Ice->SetVectorParameterValue(TEXT("CurrentEnds"), FLinearColor(At, FMath::Max(Over, 1.f), 0.f));
+	}
+}
+
 void USomaLiquidPillarComponent::SetsLights()
 {
 	AActor* const Has = GetOwner();
@@ -1122,7 +1460,7 @@ void USomaLiquidPillarComponent::SetsLights()
 			{
 				Lamp->SetRelativeLocation(FVector(0.0, 0.0, double(Height) * (n == 0 ? 0.1 : 0.9)));
 				Lamp->SetIntensity(Shines * float(State->Filled));
-				Lamp->SetLightColor(ShinesIn);
+				Lamp->SetLightColor(FMath::Lerp(ShinesIn, SecondShinesIn, GetSecondLook()));
 				Lamp->SetAttenuationRadius(ShinesFar);
 				Lamp->SetSoftSourceRadius(SomaPillarLampWide * Radius);
 			}
@@ -1160,6 +1498,7 @@ void USomaLiquidPillarComponent::SeesWithin(double From)
 	Within->bEnabled = true;
 	USomaLiquidMaterials::ApplyLook(MineOfWithin, Told.Look);
 	SomaColumnLit(*MineOfWithin, Glow, GlowDeep);
+	Dyes(MineOfWithin);
 	MineOfWithin->SetScalarParameterValue(TEXT("ColumnRipples"), Ripples * SomaColumnLively(Told.Behaviour));
 	MineOfWithin->SetScalarParameterValue(TEXT("ColumnRuns"), Bubbles > 0 ? SomaPillarRuns : 0.f);
 	Shapes(MineOfWithin, TEXT("ColumnAt"), TEXT("ColumnUp"), TEXT("ColumnSize"), TEXT("LitEnds"));
@@ -1180,10 +1519,11 @@ void USomaLiquidPillarComponent::TickComponent(float DeltaTime, ELevelTick TickT
 	FSomaPillarState& Its = *Lasts;
 	LaysOut();
 	Resolves();
-	SetsLights();
 	// (after a rest its first step is a frame long, and not as long as the rest was)
-	const double Dt = FMath::Min(double(DeltaTime), 0.05);
+	const double Dt = FMath::Min(double(DeltaTime), 0.05), Spread = Its.DyedTo;
 	Its.Clock += double(DeltaTime);
+	Spreads(Dt);
+	SetsLights();
 	bool bNowFilled = false;
 	const bool bFills = Its.Filled != Its.FillsTo;
 	if (bFills)
@@ -1233,6 +1573,8 @@ void USomaLiquidPillarComponent::TickComponent(float DeltaTime, ELevelTick TickT
 				Then.A -= Then.GoesA * Ago;
 				Then.B -= Then.GoesB * Ago;
 			}
+			// (what lies over a body foams as it does: only an arm by itself has a say in that, until it has fallen back)
+			Its.Sheet.Froths(Its.Grips.Num() > 0 ? double(FoamsAtBodies) : Its.ArmFoams, double(FoamsAtBodies));
 			Its.Sheet.Steps(Each, Its.Shifted, Its.How, [&Its] { return double(Its.Chance.FRand()); });
 			Throws(Each * double(n), Each);
 			for (const FSomaPillarSheet::FTouch& Touch : Its.Sheet.GetTouches())
@@ -1245,8 +1587,10 @@ void USomaLiquidPillarComponent::TickComponent(float DeltaTime, ELevelTick TickT
 				FSomaColumnBodies::FWho& Whose = Its.Near.Who[Of.Whose];
 				const bool bNew = Its.Clock - Whose.Touched > double(TouchesAgainIn);
 				Whose.Touched = Its.Clock;
+				Whose.Since = bNew ? Its.Clock : Whose.Since;
+				Whose.Ran = bNew ? FBox(ForceInit) : Whose.Ran;
 				const double Fast = Touch.Goes.Size();
-				if (Fast > 160.0 && Touch.Deep < 2.5 * Of.Radius && Bubbles > 0 && Its.Chance.FRand() < Each * 14.0)
+				if (Its.bAirRuns && Fast > 160.0 && Touch.Deep < 2.5 * Of.Radius && Its.Chance.FRand() < Each * 14.0)
 				{
 					// (air that goes in with it)
 					Its.Air.Bursts(Touch.At - Touch.Out * Of.Radius, Touch.Goes * 0.35, Of.Radius, FMath::RoundToInt32(FMath::Clamp(Fast / 90.0, 2.0, 7.0)), 0.8 * double(BubbleSize), [&Its] { return double(Its.Chance.FRand()); });
@@ -1264,6 +1608,16 @@ void USomaLiquidPillarComponent::TickComponent(float DeltaTime, ELevelTick TickT
 		}
 	}
 	ThrowsCrowns(Dt);
+	// (a body that has left the column isn't forgotten as long as water runs down it, wherever it goes)
+	bool bRunsOn = false;
+	for (FSomaColumnBodies::FWho& Each : Its.Near.Who)
+	{
+		if (bWashes && Told.Behaviour.bRinses && Each.HasRunning(Its.Clock, RunsOnFor))
+		{
+			Each.Seen = Its.Clock;
+			bRunsOn = true;
+		}
+	}
 	if (bWashes && Told.Behaviour.bRinses && Its.Washes.IsDue(Its.Clock))
 	{
 		Washes();
@@ -1272,11 +1626,13 @@ void USomaLiquidPillarComponent::TickComponent(float DeltaTime, ELevelTick TickT
 	if (bAir)
 	{
 		Its.Air.Steps(Dt, MakeArrayView(Its.Rods).Left(Its.Bodies.Num()), Its.AirHow, bBubblesDrive, [&Its](const FVector& P) { return Its.Sheet.OffFrom(P); }, [&Its] { return double(Its.Chance.FRand()); });
-		if (Seethes > 0.f && From < double(SeethesFor) && Its.Air.GetGone().Num() > 0)
+		// (not in the first frame after a rest: whatever lay beside them then may have gone, and its side with it)
+		if (Its.bAirRuns && Seethes > 0.f && From < double(SeethesFor) && Its.Air.GetGone().Num() > 0)
 		{
 			Boils();
 		}
 	}
+	Its.bAirRuns = bAir;
 	Its.bStale |= bActs || bSeen || !Its.bDrawn || (Surface && Surface->GetVisibleFlag() != (bThere && IsVisible()));
 	if (Its.bStale && (From >= 0.0 || Its.bArm || !Its.bDrawn || Its.Clock >= Its.DrawsAgain))
 	{
@@ -1294,12 +1650,12 @@ void USomaLiquidPillarComponent::TickComponent(float DeltaTime, ELevelTick TickT
 	CostMs = FMath::Lerp(CostMs, float((FPlatformTime::Seconds() - Began) * 1000.0), CostMs > 0.f ? 0.05f : 1.f);
 	if (CVarSomaPillarTrace.GetValueOnGameThread() > 0 && FMath::FloorToInt64(Its.Clock) != FMath::FloorToInt64(Its.Clock - double(DeltaTime)))
 	{
-		UE_LOG(LogSomaLiquid, Display, TEXT("pillar %s of %s: %d by %d points, %d of %d modes, reaches out %.0f cm, %d rods, %d bubbles, %d corners, %s%s, threw %d drops and took %d back, %.3f ms"), *GetName(), *GetNameSafe(GetOwner()), Its.Sheet.GetRound(), Its.Sheet.GetRows(),
+		UE_LOG(LogSomaLiquid, Display, TEXT("pillar %s of %s: %d by %d points, %d of %d modes, reaches out %.0f cm, %d rods, %d bubbles, %d corners, %s%s, threw %d drops and took %d back, %.2f of it in its second look, %.3f ms, a swirl of %.2f"), *GetName(), *GetNameSafe(GetOwner()), Its.Sheet.GetRound(), Its.Sheet.GetRows(),
 			Its.Sheet.GetModes(false), Its.Sheet.GetModes(true), Its.Sheet.GetReach(), Its.Rods.Num(), Its.Air.Get().Num(), Its.Drawn[Its.Shown].Mesh.Corners.Num(), bActs ? TEXT("moves") : bSeen ? TEXT("swells") : TEXT("rests"),
-			bNear ? TEXT(", somebody near") : TEXT(""), Its.Threw, Its.Took, CostMs);
+			bNear ? TEXT(", somebody near") : TEXT(""), Its.Threw, Its.Took, GetSecondLook(), CostMs, Its.SwirlBends);
 		Its.Threw = Its.Took = 0;
 	}
-	if (bActs || bSeen || bNear || Its.bStale || Its.Clock < Its.DropsUntil)
+	if (bActs || bSeen || bNear || bRunsOn || Its.bStale || Its.Clock < Its.DropsUntil || Its.DyedTo != Spread)
 	{
 		SetComponentTickInterval(0.f);
 	}

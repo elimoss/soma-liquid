@@ -550,6 +550,12 @@ bool USomaLiquidComponent::MayHold(const FBox& Box) const
 	return bReady && Box.IsValid && Reaches(AxisX, HalfX) && Reaches(AxisY, HalfY) && Box.Max.Z > LowestIn();
 }
 
+// How wide the hills and pits of Disturb are: such a pit ends, and its bank begins, 1.41 times as far from its middle.
+static double SomaDentWide(double Radius, double StepX, double StepY)
+{
+	return FMath::Max3(Radius / UE_DOUBLE_SQRT_2, 1.2 * StepX, 1.2 * StepY);
+}
+
 void USomaLiquidComponent::Disturb(FVector At, float Height, float Radius)
 {
 	double U = 0.0, V = 0.0;
@@ -559,7 +565,7 @@ void USomaLiquidComponent::Disturb(FVector At, float Height, float Radius)
 	}
 	// A hill with a ditch round it (or a pit with a bank round it): as much goes up as down. It is nothing where
 	// it is Radius from the middle, the other way beyond that, and gone at about twice as far.
-	const double Sigma = FMath::Max3(double(Radius) / UE_DOUBLE_SQRT_2, 1.2 * StepX, 1.2 * StepY);
+	const double Sigma = SomaDentWide(double(Radius), StepX, StepY);
 	const double X = (U + HalfX) / StepX, Y = (V + HalfY) / StepY;
 	const int32 ReachX = FMath::CeilToInt32(3.2 * Sigma / StepX), ReachY = FMath::CeilToInt32(3.2 * Sigma / StepY);
 	for (int32 J = FMath::Max(int32(Y) - ReachY, 0); J <= FMath::Min(int32(Y) + ReachY + 1, NumY - 1); ++J)
@@ -584,13 +590,23 @@ void USomaLiquidComponent::FallsIn(FVector At, float Fast)
 	{
 		return;
 	}
-	float Digs = FMath::Clamp(0.04f + 0.0006f * FMath::Abs(Fast), 0.04f, 0.3f);
-	if (const float Is = FMath::Min(ThickAt(U, V), 1.f); Is > 0.f)
+	// All that falls into one place digs a pit there that waves carry off, slow ones less of it than quick ones. In water it gets no deeper than a hand is long, and in what hardly flows there is next to none:
+	// a drop digs less the deeper the pool has given way already, by the lowest place in reach of its own pit. (By the depth where it falls alone, a cup of water still dug 20 cm deep: each drop deepens the places beside it too.)
+	const double Wide = SomaDentWide(3.0, StepX, StepY), X = (U + HalfX) / StepX, Y = (V + HalfY) / StepY;
+	const int32 ReachX = FMath::CeilToInt32(UE_DOUBLE_SQRT_2 * Wide / StepX), ReachY = FMath::CeilToInt32(UE_DOUBLE_SQRT_2 * Wide / StepY);
+	float Lowest = 0.f;
+	for (int32 J = FMath::Max(int32(Y) - ReachY, 0); J <= FMath::Min(int32(Y) + ReachY + 1, NumY - 1); ++J)
 	{
-		// (a hand deep into what is a little thicker than water, and next to nothing into what hardly flows)
-		const float Deepest = 1.f + 14.f * (1.f - Is), Down = -float(Between(High, U, V));
-		Digs *= FMath::Lerp(1.f, FMath::Clamp(1.f - Down / Deepest, 0.f, 1.f), FMath::Min(10.f * Is, 1.f));
+		for (int32 I = FMath::Max(int32(X) - ReachX, 0); I <= FMath::Min(int32(X) + ReachX + 1, NumX - 1); ++I)
+		{
+			if (FMath::Square((double(I) - X) * StepX) + FMath::Square((double(J) - Y) * StepY) < 2.0 * Wide * Wide)
+			{
+				Lowest = FMath::Min(Lowest, High[J * NumX + I]);
+			}
+		}
 	}
+	const float Deepest = 1.f + 14.f * (1.f - FMath::Clamp(ThickAt(U, V), 0.f, 1.f));
+	const float Digs = FMath::Clamp(0.04f + 0.0006f * FMath::Abs(Fast), 0.04f, 0.3f) * FMath::Clamp(1.f + Lowest / Deepest, 0.f, 1.f);
 	Disturb(At, -Digs, 3.f);
 }
 
@@ -728,6 +744,32 @@ void USomaLiquidComponent::Stir()
 	bStill = false;
 }
 
+float USomaLiquidComponent::GetWaveSpeed(float Deep, float Long)
+{
+	const double Is = UE_DOUBLE_TWO_PI / FMath::Max(double(Long), 1.0);
+	return float(FMath::Sqrt(981.0 / Is * FMath::Tanh(Is * FMath::Max(double(Deep), 0.1))));
+}
+
+/** How fast a wave dies in a liquid so thick (per second), beside what the pool itself takes off it. */
+static double SomaPoolDies(double Calms, double Thickness)
+{
+	return Calms + 400.0 * Thickness * Thickness;
+}
+
+float USomaLiquidComponent::GetWaveSpeedNow() const
+{
+	if (WaveSpeed > 0.f)
+	{
+		return FMath::Clamp(WaveSpeed, 10.f, 600.f);
+	}
+	// (No wave runs in a thick liquid: what is out of level creeps back, by the square of this speed over how fast its waves die. By the speed of real ripples half of a dent 40 cm wide would still be there after two seconds in honey, and one 60 cm
+	// wide in a tub after six. By 150 it is gone after 0.8 s, and after 0.3 in oil. A liquid that is less than 23 cm deep has less, for a thin layer levels more slowly, down to the 60 of a film on a floor: Spill. And none has so much that ripples
+	// 60 cm long come of it: for that a wave has to die twice as fast as it swings.)
+	const double Ripples = double(GetWaveSpeed(Depth)), Creeps = FMath::Clamp(FMath::Sqrt(981.0 * FMath::Max(double(Depth), 0.0)), 60.0, 150.0);
+	const double NoRipple = SomaPoolDies(Calms, ThickNow) * 60.0 / (2.0 * UE_DOUBLE_TWO_PI);
+	return float(FMath::Max(FMath::Clamp(NoRipple, Ripples, FMath::Max(Creeps, Ripples)), 10.0));
+}
+
 void USomaLiquidComponent::Wave(double Dt)
 {
 	if (bStill)
@@ -735,7 +777,7 @@ void USomaLiquidComponent::Wave(double Dt)
 		return;
 	}
 	const int32 Num = NumX * NumY;
-	const double Speed = FMath::Clamp(double(WaveSpeed), 10.0, 600.0);
+	const double Speed = double(GetWaveSpeedNow());
 	// (in steps short enough for waves of that speed on points this far apart)
 	const double Tight = Speed * FMath::Sqrt(1.0 / (StepX * StepX) + 1.0 / (StepY * StepY));
 	const int32 Steps = FMath::Clamp(FMath::CeilToInt32(Dt * Tight / 0.8), 1, 10);
@@ -745,7 +787,7 @@ void USomaLiquidComponent::Wave(double Dt)
 	// so that it comes out right however much is taken off it in one step, and the surface then creeps level, a
 	// wide hollow slower than a narrow one.)
 	const double Thickness = double(ThickNow);
-	const float Keeps = float(Thickness > 0.0 ? 1.0 / (1.0 + (double(Calms) + 400.0 * Thickness * Thickness) * Step) : FMath::Exp(-double(Calms) * Step));
+	const float Keeps = float(Thickness > 0.0 ? 1.0 / (1.0 + SomaPoolDies(Calms, Thickness) * Step) : FMath::Exp(-double(Calms) * Step));
 	const float Smooths = float(FMath::Min(2.5 * Step, 0.2)), By = float(Step);
 	const bool bShaped = Within.Num() > 0;
 	// (the point beside another, that way: itself, where there is no pool beside it. So its edge throws waves back wherever that is.)
