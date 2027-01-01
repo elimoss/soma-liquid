@@ -646,7 +646,8 @@ public:
 	static float GetOrbRadius(float Volume);
 
 	/**
-	 * One particle of a liquid, at a place, moving so. False if there is no room for it.
+	 * One particle of a liquid, at a place, moving so. False if there is no room for it, or if no particle can be there or go like that: a place or a speed that is no number, a place more than a hundred kilometres from where the
+	 * liquid began, or a speed of more than that a second.
 	 * With LeavesIn (seconds, on the liquid's own clock: GetClock) it is put in before it comes out: that long before it
 	 * is at the mouth of the pipe it comes from, on its way there. In the pipe it goes straight on as it was sent,
 	 * whatever pushes or pulls at it, and is not drawn; what is out already lies next to it as next to any liquid. So a
@@ -984,7 +985,7 @@ protected:
 	/** Has the coats with a thickness laid out on the skins that are known by now, where there is a liquid that leaves such a coat, before any of it comes to them. */
 	void PreparesCoats();
 	/**
-	 * What is solid to the liquid is found again, in four parts: the second and the last may be done on any thread, as long as the game's thread does nothing else meanwhile.
+	 * What is solid to the liquid is found again, in four parts: all but the first may be done on any thread, as long as the game's thread does nothing else meanwhile.
 	 * Together: so for this one and for every other of the world that is to tick yet in this frame and has steps on the graphics chip, those parts side by side; what the chip
 	 * has made of the steps is then taken up, and what that leaves marked is found. (OutWaited, OutMarked: how long the chip was waited for, and how long the last took, in ms.)
 	 */
@@ -993,6 +994,8 @@ protected:
 	void GatherBodies();
 	void GatherStands();
 	void GatherEnds();
+	/** The same, and packed for the graphics chip, on another thread: this one goes on (soma.FluidBeside). Whoever wants what is solid asks for it by FSomaFluidState::SolidsReady. */
+	void SortsBeside();
 	void GathersTogether(float DeltaTime, double& OutWaited, double& OutMarked);
 	/** Whether it could tick now as well, if it has not done so in this frame yet: all that it waits for has. */
 	bool MayTickNow() const;

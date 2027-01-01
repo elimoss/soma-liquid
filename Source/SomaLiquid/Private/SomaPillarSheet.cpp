@@ -8,7 +8,7 @@ namespace
 	constexpr double StepOf = 1.0 / 120.0;
 	constexpr int32 StepsMost = 12;
 	/** The profile begins so far below its foot (cm): no floor is quite even. */
-	constexpr double Below = 2.0;
+	constexpr double PillarBelow = 2.0;
 	/** The swell: the wave length in the middle of its spectrum (cm), the width of that spectrum (of the logarithm), and the share of its peak below which a mode has none. */
 	constexpr double SwellLong = 70.0;
 	constexpr double SwellWide = 0.42;
@@ -37,6 +37,16 @@ namespace
 	/** Where the surface is steeper than this (the cosine of its slope), how far off it something is goes by the surface about that place, as far as so many cm, and not by the slope there. */
 	constexpr double OffSteep = 0.6;
 	constexpr double OffWithin = 40.0;
+	/** A column that falls and runs out: the way that it has to come down until the sheet at its foot is as deep as it gets, and the width of the bend from its side into that sheet, both as shares of its radius. */
+	constexpr double SpillComes = 0.5;
+	constexpr double SpillBend = 0.22;
+	/** The sheet's edge is round over so many times its depth and so much more (cm), and it is by so much deeper right behind that, for it runs up on what the floor holds back. */
+	constexpr double SpillEdge = 1.5;
+	constexpr double SpillEdgeLeast = 1.5;
+	constexpr double SpillHead = 0.45;
+	/** An open top closes to a dome of so many radii as it comes off what it ended in, over so much of its way down (cm). */
+	constexpr double SpillCloses = 0.7;
+	constexpr double SpillClosesOver = 35.0;
 
 	float Smooth(float X)
 	{
@@ -78,7 +88,7 @@ void FSomaPillarSheet::Lays(const FShape& Is, int32 InRound, double InApart)
 		const double One = UE_DOUBLE_HALF_PI * double(k - 1) / Fine, Two = UE_DOUBLE_HALF_PI * double(k) / Fine;
 		Arc[k] = Arc[k - 1] + FMath::Sqrt(FMath::Square(R * (FMath::Cos(Two) - FMath::Cos(One))) + FMath::Square(D * (FMath::Sin(Two) - FMath::Sin(One))));
 	}
-	const double Straight = Shape.High - D + Below + (D > 0.0 ? 0.0 : Below);
+	const double Straight = Shape.High - D + PillarBelow + (D > 0.0 ? 0.0 : PillarBelow);
 	const int32 OnTop = D > 0.0 ? FMath::Max(FMath::RoundToInt32(Arc[Fine] / Between), 4) : 0;
 	int32 OnSide = FMath::Max(FMath::RoundToInt32(Straight / Between), 4);
 	// (a number of spans that can be halved twice)
@@ -91,7 +101,7 @@ void FSomaPillarSheet::Lays(const FShape& Is, int32 InRound, double InApart)
 		FRow& Row = Profile[r];
 		if (r <= OnSide)
 		{
-			const double Z = -Below + Straight * double(r) / double(OnSide);
+			const double Z = -PillarBelow + Straight * double(r) / double(OnSide);
 			Row.High = Z;
 			Row.Wide = R + Shape.Foot * FMath::Exp(-FMath::Max(Z, 0.0) / Shape.FootOver);
 			if (D <= 0.0)
@@ -102,7 +112,7 @@ void FSomaPillarSheet::Lays(const FShape& Is, int32 InRound, double InApart)
 			Row.OutZ = 0.0;
 			Row.From = Z;
 			Row.Off = Row.Wide;
-			Row.Far = Z + Below;
+			Row.Far = Z + PillarBelow;
 			continue;
 		}
 		const double Want = Arc[Fine] * double(r - OnSide) / double(OnTop);
@@ -470,7 +480,7 @@ double FSomaPillarSheet::OffFrom(const FVector& P, FVector* OutWay) const
 		const FVector About(-FMath::Sin(On.Angle), FMath::Cos(On.Angle), 0.0), Along = On.Out ^ About;
 		*OutWay = ((On.Out - Along * Up - About * Round2) * Steep).GetSafeNormal(1.e-8, On.Out);
 	}
-	const double Over = FMath::Max(-P.Z - Below, Profile[Rows - 1].OutZ < 0.5 ? P.Z - Profile[Rows - 1].High : -UE_BIG_NUMBER);
+	const double Over = FMath::Max(-P.Z - PillarBelow, Profile[Rows - 1].OutZ < 0.5 ? P.Z - Profile[Rows - 1].High : -UE_BIG_NUMBER);
 	// (the flank of an arm is as steep as can be, and off that the slope says next to nothing: beyond an arm's tip, half a metre was a hand's breadth)
 	return FMath::Max(bOut && Gap > 0.0 && Steep < OffSteep ? FMath::Min(Gap, NearestOf(P, Gap * Steep)) : Gap * Steep, Over);
 }
@@ -644,7 +654,7 @@ void FSomaPillarSheet::Meets(double Seconds, TConstArrayView<FRod> Rods)
 			const double Share = (double(k) + 0.5) / double(Many), Wide = FMath::Lerp(Rod.Radius, WideB, Share);
 			const FVector P = Rod.A + Along * Share, Going = Rod.GoesA + (Rod.GoesB - Rod.GoesA) * Share;
 			// (cheaply first: nowhere near it)
-			if (P.Z < -Wide - Below || P.Z > Shape.High + MostOut + Wide || FMath::Sqrt(P.X * P.X + P.Y * P.Y) > Shape.Radius + Shape.Foot + MostOut + Wide + 30.0)
+			if (P.Z < -Wide - PillarBelow || P.Z > Shape.High + MostOut + Wide || FMath::Sqrt(P.X * P.X + P.Y * P.Y) > Shape.Radius + Shape.Foot + MostOut + Wide + 30.0)
 			{
 				continue;
 			}
@@ -1209,11 +1219,92 @@ void FSomaPillarSheet::LaysMesh(FMesh& Mesh, int32 Every) const
 	}
 }
 
+void FSomaPillarSheet::Spills(const FSpill* Is)
+{
+	if (Is)
+	{
+		Spill = *Is;
+	}
+	else
+	{
+		Spill.Reset();
+	}
+}
+
+double FSomaPillarSheet::DeepAt(double Far) const
+{
+	const double R = Shape.Radius;
+	return Spill->Deep * (1.0 - FMath::Exp(-Spill->Down / (SpillComes * R))) * 0.5 * R * R / FMath::Max(Far, R);
+}
+
+double FSomaPillarSheet::AwayOf(double High, double& OutOver, double& OutLies) const
+{
+	// The way past the bend, less than 0 for what still stands. The path of a point that comes down the column's side and goes out along the floor is a hyperbola of two straight lines, near enough: ln(1 + e^x) and x lie as such a curve does to its two lines.
+	const double R = Shape.Radius, Past = Spill->Down - High, Bend = FMath::Max(SpillBend * R * (1.0 - FMath::Exp(-Spill->Down / (SpillComes * R))), 0.02), X = Past / Bend;
+	const double Away = X > 40.0 ? Past : X < -40.0 ? 0.0 : Bend * FMath::Loge(1.0 + FMath::Exp(X));
+	OutOver = Away - Past;
+	OutLies = X > 40.0 ? 1.0 : X < -40.0 ? 0.0 : 1.0 / (1.0 + FMath::Exp(-X));
+	return Away * (Spill->Down > 1.e-3 ? Spill->Out / Spill->Down : 1.0);
+}
+
+double FSomaPillarSheet::GetEdge(int32 Point, double& OutDeep) const
+{
+	double Over = 0.0, Lies = 0.0;
+	OutDeep = 0.0;
+	if (!Spill.IsSet() || !IsLaid())
+	{
+		return Shape.Radius + Shape.Foot;
+	}
+	const double Share = Spill->Shares.IsValidIndex(Point) ? double(Spill->Shares[Point]) : 1.0;
+	double Edge = (Shape.Radius + Shape.Foot) * (1.0 + AwayOf(0.0, Over, Lies) * Share / Shape.Radius);
+	Edge = Spill->Ends.IsValidIndex(Point) ? FMath::Min(Edge, double(Spill->Ends[Point])) : Edge;
+	OutDeep = DeepAt(Edge);
+	return Edge;
+}
+
+FVector FSomaPillarSheet::Spilt(const FRow& Row, int32 Point, double Off, double& OutDeep) const
+{
+	const double R = Shape.Radius, C = double(Cosines[Point]), S = double(Sines[Point]);
+	const double High = FMath::Clamp(Row.High, 0.0, Shape.High), Share = Spill->Shares.IsValidIndex(Point) ? double(Spill->Shares[Point]) : 1.0;
+	double Flat = Row.Wide;
+	if (Shape.Dome <= 0.0)
+	{
+		// (it ended in something, and is open there)
+		const double Gone = Smooth(float(Spill->Down / SpillClosesOver)), Cap = SpillCloses * R * Gone;
+		if (const double Left = Shape.High - High; Cap > 0.1 && Left < Cap)
+		{
+			Flat *= FMath::Sqrt(FMath::Max(1.0 - FMath::Square(1.0 - Left / Cap), 0.0));
+		}
+	}
+	double Over = 0.0, Lies = 0.0, OverFoot = 0.0, LiesFoot = 0.0;
+	const double Away = AwayOf(High, Over, Lies), Foot = AwayOf(0.0, OverFoot, LiesFoot);
+	double Far = Flat * (1.0 + Away * Share / R);
+	const double Edge = (R + Shape.Foot) * (1.0 + Foot * Share / R);
+	const double Deep = DeepAt(Far), Behind = FMath::Max(Edge - Far, 0.0) / (SpillEdge * Deep + SpillEdgeLeast), Lip = FMath::Min(Behind, 1.0);
+	// (the head only where there is a sheet: about the axis every direction ends in one and the same corner)
+	const double Head = 1.0 + SpillHead * Lies * FMath::Exp(-FMath::Square((Behind - 1.6) / 1.1)) * double(Smooth(float((Far - 0.5 * R) / (0.8 * R))));
+	const double Tall = Deep * Head * FMath::Sqrt(FMath::Max(Lip * (2.0 - Lip), 0.0));
+	// (waves go square to the surface: out of the column's side, and up out of the sheet, the less the shallower that is)
+	const double Up = Off * (1.0 - Lies) * Row.OutZ + FMath::Max(Off * Lies * FMath::Min(Tall / (0.5 * R), 1.0), -0.75 * Tall);
+	Far = FMath::Max(Far + Off * (1.0 - Lies) * Row.OutR, 0.0);
+	double Z = Over + Tall + Up - Spill->Sunk;
+	if (const double End = Spill->Ends.IsValidIndex(Point) ? double(Spill->Ends[Point]) : UE_BIG_NUMBER; Far > End)
+	{
+		// (over an edge of the floor it runs down, and against a wall it stops)
+		const double Falls = Spill->Falls.IsValidIndex(Point) ? double(Spill->Falls[Point]) : 0.0, More = Far - End;
+		Far = End + (Falls > 0.0 ? 2.5 * (1.0 - FMath::Exp(-More / 5.0)) : 0.0);
+		Z -= Falls > 0.0 ? FMath::Min(FMath::Square(More) / (More + 12.0), Falls) : 0.0;
+	}
+	OutDeep = FMath::Lerp(2.0 * R * FMath::Sqrt(Filled), FMath::Max(1.4 * Tall, 0.3), double(Smooth(float(Lies))));
+	return FVector(Far * C, Far * S, Z);
+}
+
 void FSomaPillarSheet::Shows(FMesh& Mesh)
 {
 	const int32 Every = Mesh.Every, Across = Mesh.Across, Down = Mesh.Down;
 	Waves(Every);
-	const bool bPole = Rows - 1 > FirstDome;
+	const bool bPole = Rows - 1 > FirstDome, bSpilt = Spill.IsSet();
+	Mesh.Deeps.SetNumUninitialized(bSpilt ? Across * Down : 0);
 	for (int32 d = 0; d < Down; ++d)
 	{
 		const int32 r = d * Every;
@@ -1224,6 +1315,12 @@ void FSomaPillarSheet::Shows(FMesh& Mesh)
 			const int32 i = a + 1 < Across ? a * Every : 0, To = d * Across + a;
 			const double Off = Row.Off + double(Shown(r, i));
 			Mesh.Corners[To] = From + FVector(Row.OutR * double(Cosines[i]), Row.OutR * double(Sines[i]), Row.OutZ) * Off;
+			if (bSpilt)
+			{
+				double Deep = 0.0;
+				Mesh.Corners[To] = Spilt(Row, i, Off - Row.Off, Deep);
+				Mesh.Deeps[To] = float(Deep);
+			}
 			Mesh.Stirs[To] = Stirred[r * Round + i];
 			Mesh.Outs[To] = bSolid ? FMath::Max(Out[r * Round + i], Solid[r * Round + i]) : Out[r * Round + i];
 			// (round from the point opposite to the closest one, so that its seam is where the points are furthest apart)
@@ -1245,7 +1342,8 @@ void FSomaPillarSheet::Shows(FMesh& Mesh)
 			{
 				Normal = Mesh.Normals[D0 * Across + a];
 			}
-			Mesh.Normals[To] = Normal.GetSafeNormal(1.e-10, Way);
+			// (what has run out against a wall lies in one line there)
+			Mesh.Normals[To] = Normal.GetSafeNormal(1.e-10, bSpilt ? FVector::UpVector : Way);
 			Mesh.Along[To] = (Up - Mesh.Normals[To] * (Up | Mesh.Normals[To])).GetSafeNormal(1.e-10, FVector::UpVector);
 		}
 		if (bPole && d == Down - 1)

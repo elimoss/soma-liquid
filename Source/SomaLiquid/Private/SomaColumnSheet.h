@@ -99,6 +99,9 @@ public:
 	TArray<float> Wides;
 	/** For each corner: distance from the middle of its ring (cm). The last corner of a ring is its first again. */
 	TArray<float> Reach;
+	/** For each ring of a column that falls (FSomaColumnSheet::FallsDown): how far it has got from where the column was (cm), and whether any liquid is there. Builds turns the ring to the way that the liquid lies in now. Empty: nothing falls. */
+	TArray<FVector3f> Fell;
+	TArray<bool> There;
 
 	/** Lays out rings of InRound corners, about Apart cm from each other. */
 	void Lays(const FSomaColumnPath& Path, int32 InRound, double Apart);
@@ -128,6 +131,7 @@ private:
 	void Puts(const FSomaColumnPath& Path);
 
 	TArray<FRing> Rings;
+	TArray<FVector> Middles;
 	TArray<float> Cosines;
 	TArray<float> Sines;
 	int32 Round = 0;
@@ -205,6 +209,8 @@ public:
 		FVector RodAlong = FVector::UpVector;
 		double RodRadius = 0.0;
 		FVector RodGoes = FVector::ZeroVector;
+		/** It has come down on something: the direction away from that. It runs off over it to all sides then, about so fast as Stirred says. None (zero): it hasn't. */
+		FVector Ground = FVector::ZeroVector;
 	};
 
 	/** Lays the column along a line, full and at rest, with modes up to so many corners. */
@@ -244,6 +250,17 @@ public:
 
 	/** Gravity toward the line ends: from a distance along it (cm) to both sides at Pace cm/s, everything there becomes spray. Pace of 0: everywhere at once. */
 	void LetsGo(double From, double Pace);
+	/**
+	 * Gravity toward the line ends, and the world's takes the liquid: the column falls as one body, with the velocity that it has, and breaks up on the way down as a falling stream does: it draws together into drops of all sizes, their heads below and their
+	 * tails above, with threads between them that tear. Weight: the world's gravity (cm/s2, in the space of the line). Ends: how far each place can fall that way until something solid is there (cm; less than 0: it is in something solid already, and nothing of it is
+	 * seen again). What gets there leaves the column as spray, and so does what a capsule meets on its way. Lively: 1 for a thin liquid, less for a thick one, which makes longer drops, and those more slowly.
+	 * From, Pace: it begins to fall at that distance along the line (cm), and further off so much later as something takes that goes along it at Pace cm/s: until then it stands still. Pace of 0: everywhere in this moment.
+	 */
+	void FallsDown(const FVector& InWeight, TArray<float>&& Ends, double Lively, const FHow& How, double From = 0.0, double Pace = 0.0);
+	/** It falls (FallsDown), and some of it is on its way yet. */
+	bool IsFalling() const { return Holds.Num() > 0; }
+	/** Nothing of it is there any more, at once and without spray. */
+	void Vanishes();
 	/** Liquid runs in again from the beginning of the line at Pace cm/s (on a ring: everywhere). bAtOnce: it is full at once. bBoth: from both ends of the line, and it meets in the middle (if both are mouths). */
 	void Comes(double Pace, bool bAtOnce, bool bBoth = false);
 	/** Not let go of, and whole: nothing runs in any more that was missing. */
@@ -264,10 +281,10 @@ public:
 	/** At a place: radius of a circle with its cross-section (cm), its middle, and its speed along the line (cm/s). */
 	int32 Num() const { return Path.Places.Num(); }
 	double WideAt(int32 n) const { return FMath::Sqrt(FMath::Max(double(Much[n]), 0.0) / UE_DOUBLE_PI); }
-	FVector MiddleAt(int32 n) const { return Path.Places[n].At + Path.Places[n].Aside * double(Off[0][n]) + Path.Places[n].Over * double(Off[1][n]); }
+	FVector MiddleAt(int32 n) const { return Path.Places[n].At + Path.Places[n].Aside * double(Off[0][n]) + Path.Places[n].Over * double(Off[1][n]) + (Fell.Num() > 0 ? FVector(Fell[n]) : FVector::ZeroVector); }
 	double RunsAt(int32 n) const { return double(Runs[n]); }
 	/** Its velocity at a place, along the line and across it (cm/s). */
-	FVector VelocityAt(int32 n) const { return Path.Places[n].Along * double(Runs[n]) + Path.Places[n].Aside * double(OffGoes[0][n]) + Path.Places[n].Over * double(OffGoes[1][n]); }
+	FVector VelocityAt(int32 n) const { return Fell.Num() > 0 ? FVector(FallGoes[n]) : Path.Places[n].Along * double(Runs[n]) + Path.Places[n].Aside * double(OffGoes[0][n]) + Path.Places[n].Over * double(OffGoes[1][n]); }
 	double GetVolume() const;
 
 	/** Fills in a mesh with the column as it is, and its unrest. */
@@ -292,6 +309,22 @@ private:
 	void Swings(double Seconds, const FHow& How);
 	void Spills(double Seconds, const FHow& How);
 	void Looks(double Seconds, const FHow& How);
+	/** One step of a column that falls. */
+	void FallsOn(double Seconds, TConstArrayView<FRod> Rods);
+	/** Falling: for each place how far it is along the liquid to the nearest end in the air (X), and to where it runs down on something (Y; cm). */
+	void FindsEnds(TArray<FVector2f>& Out) const;
+	/** Falling: ring k of a mesh, which lies between the places n and n + 1, at F from the first to the second: where its middle is, the cross-section there (cm2), and the share of its radius that is drawn. */
+	struct FFallen
+	{
+		FVector At = FVector::ZeroVector;
+		float Much = 0.f;
+		float Cap = 1.f;
+	};
+	FFallen FallenAt(const FSomaColumnMesh& Mesh, int32 k, int32 n, float F, TConstArrayView<FVector2f> Ends) const;
+	/** Falling: the share of its way into its drop that a place has gone (0 to 1), so long after the fall's beginning (s). */
+	double FormedAt(int32 n, double Clock) const;
+	/** Something keeps the column, or nothing of it is left: it falls no more. */
+	void EndsFall();
 	/** Rate of change of A and A u by the fluxes alone. */
 	void Fluxes(const float* A, const float* U, double Seconds, float K, float InA, float InU, float OutA, float OutU, float* DoesA, float* DoesQ);
 	/** Adds a volume (cm3) with a velocity (cm/s) at a place, spread over its neighbours. */
@@ -334,6 +367,22 @@ private:
 	double GoesFrom = 0.0;
 	double GoneTo = -1.0;
 	double GoesAt = 0.0;
+	/**
+	 * Falling (FallsDown; empty otherwise). For each place: how far it has got from where the column was (cm), its velocity (cm/s), how far it can fall yet (cm), and the liquid that it has (cm3; 0: none any more). Much is its cross-section as it is now, drawn out
+	 * or pressed together. Forms: the way from where it was in the column to where it is in the drop that it goes into (cm). Times: how long it stands still before it falls, and how long it then takes for that way (s). And the gravity that takes it (cm/s2), and all
+	 * of the liquid as it began (cm3).
+	 */
+	TArray<FVector3f> Fell;
+	TArray<FVector3f> FallGoes;
+	TArray<float> FallEnds;
+	TArray<float> Holds;
+	TArray<FVector3f> FallForms;
+	TArray<FVector2f> FallTimes;
+	double FallClock = 0.0;
+	FVector Weight = FVector::ZeroVector;
+	double Held = 0.0;
+	/** 1 for water, less for a thick liquid: how soon it breaks up, and how fast it runs off over what it falls on. */
+	double FallLively = 1.0;
 	/** Coming back: speed at the mouth (cm/s; 0: it isn't on), and what is left of that speed over the one at rest. */
 	double ComesAt = 0.0;
 	bool bFromBoth = false;

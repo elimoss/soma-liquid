@@ -737,9 +737,9 @@ bool FSomaWetMap::TakesOver(const void* Who, const USomaFilmCopy& Is)
 	return true;
 }
 
-void FSomaWetMap::Paint(TArray<FVector3f>&& Places, const TSharedRef<const FSomaWetFeet, ESPMode::ThreadSafe>& Feet, const FUintVector2& Channels)
+void FSomaWetMap::Paint(UE::Tasks::TTask<TArray<FVector3f>>&& Places, const TSharedRef<const FSomaWetFeet, ESPMode::ThreadSafe>& Feet, const FUintVector2& Channels)
 {
-	if (IsReady() && Places.Num() == Gpu->NumVertices())
+	if (IsReady())
 	{
 		// (Shown first: that is where it is seen which way round the mesh stands.)
 		Show();

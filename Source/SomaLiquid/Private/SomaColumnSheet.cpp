@@ -37,6 +37,23 @@ namespace
 	/** A drop in the column that goes away from its middle no faster than this (cm/s) stays in it. */
 	constexpr double SettlesBelow = 15.0;
 
+	/**
+	 * A column that falls draws together into drops. So many of its radii make one, and there are more short ones than long ones; the drop is so much shorter than what it was made of, and it takes so long to draw together (s). Its cross-section goes from the tip
+	 * of its head below (0) to the end of its tail above (1) as x^a (1 - x)^b. Each hangs nearly upright, whichever way the column went there, with so much left of its bends, and is so much faster or slower than the next along the column and to the sides (cm/s).
+	 */
+	constexpr double FallsLong[2] = { 7.0, 30.0 }, FallsShare[2] = { 0.5, 0.85 }, FallsIn[2] = { 0.22, 0.45 }, FallsShape[2] = { 0.8, 2.6 }, FallsUpright = 3.0, FallsBends = 0.15, FallsApart[2] = { 16.0, 5.0 };
+	/** It tears where less than this share of its cross-section is left. What is pressed together is no shorter than this share of its length at rest. */
+	constexpr float FallsTears = 0.16f;
+	constexpr double FallsShortest = 0.25;
+	/** A thread between two drops is thinner in its middle than at them: by so much for each time that it is longer than this many times its length at rest. */
+	constexpr float FallsThins = 0.25f, FallsThinsFrom = 1.3f;
+	/** What tears flies on with so much of its own (cm/s), and what strikes the ground runs off over it with this share of its speed. */
+	constexpr double FallsTornBy = 16.0, FallsSpreads = 0.55;
+	/** Where it runs down on the ground it is drawn so much wider (a share of its radius). */
+	constexpr float FallsFoot = 0.3f;
+	/** So much of the column's unrest is gone once its drops are round. */
+	constexpr double FallsSmooths = 0.75;
+
 	/** Weights of a Catmull-Rom interpolation between the middle two of four places. */
 	void Cubic(float F, float (&W)[4])
 	{
@@ -450,19 +467,40 @@ void FSomaColumnMesh::Builds()
 	const int32 Across = Round + 1;
 	const int32 Last = Rings.Num() - 1;
 	const float PerAngle = float(double(Round) / (2.0 * UE_DOUBLE_TWO_PI));
+	const bool bFalls = Fell.Num() == Rings.Num() && There.Num() == Rings.Num();
+	Middles.SetNumUninitialized(Rings.Num());
 	for (int32 k = 0; k <= Last; ++k)
 	{
-		const FRing& At = Rings[k];
-		const int32 Before = k > 0 ? k - 1 : bRing ? Last - 1 : 0;
-		const int32 After = k < Last ? k + 1 : bRing ? 1 : Last;
+		Middles[k] = Rings[k].At + FVector(Rings[k].Aside) * double(Off[k].X) + FVector(Rings[k].Over) * double(Off[k].Y) + (bFalls ? FVector(Fell[k]) : FVector::ZeroVector);
+	}
+	for (int32 k = 0; k <= Last; ++k)
+	{
+		FRing At = Rings[k];
+		int32 Before = k > 0 ? k - 1 : bRing ? Last - 1 : 0;
+		int32 After = k < Last ? k + 1 : bRing ? 1 : Last;
 		// (at an open end the slope is taken from one side)
-		const double Apart = bRing ? 2.0 * Between : Rings[After].Far - Rings[Before].Far;
+		double Apart = bRing ? 2.0 * Between : Rings[After].Far - Rings[Before].Far;
+		if (bFalls)
+		{
+			// What falls is drawn out and pressed together, and lies another way than the line did
+			Before = There[Before] ? Before : k;
+			After = There[After] ? After : k;
+			const FVector Way = Middles[After] - Middles[Before];
+			Apart = FMath::Max(Way.Size(), 0.1);
+			if (Before != After && Way.SizeSquared() > 0.01)
+			{
+				const FQuat4f Turns = FQuat4f::FindBetweenNormals(At.Along, FVector3f(Way / Apart));
+				At.Along = Turns.RotateVector(At.Along);
+				At.Aside = Turns.RotateVector(At.Aside);
+				At.Over = Turns.RotateVector(At.Over);
+			}
+		}
 		const float Per = float(1.0 / FMath::Max(Apart, 1.e-6));
 		const float* RESTRICT Here = Reach.GetData() + k * Across;
 		const float* RESTRICT Back = Reach.GetData() + Before * Across;
 		const float* RESTRICT Fore = Reach.GetData() + After * Across;
 		const FVector2f Sways((Off[After].X - Off[Before].X) * Per, (Off[After].Y - Off[Before].Y) * Per);
-		const FVector Middle = At.At + FVector(At.Aside) * double(Off[k].X) + FVector(At.Over) * double(Off[k].Y);
+		const FVector& Middle = Middles[k];
 		FVector* RESTRICT Corner = Corners.GetData() + k * Across;
 		FVector* RESTRICT Normal = Normals.GetData() + k * Across;
 		for (int32 j = 0; j < Round; ++j)
@@ -533,6 +571,7 @@ void FSomaColumnSheet::Lays(const FSomaColumnPath& Along, int32 InCorners)
 	BalanceQ.Init(0.f, N);
 	BalancedFor[0] = -1.0;
 	Thrown.Reset();
+	EndsFall();
 	bStill = true;
 	bHeld = false;
 	bKept = true;
@@ -598,6 +637,19 @@ void FSomaColumnSheet::Follows(const FSomaColumnPath& Now, const FTransform& Mov
 		Lays(Now, Corners);
 		return;
 	}
+	if (IsFalling())
+	{
+		// (It goes by no line any more. Only the space may have moved that all of this is given in: the liquid stays where it is.)
+		for (int32 n = 0; n < Num(); ++n)
+		{
+			const FVector Began = MiddleAt(n) - FVector(Fell[n]);
+			Fell[n] = FVector3f(Moved.TransformPosition(MiddleAt(n)) - Began);
+			FallGoes[n] = FVector3f(Moved.TransformVectorNoScale(FVector(FallGoes[n])));
+			FallForms[n] = FVector3f(Moved.TransformVectorNoScale(FVector(FallForms[n])));
+		}
+		Weight = Moved.TransformVectorNoScale(Weight);
+		return;
+	}
 	const int32 N = Now.Places.Num();
 	if (N != Num())
 	{
@@ -657,7 +709,7 @@ void FSomaColumnSheet::Follows(const FSomaColumnPath& Now, const FTransform& Mov
 
 void FSomaColumnSheet::Begins(double Seconds)
 {
-	if (!bWent && Fastest <= 0.0)
+	if (IsFalling() || (!bWent && Fastest <= 0.0))
 	{
 		return;
 	}
@@ -701,6 +753,266 @@ void FSomaColumnSheet::LetsGo(double From, double Pace)
 	GoesAt = Pace > 0.0 ? Pace : 1.e9;
 }
 
+void FSomaColumnSheet::EndsFall()
+{
+	Fell.Reset();
+	FallGoes.Reset();
+	FallEnds.Reset();
+	Holds.Reset();
+	FallForms.Reset();
+	FallTimes.Reset();
+	Fastest = 0.0;
+}
+
+void FSomaColumnSheet::Vanishes()
+{
+	EndsFall();
+	bKept = false;
+	bStill = true;
+	GoneTo = -1.0;
+	ComesAt = Hurries = Filled = 0.0;
+	for (int32 n = 0; n < Num(); ++n)
+	{
+		Much[n] = Runs[n] = 0.f;
+	}
+	Thrown.Reset();
+	Touches.Reset();
+}
+
+void FSomaColumnSheet::FallsDown(const FVector& InWeight, TArray<float>&& Ends, double Lively, const FHow& How, double From, double Pace)
+{
+	const int32 N = Num();
+	if (!bKept || N < 2 || Ends.Num() != N)
+	{
+		return;
+	}
+	// (what stood still ran at its speed all along)
+	const bool bRan = !bStill && !bWakes;
+	Holds.SetNumUninitialized(N);
+	FallGoes.SetNumUninitialized(N);
+	Held = 0.0;
+	for (int32 n = 0; n < N; ++n)
+	{
+		const FSomaColumnPath::FPlace& Is = Path.Places[n];
+		const double Along = bRan ? double(Runs[n]) : RunsBy(How) * double(Rest[N / 2] / Rest[n]);
+		FallGoes[n] = FVector3f(Is.Along * Along + Is.Aside * double(OffGoes[0][n]) + Is.Over * double(OffGoes[1][n]));
+		// (its two ends came out of something: they are closed)
+		const bool bEnd = !Path.bRing && ((n == 0 && !Path.bOpenFirst) || (n == N - 1 && !Path.bOpenLast));
+		Holds[n] = bEnd || Ends[n] < 0.f || Much[n] <= DrawnFrom * Rest[n] ? 0.f : Much[n] * float(Path.Step);
+		Held += double(Holds[n]);
+	}
+	// Each length of it goes into one drop, and falls as that
+	Fell.Init(FVector3f::ZeroVector, N);
+	FallForms.Init(FVector3f::ZeroVector, N);
+	FallTimes.Init(FVector2f(0.f, 1.f), N);
+	const FVector Up = -InWeight.GetSafeNormal();
+	const uint32 Seed = uint32(N) * 7919u + uint32(FMath::RoundToInt32(10.0 * (FMath::Abs(Path.Places[0].At.X) + FMath::Abs(Path.Places[0].At.Y)))) * 104729u;
+	uint32 Threw = 0u;
+	const auto Any = [Seed, &Threw](const double (&Within)[2], double Bent = 1.0) { return FMath::Lerp(Within[0], Within[1], FMath::Pow(Hashed(Seed + 31u * ++Threw), Bent)); };
+	Lively = FMath::Clamp(Lively, 0.1, 1.0);
+	static constexpr double Whole[2] = { 0.0, 1.0 }, Either[2] = { -1.0, 1.0 };
+	for (int32 First = 0; First < N; )
+	{
+		const double Wide = FMath::Max(Path.Places[First].Wide, 0.1);
+		int32 Many = FMath::Max(FMath::RoundToInt32(Any(FallsLong, 2.0) * Wide / (Lively * Path.Step)), 4);
+		Many = N - First - Many < FMath::CeilToInt32(FallsLong[0] * Wide / Path.Step) ? N - First : Many;
+		double All = 0.0;
+		FVector Middle = FVector::ZeroVector, Goes = FVector::ZeroVector;
+		for (int32 n = First; n < First + Many; ++n)
+		{
+			All += double(Holds[n]);
+			Middle += MiddleAt(n) * double(Holds[n]);
+			Goes += FVector(FallGoes[n]) * double(Holds[n]);
+		}
+		if (All > 0.0)
+		{
+			Middle /= All;
+			const FVector Lies = (MiddleAt(First + Many - 1) - MiddleAt(First)).GetSafeNormal(1.e-6, Path.Places[First].Along);
+			const double Climbs = Lies | Up;
+			const FVector Hangs = (Lies + Up * (Climbs < 0.0 ? -FallsUpright : FallsUpright)).GetSafeNormal(1.e-6, Lies);
+			// From the tip of its head to the end of its tail: which share of the liquid is how far up. (What went level has as much of a head at the one end as at the other)
+			static constexpr int32 Cuts = 48;
+			const double Drawn = FMath::Abs(Climbs), A = 1.0 + (FallsShape[0] - 1.0) * Drawn, B = 1.0 + (FallsShape[1] - 1.0) * Drawn * (0.6 + 0.8 * Any(Whole));
+			double Under[Cuts + 1], Before = 0.0, Mean = 0.0;
+			Under[0] = 0.0;
+			for (int32 k = 1; k <= Cuts; ++k)
+			{
+				const double X = double(k) / double(Cuts), Is = FMath::Pow(X, A) * FMath::Pow(1.0 - X, B);
+				Under[k] = Under[k - 1] + 0.5 * (Before + Is);
+				Mean += Is * X;
+				Before = Is;
+			}
+			Mean /= FMath::Max(Under[Cuts], 1.e-9);
+			const double Long = double(Many) * Path.Step * (1.0 - (1.0 - Any(FallsShare)) * Lively), In = Any(FallsIn) / Lively;
+			const double Turn = UE_DOUBLE_TWO_PI * Any(Whole), Aside = FallsApart[1] * Lively * Any(Whole);
+			const FSomaColumnPath::FPlace& There = Path.Places[First + Many / 2];
+			Goes = Goes / All + Hangs * (FallsApart[0] * Lively * Any(Either)) + (There.Aside * FMath::Cos(Turn) + There.Over * FMath::Sin(Turn)) * Aside;
+			const double Far = FMath::Abs((double(First) + 0.5 * double(Many - 1)) * Path.Step - From), Waits = Pace > 0.0 ? (Path.bRing ? FMath::Min(Far, FMath::Abs(Path.Long - Far)) : Far) / Pace : 0.0;
+			double Had = 0.0;
+			for (int32 n = First; n < First + Many; ++n)
+			{
+				double Share = (Had + 0.5 * double(Holds[n])) / All;
+				Had += double(Holds[n]);
+				Share = (Climbs < 0.0 ? 1.0 - Share : Share) * Under[Cuts];
+				int32 k = 1;
+				while (k < Cuts && Under[k] < Share)
+				{
+					++k;
+				}
+				double X = (double(k - 1) + (Share - Under[k - 1]) / FMath::Max(Under[k] - Under[k - 1], 1.e-9)) / double(Cuts) - Mean;
+				X = Climbs < 0.0 ? -X : X;
+				const FVector Is = MiddleAt(n) - Middle, Bends = Is - Lies * (Is | Lies);
+				FallForms[n] = FVector3f(Middle + Hangs * (X * Long) + Bends * FallsBends - MiddleAt(n));
+				FallTimes[n] = FVector2f(float(Waits), float(In));
+				FallGoes[n] = FVector3f(Goes);
+			}
+		}
+		First += Many;
+	}
+	FallEnds = MoveTemp(Ends);
+	for (float& Each : FallEnds)
+	{
+		// (a place inside of something solid has no liquid, and goes along with those beside it)
+		Each = Each < 0.f ? UE_BIG_NUMBER : FMath::Max(Each, 0.01f);
+	}
+	Weight = InWeight;
+	FallLively = Lively;
+	FallClock = 0.0;
+	bKept = false;
+	bStill = bHeld = bWakes = false;
+	Quiet = ComesAt = Hurries = 0.0;
+	GoneTo = -1.0;
+	Touches.Reset();
+	if (Held <= 0.0)
+	{
+		Vanishes();
+	}
+}
+
+double FSomaColumnSheet::FormedAt(int32 n, double Clock) const
+{
+	return FMath::SmoothStep(0.0, 1.0, (Clock - double(FallTimes[n].X)) / FMath::Max(double(FallTimes[n].Y), 1.e-3));
+}
+
+void FSomaColumnSheet::FallsOn(double Seconds, TConstArrayView<FRod> Rods)
+{
+	const int32 N = Num();
+	const FVector Down = Weight.GetSafeNormal();
+	const double Before = FallClock;
+	FallClock += Seconds;
+	TArray<FVector, TInlineAllocator<64>> At;
+	At.SetNumUninitialized(N);
+	double Left = 0.0, Most = 0.0;
+	const auto Leaves = [this](int32 n, const FVector& From, double Stirred) -> FThrown&
+	{
+		FThrown& One = Thrown.AddDefaulted_GetRef();
+		One.Place = n;
+		One.At = From;
+		One.Along = Path.Places[n].Along;
+		One.Wide = WideAt(n);
+		One.Goes = FVector(FallGoes[n]);
+		One.Much = double(Holds[n]);
+		One.Stirred = Stirred;
+		Holds[n] = Much[n] = 0.f;
+		return One;
+	};
+	for (int32 n = 0; n < N; ++n)
+	{
+		const FVector Was = MiddleAt(n);
+		const double Goes = FMath::Min(FallClock - double(FallTimes[n].X), Seconds);
+		if (FallEnds[n] <= 0.f || Goes <= 0.0)
+		{
+			// (it lies on the ground: what is drawn of it, the closed end of what comes after it, stays there. Or it stands still yet)
+			At[n] = Was;
+			continue;
+		}
+		const FVector3f Way = (FallGoes[n] + FVector3f(Weight * (0.5 * Goes))) * float(Goes) + FallForms[n] * float(FormedAt(n, FallClock) - FormedAt(n, Before));
+		Fell[n] += Way;
+		FallGoes[n] += FVector3f(Weight * Goes);
+		FallEnds[n] -= float(FVector(Way) | Down);
+		At[n] = MiddleAt(n);
+		if (Holds[n] <= 0.f)
+		{
+			// (nothing is there any more, and it goes along with what is beside it, so that that is closed there)
+			FallEnds[n] = FMath::Max(FallEnds[n], 0.01f);
+			continue;
+		}
+		if (FallEnds[n] <= 0.f)
+		{
+			const FVector3f Back = FVector3f(Down) * FallEnds[n];
+			Fell[n] += Back;
+			At[n] += FVector(Back);
+			Leaves(n, At[n], FallsSpreads * FallLively * FMath::Max(FVector(FallGoes[n]) | Down, 0.0)).Ground = -Down;
+			continue;
+		}
+		for (int32 r = 0; r < Rods.Num(); ++r)
+		{
+			const FRod& Rod = Rods[r];
+			const double Within = Rod.Radius + 0.4 * WideAt(n);
+			FVector OnWay, OnRod;
+			FMath::SegmentDistToSegmentSafe(Was, At[n], Rod.A, Rod.B, OnWay, OnRod);
+			if (FVector::DistSquared(OnWay, OnRod) > Within * Within)
+			{
+				continue;
+			}
+			const FVector RodLies = Rod.B - Rod.A;
+			const double Share = FMath::Clamp(((OnRod - Rod.A) | RodLies) / FMath::Max(RodLies.SizeSquared(), 1.e-9), 0.0, 1.0);
+			const FVector RodGoes = Rod.GoesA + (Rod.GoesB - Rod.GoesA) * Share, RodAlong = RodLies.GetSafeNormal(1.e-6, Path.Places[n].Over), Seen = RodGoes - FVector(FallGoes[n]);
+			FThrown& One = Leaves(n, OnWay, 0.6 * (Seen - RodAlong * (Seen | RodAlong)).Size());
+			One.Rod = r;
+			One.RodAt = OnRod;
+			One.RodAlong = RodAlong;
+			One.RodRadius = Rod.Radius;
+			One.RodGoes = RodGoes;
+			break;
+		}
+	}
+	// How long each piece of it is now, and what that makes of its cross-section
+	const int32 Pairs = Path.bRing ? N : N - 1;
+	TArray<float>& Longs = Scratch[0];
+	Longs.Init(0.f, N);
+	if (!Path.bRing)
+	{
+		Longs[0] = Longs[N - 1] = float(0.5 * Path.Step);
+	}
+	for (int32 n = 0; n < Pairs; ++n)
+	{
+		const int32 m = Path.Wraps(n + 1);
+		const float Half = float(0.5 * (Holds[n] > 0.f && Holds[m] > 0.f ? FVector::Dist(At[m], At[n]) : Path.Step));
+		Longs[n] += Half;
+		Longs[m] += Half;
+	}
+	for (int32 n = 0; n < N; ++n)
+	{
+		if (Holds[n] <= 0.f)
+		{
+			Much[n] = 0.f;
+			continue;
+		}
+		Much[n] = Holds[n] / FMath::Max(Longs[n], float(FallsShortest * Path.Step));
+		if (Much[n] < FallsTears * Rest[n])
+		{
+			Leaves(n, At[n], FallsTornBy);
+			continue;
+		}
+		Left += double(Holds[n]);
+		Most = FMath::Max(Most, double(FallGoes[n].SizeSquared()));
+	}
+	Fastest = FMath::Sqrt(Most);
+	Filled = Left / FMath::Max(Held, 1.e-6);
+	if (Left <= 0.0)
+	{
+		// (what it has thrown in this step is still to be read)
+		EndsFall();
+		for (int32 n = 0; n < N; ++n)
+		{
+			Much[n] = Runs[n] = 0.f;
+		}
+		Filled = 0.0;
+		bStill = true;
+	}
+}
+
 void FSomaColumnSheet::Comes(double Pace, bool bAtOnce, bool bBoth)
 {
 	const int32 N = Num();
@@ -708,6 +1020,7 @@ void FSomaColumnSheet::Comes(double Pace, bool bAtOnce, bool bBoth)
 	{
 		return;
 	}
+	EndsFall();
 	bKept = true;
 	bStill = bAtOnce;
 	Quiet = 0.0;
@@ -1449,6 +1762,11 @@ void FSomaColumnSheet::Steps(double Seconds, TConstArrayView<FRod> Rods, const F
 	{
 		return;
 	}
+	if (IsFalling())
+	{
+		FallsOn(Seconds, Rods);
+		return;
+	}
 	if ((bStill && Rods.Num() > 0) || bWakes)
 	{
 		// It ran at its speed all along
@@ -1590,6 +1908,21 @@ double FSomaColumnSheet::OffFrom(const FVector& P, double& OutAlong) const
 		OutAlong = 0.0;
 		return double(UE_BIG_NUMBER);
 	}
+	if (IsFalling())
+	{
+		// (by where each place of it is now, for it is on its line no longer)
+		double Least = double(UE_BIG_NUMBER);
+		OutAlong = 0.0;
+		for (int32 n = 0; n < Num(); ++n)
+		{
+			if (const double Is = FVector::Dist(P, MiddleAt(n)) - WideAt(n); Holds[n] > 0.f && Is < Least)
+			{
+				Least = Is;
+				OutAlong = double(n) * Path.Step;
+			}
+		}
+		return Least;
+	}
 	FVector Away;
 	Path.Nearest(P, OutAlong, Away);
 	const int32 n = Path.Wraps(FMath::RoundToInt32(OutAlong / Path.Step));
@@ -1611,11 +1944,99 @@ double FSomaColumnSheet::OffFrom(const FVector& P, double& OutAlong) const
 	return FMath::Sqrt(FMath::Square(FMath::Max(Beside.Size() - Reach, 0.0)) + Beyond * Beyond) + FMath::Min(Beside.Size() - Reach, 0.0);
 }
 
+void FSomaColumnSheet::FindsEnds(TArray<FVector2f>& Out) const
+{
+	const int32 N = Num();
+	Out.Init(FVector2f(1.e6f, 1.e6f), N);
+	for (int32 Way = -1; Way <= 1; Way += 2)
+	{
+		FVector2f Since(1.e6f, 1.e6f);
+		// (on a ring the first round only finds out how far it is to an end from where it began)
+		for (int32 i = 0; i < (Path.bRing ? 2 * N : N); ++i)
+		{
+			const int32 n = Way > 0 ? i % N : N - 1 - i % N;
+			if (Holds[n] <= 0.f)
+			{
+				const bool bLies = FallEnds[n] <= 0.f;
+				Since = FVector2f(bLies ? 1.e6f : 0.f, bLies ? 0.f : 1.e6f);
+				continue;
+			}
+			const int32 Before = Path.Wraps(n - Way);
+			const float Is = float(FVector::Dist(MiddleAt(n), MiddleAt(Before)));
+			// (an end in the air is as long as it is thick)
+			Since.X += Holds[Before] > 0.f ? Is : float(WideAt(n));
+			Since.Y += Is;
+			Out[n] = FVector2f::Min(Out[n], Since);
+		}
+	}
+}
+
+FSomaColumnSheet::FFallen FSomaColumnSheet::FallenAt(const FSomaColumnMesh& Mesh, int32 k, int32 n, float F, TConstArrayView<FVector2f> Ends) const
+{
+	const auto Rounds = [](float To, float Wide) { return FMath::Sqrt(FMath::Max(0.f, 1.f - FMath::Square(1.f - FMath::Clamp(To / FMath::Max(Wide, 0.01f), 0.f, 1.f)))); };
+	const auto Foot = [](float To, float Wide) { return 1.f + FallsFoot * FMath::Square(FMath::Clamp(1.f - To / FMath::Max(2.2f * Wide, 0.01f), 0.f, 1.f)); };
+	const int32 i0 = Path.Wraps(n - 1), i1 = Path.Wraps(n), i2 = Path.Wraps(n + 1), i3 = Path.Wraps(n + 2);
+	const bool bOne = Holds[i1] > 0.f, bTwo = Holds[i2] > 0.f;
+	FFallen Is;
+	Is.At = FMath::Lerp(MiddleAt(i1), MiddleAt(i2), double(F));
+	if (bOne && bTwo)
+	{
+		float W[4];
+		Cubic(F, W);
+		// (between two drops it is a thread, the thinner the further it is drawn out)
+		const float Drawn = float(FVector::Dist(MiddleAt(i1), MiddleAt(i2)) / Path.Step), Thins = 1.f + FallsThins * FMath::Max(Drawn - FallsThinsFrom, 0.f) * 4.f * F * (1.f - F);
+		Is.Much = FMath::Max(W[0] * (Holds[i0] > 0.f ? Much[i0] : Much[i1]) + W[1] * Much[i1] + W[2] * Much[i2] + W[3] * (Holds[i3] > 0.f ? Much[i3] : Much[i2]), 0.f) / FMath::Square(Thins);
+		const float Wide = FMath::Sqrt(Is.Much / float(UE_DOUBLE_PI));
+		const FVector2f To = FMath::Lerp(Ends[i1], Ends[i2], F);
+		Is.Cap = Rounds(To.X, Wide) * Foot(To.Y, Wide);
+		return Is;
+	}
+	if (bOne != bTwo)
+	{
+		const int32 Has = bOne ? i1 : i2, Gone = bOne ? i2 : i1;
+		const float Wide = float(WideAt(Has));
+		float Away = bOne ? F : 1.f - F;
+		Is.Much = Much[Has];
+		if (FallEnds[Gone] <= 0.f)
+		{
+			// (down to the ground, and there it is as wide as what comes after)
+			Is.Cap = Foot((1.f - Away) * Ends[Has].Y, Wide);
+			return Is;
+		}
+		// (the end's last ring is always its tip, or a thread would be drawn from here to the next piece)
+		const int32 Beside = bOne ? k + 1 : k - 1;
+		const double There = Beside >= 0 && Beside < Mesh.GetRings() ? Mesh.AlongOf(Beside) / Path.Step - double(n) : -1.0;
+		Away = There <= 0.0 || There >= 1.0 ? 1.f : FMath::Min(2.f * Away, 1.f);
+		// (on in the way that the piece lies in: the place that is gone may be anywhere by now)
+		const int32 Behind = Path.Wraps(bOne ? i1 - 1 : i2 + 1);
+		const FVector From = MiddleAt(Has), Along = Path.Places[Has].Along * (bOne ? 1.0 : -1.0);
+		const FVector Way = Behind != Has && Holds[Behind] > 0.f ? (From - MiddleAt(Behind)).GetSafeNormal(1.e-6, Along) : Along;
+		Is.At = From + Way * double(Wide * Away);
+		Is.Cap = Rounds(Wide * (1.f - Away), Wide);
+		return Is;
+	}
+	// (nothing is here any more. Beside the place that the liquid runs down to it closes, on the ground)
+	const bool bAfter = Holds[i0] > 0.f && FallEnds[i1] <= 0.f && i0 != i1, bBefore = Holds[i3] > 0.f && FallEnds[i2] <= 0.f && i3 != i2;
+	if (bAfter || bBefore)
+	{
+		Is.Much = Much[bAfter ? i0 : i3];
+		Is.Cap = FMath::Sqrt(1.f - FMath::Square(bAfter ? F : 1.f - F)) * (1.f + FallsFoot);
+	}
+	return Is;
+}
+
 void FSomaColumnSheet::Shows(FSomaColumnMesh& Mesh, const FSomaColumnRuffles& Ruffles, double Clock, double RunsAtRest, double Unrest) const
 {
 	const int32 Round = Mesh.GetRound(), Across = Round + 1;
 	const TArray<float>& Cosines = Mesh.GetCosines();
 	const TArray<float>& Sines = Mesh.GetSines();
+	Mesh.Fell.SetNum(IsFalling() ? Mesh.GetRings() : 0);
+	Mesh.There.SetNum(Mesh.Fell.Num());
+	TArray<FVector2f> Ends;
+	if (IsFalling())
+	{
+		FindsEnds(Ends);
+	}
 	for (int32 k = 0; k < Mesh.GetRings(); ++k)
 	{
 		const double Far = Mesh.AlongOf(k);
@@ -1627,8 +2048,23 @@ void FSomaColumnSheet::Shows(FSomaColumnMesh& Mesh, const FSomaColumnRuffles& Ru
 		Cubic(F, W);
 		const auto Read = [&](const TArray<float>& Of) { return W[0] * Of[i0] + W[1] * Of[i1] + W[2] * Of[i2] + W[3] * Of[i3]; };
 		const float AtRest = FMath::Lerp(Rest[i1], Rest[i2], F);
-		const float Is = bStill ? (bKept ? AtRest : 0.f) : FMath::Max(Read(Much), 0.f);
-		const float Cap = float(Path.CapAt(Far));
+		float Is = 0.f, Cap = float(Path.CapAt(Far));
+		// (its drops are smoother than what they come from)
+		float Lives = 1.f;
+		if (Ends.Num() > 0)
+		{
+			const FFallen Now = FallenAt(Mesh, k, n, F, Ends);
+			const FSomaColumnPath::FPlace Was = Path.Of(Far);
+			Mesh.Fell[k] = FVector3f(Now.At - Was.At - Was.Aside * double(Read(Off[0])) - Was.Over * double(Read(Off[1])));
+			Mesh.There[k] = Now.Much > 0.f;
+			Is = Now.Much;
+			Cap *= Now.Cap;
+			Lives = float(1.0 - FallsSmooths * FMath::Lerp(FormedAt(i1, FallClock), FormedAt(i2, FallClock), double(F)));
+		}
+		else
+		{
+			Is = bStill ? (bKept ? AtRest : 0.f) : FMath::Max(Read(Much), 0.f);
+		}
 		const float Wide = Cap * FMath::Sqrt(FMath::Max(Is - DrawnFrom * AtRest, 0.f) / (float(UE_DOUBLE_PI) * (1.f - DrawnFrom)));
 		float* RESTRICT Out = Mesh.Reach.GetData() + k * Across;
 		if (Wide <= 0.f)
@@ -1642,7 +2078,7 @@ void FSomaColumnSheet::Shows(FSomaColumnMesh& Mesh, const FSomaColumnRuffles& Ru
 			Mesh.Wides[k] = 0.f;
 			continue;
 		}
-		const FSomaColumnRuffles::FAt Has = Ruffles.Of(Far, Clock, FMath::Sqrt(double(AtRest) / UE_DOUBLE_PI), RunsAtRest, Unrest);
+		const FSomaColumnRuffles::FAt Has = Ruffles.Of(Far, Clock, FMath::Sqrt(double(AtRest) / UE_DOUBLE_PI), RunsAtRest, Unrest * double(Lives));
 		const float Mean = Wide * (1.f + Has.Swells);
 		Mesh.Wides[k] = Mean;
 		Mesh.Off[k] = FVector2f(Has.Aside * Wide, Has.Over * Wide);
@@ -1666,7 +2102,7 @@ void FSomaColumnSheet::Shows(FSomaColumnMesh& Mesh, const FSomaColumnRuffles& Ru
 			Mesh.Off[k].Y += Read(Off[1]);
 			for (int32 i = 0; i + 1 < Shape.Num(); i += 2)
 			{
-				Adds2((2 + i / 2) % Round, Cap * Read(Shape[i]), Cap * Read(Shape[i + 1]));
+				Adds2((2 + i / 2) % Round, Lives * Cap * Read(Shape[i]), Lives * Cap * Read(Shape[i + 1]));
 			}
 		}
 		const float Least = 0.25f * Wide, Most = 2.2f * Wide;
@@ -1696,6 +2132,34 @@ void FSomaColumnDrops::Makes(TConstArrayView<FSomaColumnSheet::FThrown> Thrown, 
 		Left -= double(Many);
 		if (Many <= 0)
 		{
+			continue;
+		}
+		if (!One.Ground.IsZero())
+		{
+			// It runs off over what it has come down on to all sides, as a thin sheet that rises a little and is torn from the start: into fingers, which stay for a moment
+			const FVector Aside = ((FMath::Abs(One.Ground.Z) < 0.9 ? FVector::UpVector : FVector::ForwardVector) ^ One.Ground).GetSafeNormal();
+			const FVector Over = One.Ground ^ Aside, Beside = One.Goes - One.Ground * (One.Goes | One.Ground);
+			const double Round = 2.4 * Tears.Wide;
+			for (int32 k = 0; k < Many; ++k)
+			{
+				double C = 1.0, S = 0.0, When = 1.0;
+				FVector On;
+				for (int32 Try = 0; Try < Tries; ++Try)
+				{
+					const double Angle = UE_DOUBLE_TWO_PI * Chance();
+					C = FMath::Cos(Angle);
+					S = FMath::Sin(Angle);
+					When = Chance();
+					On = FVector(Round * C + 400.0, Round * S + 400.0, 0.0);
+					if (Tears.IsIn(On, Clock + When * Seconds, Share))
+					{
+						break;
+					}
+				}
+				const double Then = Clock + When * Seconds, Strong = 0.4 + 0.9 * FSomaSplashTears::Hills(53u, 0.5 * On.X / Tears.Wide, 0.5 * On.Y / Tears.Wide, 0.25 * Then / Tears.Lasts) * (0.6 + 0.8 * Chance());
+				const FVector Out = Aside * C + Over * S;
+				Says(One.At + Out * (One.Wide * (0.4 + 0.8 * Chance())) + One.Ground * (DropWide * (0.5 + 0.6 * Chance())), Beside * 0.6 + Out * (One.Stirred * Strong) + One.Ground * (One.Stirred * Strong * (0.12 + 0.35 * Chance())) + Tears.Stirs(On, Then, One.Stirred), When);
+			}
 			continue;
 		}
 		if (One.Rod == INDEX_NONE)

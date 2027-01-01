@@ -8,6 +8,7 @@
 class ADirectionalLight;
 class ASkyLight;
 class UStaticMeshComponent;
+class USomaLiquidColumnComponent;
 class USomaLiquidComponent;
 class USomaSpoutComponent;
 
@@ -23,7 +24,7 @@ class USomaSpoutComponent;
  * A scene is a function that puts things into the room and says what happens when. Each uses the plugin as a game does, by its public headers alone, so they are examples as well. For one more: write its function and
  * name it in StartPlay, and in SCENES of Tools/try.py.
  *
- *   -LiquidLab=<scene>       honey (if none is named), kinds, splash, ice, melt, upright, title, column, tube, pillar, streams, coat
+ *   -LiquidLab=<scene>       honey (if none is named), kinds, splash, ice, melt, upright, title, column, falls, tube, pillar, streams, coat
  *   -LiquidLabFilm=<folder>  a picture of every second frame goes there (0000.png, 0001.png, ...), and the program ends with the scene. The room's time goes by even frames then, sixty a second, however
  *                            long each takes to draw, and a picture is half as wide and high as what is drawn (-ResX, -ResY), four points to one. Without it the scene goes on for as long as the window is open.
  *   -LiquidLabStills=<s>,... with a folder: pictures at these seconds of the scene alone, and it ends after the last of them
@@ -50,6 +51,7 @@ private:
 	void Melt();
 	void Upright();
 	void Column();
+	void Falls();
 	void Tube();
 	void Pillar();
 	void Streams();
@@ -102,6 +104,9 @@ private:
 	/** Whatever hangs on nothing else in the room, such as a spout. */
 	UPROPERTY(Transient)
 	TObjectPtr<AActor> Holds;
+	/** The columns that are to fall (the scene falls). */
+	UPROPERTY(Transient)
+	TArray<TObjectPtr<USomaLiquidColumnComponent>> ToFall;
 
 	FString Scene = TEXT("honey");
 	FString Instead;

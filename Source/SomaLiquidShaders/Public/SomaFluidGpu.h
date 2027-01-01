@@ -370,8 +370,14 @@ public:
 	 * the frame's last liquid has sent its own and before the frame is drawn; Take calls it if it is asked sooner.
 	 */
 	static void Goes();
-	/** Waits until the chip has done them, if it has not yet, and shows what they left. From the game thread. False: they were not done. */
+	/** Waits until the chip has done them, if it has not yet, and shows what they left. From the game thread; or from any, once IsDone has said yes. False: they were not done. */
 	static bool Take(FSomaFluidGpuRun& Run, FSomaFluidGpuLeft& OutLeft);
+	/** From the game thread: the drawing thread has sent them off by now, and IsDone may be asked from then on. */
+	static bool IsSent(FSomaFluidGpuRun& Run);
+	/** From any thread: the chip has done them. (No, as long as neither IsSent nor Waits has been asked.) */
+	static bool IsDone(const FSomaFluidGpuRun& Run);
+	/** From the game thread: waits until the chip has done them. */
+	static void Waits(FSomaFluidGpuRun& Run);
 	/** How long the chip itself was busy with the liquid since this was last asked (ms), and over how many frames: told by the engine's profiler, a few frames late. */
 	static double TakeChipMs(int32& OutFrames);
 };

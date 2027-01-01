@@ -506,7 +506,8 @@ bool USomaMeltComponent::Melts(const FVector* From)
 		// (somebody may have sat down on it since it was filled, and is a little way into the seat)
 		Fluid->LeaveOutWhatIsIn(Number);
 	}
-	Stays = nullptr;
+	Stays = Hole = nullptr;
+	bHoleLies = false;
 	StaysFor = 0.f;
 	Left = Of = 0;
 	if (Spreads > 0.f)
@@ -563,15 +564,57 @@ void USomaMeltComponent::LeaveLiquid(TFunction<bool(const FVector& At)> Which, f
 	{
 		return;
 	}
-	// (as thick as its liquid is, and no longer as what was about to set)
+	Stays = MoveTemp(Which);
+	StaysFor = For;
+	ThinsAgain();
+}
+
+void USomaMeltComponent::ThinsAgain()
+{
 	Told = FMath::Max(Will.Behaviour.Viscosity, 0.01f);
 	FSomaLiquid Now = Will;
 	Now.Behaviour.Viscosity = Told;
 	Fluid->SetLiquid(Number, Now);
-	Stays = MoveTemp(Which);
-	StaysFor = For;
+	Rests = 0;
 	Fluid->SetComponentTickEnabled(true);
 	SetComponentTickEnabled(true);
+}
+
+void USomaMeltComponent::SetsButHole()
+{
+	Fluid->SetWhere(Number, -1.f, [this](const FVector& At) { return !Hole || !Hole(At); });
+	Rests = 0;
+}
+
+void USomaMeltComponent::StayLiquid(TFunction<bool(const FVector& At)> Which)
+{
+	const bool bHad = bool(Hole);
+	Hole = MoveTemp(Which);
+	bHoleLies = false;
+	if (!Fluid || Is != EIs::Hard)
+	{
+		// (as it sets)
+		return;
+	}
+	if (Hole)
+	{
+		Fluid->SetWhere(Number, 0.f, Hole);
+		ThinsAgain();
+	}
+	if (bHad)
+	{
+		// (what is liquid for a while yet stays so until then)
+		Fluid->SetWhere(Number, -1.f, [this](const FVector& At) { return (!Hole || !Hole(At)) && !(StaysFor > 0.f && Stays(At)); });
+		Rests = 0;
+		// (it may have been at rest: it is drawn once more as it is now)
+		Fluid->SetComponentTickEnabled(true);
+		SetComponentTickEnabled(true);
+	}
+}
+
+void USomaMeltComponent::LetLie()
+{
+	bHoleLies = Fluid && Is == EIs::Hard && Hole;
 }
 
 void USomaMeltComponent::SetsLoose()
@@ -581,9 +624,8 @@ void USomaMeltComponent::SetsLoose()
 	StaysFor = 0.f;
 	if (Fluid && Is == EIs::Hard)
 	{
-		Fluid->ClearWhere(Number, Which);
-		Fluid->SetAll(Number, -1.f);
-		Rests = 0;
+		Fluid->ClearWhere(Number, [this, &Which](const FVector& At) { return Which(At) && (!Hole || !Hole(At)); });
+		SetsButHole();
 	}
 }
 
@@ -775,7 +817,7 @@ void USomaMeltComponent::TickComponent(float DeltaTime, ELevelTick TickType, FAc
 			SetsLoose();
 		}
 		// (Somebody's breath had come to it before it set. It costs nothing from when that has thawed off it, and it has been drawn without.)
-		Rests = StaysFor > 0.f || Fluid->HasCold() ? 0 : Rests + 1;
+		Rests = StaysFor > 0.f || (Hole && !bHoleLies) || Fluid->HasCold() ? 0 : Rests + 1;
 		if (Rests > SomaMeltSkinned)
 		{
 			Fluid->SetComponentTickEnabled(false);
@@ -837,10 +879,13 @@ void USomaMeltComponent::TickComponent(float DeltaTime, ELevelTick TickType, FAc
 	{
 		// It is stone again: nothing of it goes anywhere until it is told to, and no cold comes to it.
 		Is = EIs::Hard;
-		Fluid->SetAll(Number, -1.f);
-		Fluid->Freezes = 0.f;
 		// (what is listening may take some of it away yet: it is drawn once more, and then costs nothing)
-		Rests = 0;
+		SetsButHole();
+		Fluid->Freezes = 0.f;
+		if (Hole)
+		{
+			ThinsAgain();
+		}
 		OnHard.Broadcast(this);
 	}
 }
@@ -873,7 +918,8 @@ void USomaMeltComponent::LetsGo()
 		Fluid = nullptr;
 	}
 	Hears.Reset();
-	Stays = nullptr;
+	Stays = Hole = nullptr;
+	bHoleLies = false;
 	StaysFor = 0.f;
 	Number = INDEX_NONE;
 	Paint = nullptr;

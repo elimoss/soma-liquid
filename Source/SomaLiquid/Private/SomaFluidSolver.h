@@ -838,8 +838,14 @@ public:
 	bool HasOnChip() const { return ChipRun.IsValid(); }
 	/** Takes back what the steps sent to the graphics chip have left, and waits for them if they are not done. False: there were none, or it did not do them, and the liquid is as it was. */
 	bool TakesFromChip();
+	/** From the game's thread: those steps have been sent off by now, and IsDoneOnChip may be asked. */
+	bool IsSentToChip() const;
+	/** On any thread: the chip has done them. TakesFromChip waits for nothing then, and may be called on that thread. */
+	bool IsDoneOnChip() const;
+	/** From the game's thread: waits until that is so. */
+	void WaitsForChip() const;
 	/** Packs what is solid as the graphics chip takes it, for the next Step() with these same solids: so that it need not be done then. (While the chip is still at the steps before.) */
-	void PacksForChip(const FSomaFluidSolids& Solids);
+	double PacksForChip(const FSomaFluidSolids& Solids);
 	/** Sets a particle, as it is and where it is, for so long (s), or lets go of it (0): it stands still from here on, or from here on goes by what acts on it. */
 	void Sets(int32 Index, float For);
 	/**

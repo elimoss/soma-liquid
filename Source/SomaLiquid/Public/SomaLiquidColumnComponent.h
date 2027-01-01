@@ -51,7 +51,8 @@ DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam(FSomaColumnChanged, USomaLiquidColum
  *
  * - A body or a physics object that goes through it parts it. What the body displaces flies off as real drops (USomaFluidComponent), which the column's gravity curves back into it as long as they are within Reach; the rest falls.
  *   The gap closes at the speed that the equations of the flow give, the axis swings, and rings run along the column.
- * - LetGo switches its gravity off, from a place on it toward both ends: the column falls apart into drops, which the world's gravity takes. Fill lets it run in again from the beginning of the path.
+ * - LetGo switches its gravity off, from a place on it toward both ends: the column falls apart into drops, which the world's gravity takes. FallDown switches it off everywhere in the same moment: the column falls and breaks up on the way,
+ *   as a falling stream does (FallDownFrom: beginning at one place). Fill lets it run in again from the beginning of the path.
  * - OnTouched says who came into it. bLetsGoWhenTouched makes a trigger line of it, bParts off a decoration that nothing disturbs.
  * - The path may move at any time: call SetPoints every frame, or move the component or what it is attached to. The liquid has its own inertia. It stays behind and is pulled after its axis, so a column that is swung trails like a whip,
  *   swings past where its axis stops, and loses drops where its gravity can't hold it. Pulls says how close it follows: well above the axis' own acceleration, or the column falls apart (1500 to 2500 for a pendulum of 3 m).
@@ -228,7 +229,7 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Soma|Drops", meta = (ClampMin = "0", ClampMax = "10"))
 	float Splashes = 2.5f;
 
-	/** Share of the column's volume that becomes drops when it lets go (LetGo). Drops are the most expensive part of a column: a thick one that lets go makes thousands of them, and a share of 0.4 still looks full. */
+	/** Share of the column's volume that becomes drops when it lets go or falls down (LetGo, FallDown). Drops are the most expensive part of a column: a thick one that lets go makes thousands of them, and a share of 0.4 still looks full. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Soma|Drops", meta = (ClampMin = "0", ClampMax = "1"))
 	float Falls = 1.f;
 
@@ -255,6 +256,21 @@ public:
 	/** Switches its gravity off, beginning at the point of the axis that is nearest to From (the world): the column falls apart into drops. Pace: how fast that runs to both ends (cm/s; 0: LetsGoAt). */
 	UFUNCTION(BlueprintCallable, Category = "Soma")
 	void LetGo(FVector From, float Pace = 0.f);
+
+	/**
+	 * Experimental. Switches its gravity off everywhere in the same moment, and the world's takes the liquid: the column falls, with the velocity that it had, and breaks up as a falling stream does, into drops of all sizes with threads between them. Where those come
+	 * down on something or somebody they are loose drops (Falls: how many). Past: an actor that isn't in its way, such as the one that the column rose out of. OnLetsGo tells of it. In a world without gravity it is LetGo.
+	 */
+	UFUNCTION(BlueprintCallable, Category = "Soma")
+	void FallDown(const AActor* Past = nullptr);
+
+	/** Experimental. As FallDown, but it begins at the point of the axis that is nearest to From (the world) and runs from there to both ends (Pace, cm/s; 0: LetsGoAt). What it hasn't come to yet stands still. */
+	UFUNCTION(BlueprintCallable, Category = "Soma")
+	void FallDownFrom(FVector From, float Pace = 0.f, const AActor* Past = nullptr);
+
+	/** It has been told to fall (FallDown, FallDownFrom), and some of it isn't down yet. */
+	UFUNCTION(BlueprintPure, Category = "Soma")
+	bool IsFalling() const;
 
 	/** The liquid runs in again from the beginning of the path; bAtOnce: the column is there at once. */
 	UFUNCTION(BlueprintCallable, Category = "Soma")
@@ -312,7 +328,7 @@ public:
 	UPROPERTY(BlueprintAssignable, Category = "Soma")
 	FSomaColumnTouched OnTouched;
 
-	/** It lets go; and it is whole again after Fill. */
+	/** It lets go, or begins to fall down; and it is whole again after Fill. */
 	UPROPERTY(BlueprintAssignable, Category = "Soma")
 	FSomaColumnChanged OnLetsGo;
 	UPROPERTY(BlueprintAssignable, Category = "Soma")
@@ -336,6 +352,10 @@ private:
 	/** The path by the properties, in the space of the component, and the radius at each of its points. */
 	void ReadsPath(TArray<FVector>& OutPoints, TArray<double>& OutWidths) const;
 	void LaysOut();
+	/** For each place along the path: how far down it is from there to something solid or to the surface of a pool (cm). Less than 0: the place is in something solid itself. */
+	void FindsEnds(const AActor* Past, TArray<float>& Out) const;
+	/** FallDown and FallDownFrom (Pace of 0: everywhere at once). */
+	void LetsFall(const FVector& From, double Pace, const AActor* Past);
 	void Resolves();
 	void Wakes();
 	bool Gathers(double Dt);

@@ -81,8 +81,8 @@ public:
 	SOMALIQUID_API bool IsPrepared();
 	/** Sees to it that what is painted is drawn on the mesh: called each frame while there is liquid about, of a mesh that has any on it, whether more comes to it or not. */
 	SOMALIQUID_API void Show();
-	/** Paints what lies on it: where each of its vertices is now, in the space of the feet, and which of the four each liquid is (four bits each). */
-	void Paint(TArray<FVector3f>&& Places, const TSharedRef<const FSomaWetFeet, ESPMode::ThreadSafe>& Feet, const FUintVector2& Channels);
+	/** Paints what lies on it: where each of its vertices is now, in the space of the feet (the drawing thread waits for that, if it is still being worked out), and which of the four each liquid is (four bits each). */
+	void Paint(UE::Tasks::TTask<TArray<FVector3f>>&& Places, const TSharedRef<const FSomaWetFeet, ESPMode::ThreadSafe>& Feet, const FUintVector2& Channels);
 	/** Wets it with one of its four as wet as each of its vertices is said to be (0 to 1). Not until it is ready. NoChannel: with none of them, so that each place is only so much drier. */
 	SOMALIQUID_API void PaintVertices(TArray<float>&& HowWet, uint32 Channel);
 	static constexpr uint32 NoChannel = 15;

@@ -82,6 +82,15 @@ static TAutoConsoleVariable<int32> CVarSomaFluidUnder(TEXT("soma.FluidUnder"), 1
 static TAutoConsoleVariable<int32> CVarSomaFluidTogether(TEXT("soma.FluidTogether"), 1,
 	TEXT("Where several components have loose liquid whose steps are on the graphics chip. 1: the first of them to tick in a frame has what is solid to each of them found, side by side on several threads. 0: each finds that for itself as it ticks, one after the other (for comparing: it comes to the same)."));
 
+static TAutoConsoleVariable<int32> CVarSomaFluidBeside(TEXT("soma.FluidBeside"), 1,
+	TEXT("Of a liquid whose steps are on the graphics chip. 1: what stands in the level is looked for along with the skins near it, what is solid is sorted and packed for the chip on other threads while the game's goes on, and skins that are only drawn (nobody waits for them) are begun when all that is solid has been found. 0: the game's thread waits for each of these before the next, and all skins are begun as soon as they are noted (for comparing: it comes to the same, to the last bit)."));
+
+static TAutoConsoleVariable<int32> CVarSomaFluidFilmBeside(TEXT("soma.FluidFilmBeside"), 1,
+	TEXT("1: where all of a skin is, for the film that a liquid leaves on it to be painted, is worked out on another thread while the game's goes on, and the drawing thread waits for it. 0: on the game's thread. The film is the same with either."));
+
+static TAutoConsoleVariable<int32> CVarSomaFluidTakesBeside(TEXT("soma.FluidTakesBeside"), 1,
+	TEXT("With soma.FluidBeside. 1: each liquid takes over what the graphics chip has left of its last steps as soon as it has gathered what is solid to the next ones, while others are gathering still, if the chip has done them by then; the rest of them take it over side by side afterwards. 0: one liquid after the other, on the game's thread, once all have gathered. The liquid is the same with either."));
+
 static TAutoConsoleVariable<int32> CVarSomaFluidSkinWaits(TEXT("soma.FluidSkinWaits"), -1,
 	TEXT("Whether the game's thread waits for this frame's skin of a body that loose liquid is on, and for what the body wears there. -1: as each component of the liquid's says (bWaitsForSkin). 1: it waits. 0: it goes by the last frame's, taken along by the bones. 2: as 0, and soma.FluidTrace says how far off that was (fault finding)."));
 
@@ -1447,6 +1456,17 @@ float USomaFluidComponent::GetFilmSeenFrom(int32 Liquid) const
 
 bool USomaFluidComponent::AddParticle(int32 Liquid, const FVector& At, const FVector& Velocity, float LeavesIn)
 {
+	const bool bBegan = State.IsValid() && State->bHasOrigin;
+	if (At.ContainsNaN() || Velocity.ContainsNaN() || Velocity.GetAbsMax() > SomaFluidFarthest || (bBegan ? At - State->Origin : At).GetAbsMax() > (bBegan ? SomaFluidFarthest : HALF_WORLD_MAX))
+	{
+		// (one drop whose place is no number ends the game in the next step, for the room round all of the liquid is worked out from every one of them)
+		if (FSomaFluidState& Is = State.IsValid() ? *State : Has(); !Is.bSaidWild)
+		{
+			Is.bSaidWild = true;
+			UE_LOG(LogSomaLiquid, Warning, TEXT("%s: a drop was to come in at %s, going at %s: no liquid can be there or go like that, and it is left out. Something has gone wrong where it comes from. (This is said once.)"), *GetPathName(), *At.ToString(), *Velocity.ToString());
+		}
+		return false;
+	}
 	if (State.IsValid() && State->Away.NumPieces() > 0)
 	{
 		// (what is put away where this goes is to be there. What comes one after the other, out of one mouth, is told by one box.)
@@ -1649,8 +1669,29 @@ void USomaFluidComponent::LeaveOutWhatIsIn(int32 Liquid)
  * What is cut out of a thing that stands in another, as a door does in its frame, would be pushed out of that by the first step, by as much as it stands in it, and be seen to jump. So it is left out: nothing of
  * the thing was seen there. (A surface is solid from both sides and has no inside, and whatever is behind one stays there: this is for what is in a shape or under a skin.)
  */
+void FSomaFluidState::SolidsReady()
+{
+	if (Sorting.IsValid())
+	{
+		TRACE_CPUPROFILER_EVENT_SCOPE(SomaFluidWaitsForSolids);
+		Solver.ChipSpent[0] += Sorting.GetResult();
+		Sorting = {};
+	}
+}
+
+void FSomaFluidState::BeginsSkins()
+{
+	TRACE_CPUPROFILER_EVENT_SCOPE(SomaFluidBeginsSkins);
+	for (const FSomaFluidSkin* Each : SkinsToBegin)
+	{
+		Each->Begins();
+	}
+	SkinsToBegin.Reset();
+}
+
 int32 FSomaFluidState::LeavesOut()
 {
+	SolidsReady();
 	int32 Went = 0;
 	for (int32 i = Solver.Num() - 1; i >= 0; --i)
 	{
@@ -3066,8 +3107,8 @@ void USomaFluidComponent::FindThings()
 		USomaLiquidComponent* Pool = *It;
 		if (IsValid(Pool) && Pool->GetWorld() == World && Pool->IsRegistered())
 		{
-			// (a film on the ground takes none of it in: what falls there lies on it)
-			if (!Pool->bLies)
+			// (a film on the ground takes none of it in, unless it is told to: what falls there lies on it)
+			if (!Pool->bLies || Pool->bTakesIn)
 			{
 				Is.Pools.Add(Pool);
 			}
@@ -3149,6 +3190,9 @@ void USomaFluidComponent::GatherBegins(float DeltaTime)
 	Is.FrameSeconds = DeltaTime;
 	Is.JumpedLast = 0.f;
 	Is.GatherDt = FMath::Min(DeltaTime, 0.1f);
+	// (the last ones, if that tick has sent no steps)
+	Is.SolidsReady();
+	Is.bBeginsLater = false;
 	Swap(Is.Solids, Is.SolidsWere);
 	Is.SolidsThenIn = Is.SolidsWereIn;
 	Is.SolidsWereIn = Is.SolidsIn;
@@ -3468,6 +3512,18 @@ void USomaFluidComponent::GatherEnds()
 	Is.Jumps.Reset();
 }
 
+void USomaFluidComponent::SortsBeside()
+{
+	FSomaFluidState& Is = *State;
+	Is.Jumps.Reset();
+	Is.Sorting = UE::Tasks::Launch(TEXT("SomaFluidSortsBeside"), [&Is, Reach = Is.Solver.Reach(), Hop = Is.Solver.LongestHop(), Round = Is.GatherRound]()
+	{
+		TRACE_CPUPROFILER_EVENT_SCOPE(SomaFluidSortsBeside);
+		Is.Solids.Sort(Reach, Hop, Round);
+		return Is.Solver.PacksForChip(Is.Solids);
+	}, UE::Tasks::ETaskPriority::High);
+}
+
 bool USomaFluidComponent::MayTickNow() const
 {
 	const FActorComponentTickFunction& Ticks = PrimaryComponentTick;
@@ -3494,6 +3550,9 @@ void USomaFluidComponent::GathersTogether(float DeltaTime, double& OutWaited, do
 		USomaFluidComponent& Its;
 		FSomaFluidState& Is;
 		float DeltaTime;
+		/** Its last steps have been sent off to the chip; and what they left has been taken over and marked. */
+		bool bSent = false;
+		bool bMarked = false;
 	};
 	TArray<FOne, TInlineAllocator<8>> Them;
 	Them.Add({ *this, *State, DeltaTime });
@@ -3515,7 +3574,7 @@ void USomaFluidComponent::GathersTogether(float DeltaTime, double& OutWaited, do
 		}
 	}
 	// (Side by side, and the game's thread is one of those that do it. So nothing changes meanwhile, and where the parts of a body are in physics may be read there as here.)
-	const auto SideBySide = [&Them](const TCHAR* Name, TFunctionRef<void(const FOne&)> Does)
+	const auto SideBySide = [&Them](const TCHAR* Name, TFunctionRef<void(FOne&)> Does)
 	{
 		ParallelFor(Name, Them.Num(), 1, [&Them, &Does](int32 n)
 		{
@@ -3525,35 +3584,83 @@ void USomaFluidComponent::GathersTogether(float DeltaTime, double& OutWaited, do
 			Does(Them[n]);
 		}, Them.Num() > 1 ? EParallelForFlags::Unbalanced : EParallelForFlags::ForceSingleThread);
 	};
-	for (const FOne& Each : Them)
+	const bool bBeside = CVarSomaFluidBeside.GetValueOnGameThread() != 0, bTakesBeside = bBeside && CVarSomaFluidTakesBeside.GetValueOnGameThread() != 0;
+	for (FOne& Each : Them)
 	{
 		Each.Its.GatherBegins(Each.DeltaTime);
+		Each.Is.bBeginsLater = bBeside && !Each.Its.WaitsForSkin();
+		Each.bSent = bTakesBeside && Each.Is.Solver.IsSentToChip();
 	}
-	SideBySide(TEXT("SomaFluidGathersBodies"), [](const FOne& Each) { Each.Its.GatherBodies(); });
-	for (const FOne& Each : Them)
-	{
-		Each.Its.GatherStands();
-	}
-	SideBySide(TEXT("SomaFluidGatherEnds"), [](const FOne& Each)
-	{
-		Each.Its.GatherEnds();
-		Each.Is.Solver.PacksForChip(Each.Is.Solids);
-	});
-	// The steps of all of them are one piece of work to the chip: none is there before the others. From here on what is asked of any of these liquids is told of it as the steps left it.
-	const double WaitFrom = FPlatformTime::Seconds();
-	for (const FOne& Each : Them)
+	// From here on what is asked of this liquid is told of it as the steps left it.
+	const auto Settles = [](FOne& Each)
 	{
 		Each.Is.bGatheredSince = Each.Is.bGathered = true;
 		Each.Is.PouredThen = Each.Is.Poured.Num();
 		SomaFluidSettled(Each.Is);
-	}
-	const double MarksFrom = FPlatformTime::Seconds();
+	};
 	// (Which points of a skin lie near each particle is found here, of the liquid as the steps left it: before any is
 	// added to it or taken out, and before it is taken along to where the skins are now.)
-	SideBySide(TEXT("SomaFluidFindsMarks"), [](const FOne& Each)
+	const auto FindsMarks = [](FOne& Each)
 	{
 		Each.Is.Marks.Find(Each.Is.Solver, Each.Is.SolidsWere, Each.Is.Frame);
 		Each.Is.MarkedOf = Each.Is.Solver.Num();
+		Each.bMarked = true;
+	};
+	// (Beside: each goes on to what stands in the level as soon as it has its bodies, and hands it all over to be sorted, while the longest of them is still at it. Nobody waits for the sorting
+	// before the steps are to be sent.)
+	SideBySide(TEXT("SomaFluidGathersBodies"), [bBeside, &Settles, &FindsMarks](FOne& Each)
+	{
+		Each.Its.GatherBodies();
+		if (bBeside)
+		{
+			Each.Its.GatherStands();
+			Each.Its.SortsBeside();
+		}
+		// (Only now: what is solid is looked for by where the liquid was before those steps. Where they left it, only this liquid itself asks for here.)
+		if (Each.bSent && Each.Is.Solver.IsDoneOnChip())
+		{
+			Settles(Each);
+			FindsMarks(Each);
+		}
+	});
+	if (!bBeside)
+	{
+		for (const FOne& Each : Them)
+		{
+			Each.Its.GatherStands();
+		}
+		SideBySide(TEXT("SomaFluidGatherEnds"), [](const FOne& Each)
+		{
+			Each.Its.GatherEnds();
+			Each.Is.Solver.ChipSpent[0] += Each.Is.Solver.PacksForChip(Each.Is.Solids);
+		});
+	}
+	// The steps of all of them are one piece of work to the chip: none is there before the others.
+	const double WaitFrom = FPlatformTime::Seconds();
+	for (FOne& Each : Them)
+	{
+		if (!bTakesBeside)
+		{
+			Settles(Each);
+		}
+		else if (!Each.bMarked)
+		{
+			Each.Is.Solver.WaitsForChip();
+		}
+	}
+	const double MarksFrom = FPlatformTime::Seconds();
+	SideBySide(TEXT("SomaFluidFindsMarks"), [bTakesBeside, &Settles, &FindsMarks](FOne& Each)
+	{
+		if (bTakesBeside && !Each.bMarked)
+		{
+			Settles(Each);
+		}
+		if (!Each.bMarked)
+		{
+			FindsMarks(Each);
+		}
+		// (and now the skins that are only for the picture: nothing has changed since they were noted)
+		Each.Is.BeginsSkins();
 	});
 	OutWaited = 1000.0 * (MarksFrom - WaitFrom);
 	OutMarked = 1000.0 * (FPlatformTime::Seconds() - MarksFrom);
@@ -3824,7 +3931,11 @@ void USomaFluidComponent::NoteSkins(const FBox3f& Round, float Ahead, float Draw
 			{
 				Each->PicksAll();
 			}
-			if (!IsKnown(*Each) || Each->Near.Num() > 0)
+			if (Is.bBeginsLater && IsKnown(*Each) && Each->Near.Num() > 0)
+			{
+				Is.SkinsToBegin.Add(Each);
+			}
+			else if (!IsKnown(*Each) || Each->Near.Num() > 0)
 			{
 				Each->Begins();
 			}
@@ -4112,6 +4223,7 @@ void USomaFluidComponent::Stands(const FBox& In, TMap<uint64, FSomaFluidBeside>&
 
 void USomaFluidComponent::GatherLevel(const FBox& Round, float Dt)
 {
+	// (Several liquids may be at this at once, each on a thread of its own: what stands in the level is only read. A simple shape writes its own measures down again as it is asked for them, the same ones as before.)
 	TRACE_CPUPROFILER_EVENT_SCOPE(SomaFluidGathersLevel);
 	FSomaFluidState& Is = *State;
 	const UWorld* World = GetWorld();
@@ -4394,10 +4506,11 @@ void USomaFluidComponent::TakeBack()
 			Into.Add(Pool);
 		}
 	}
+	const double Wide = 0.55 * double(GetSpacing());
 	const auto InDrain = [&Is](const FVector& At) { return Is.Drains.ContainsByPredicate([&At](const FSomaFluidState::FPlace& Each) { return Each.Has(At); }); };
 	TArray<TArray<int32>, TInlineAllocator<32>> May;
 	May.SetNum(SomaFluidRuns(Sim.Num()));
-	SomaFluidInRuns(TEXT("SomaFluidGoes"), Sim.Num(), [&Is, &Sim, &Into, &InDrain, &Plunges, &May, Lowest](int32 Which, int32 First, int32 End)
+	SomaFluidInRuns(TEXT("SomaFluidGoes"), Sim.Num(), [&Is, &Sim, &Into, &InDrain, &Plunges, &May, Lowest, Wide](int32 Which, int32 First, int32 End)
 	{
 		// (A level has pools in many places, and all of this liquid lies in one or two: only those are asked for each particle that any of the run may be in.)
 		FBox3f Round(ForceInit);
@@ -4424,7 +4537,7 @@ void USomaFluidComponent::TakeBack()
 			bool bMay = At.Z < Lowest || Plunges(i) || InDrain(At);
 			for (int32 n = 0; n < Near.Num() && !bMay; ++n)
 			{
-				bMay = Near[n]->IsUnder(At) || Near[n]->IsUnder(At - FVector(0.0, 0.0, 1.0));
+				bMay = Near[n]->HasTaken(At, Wide) || Near[n]->IsUnder(At - FVector(0.0, 0.0, 1.0));
 			}
 			if (bMay)
 			{
@@ -4470,7 +4583,7 @@ void USomaFluidComponent::TakeBack()
 		}
 		for (USomaLiquidComponent* Pool : Into)
 		{
-			if (Pool->IsUnder(At))
+			if (Pool->HasTaken(At, Wide))
 			{
 				Pool->FallsIn(At, Sim.Going[i].Z);
 				Sim.Remove(i);
@@ -4930,10 +5043,19 @@ void USomaFluidComponent::PaintWet()
 				Word = (Word & ~(15u << Shift)) | (Channel << Shift);
 			}
 		}
-		TArray<FVector3f> At;
-		if (const FSomaFluidPose* Pose = Each->PoseIn(Is.TickOfStep()); Pose && (Channels.X != 0xFFFFFFFFu || Channels.Y != 0xFFFFFFFFu) && Each->Vertices(*Pose, At))
+		const FSomaFluidPose* const Pose = Each->PoseIn(Is.TickOfStep());
+		if (!Pose || (Channels.X == 0xFFFFFFFFu && Channels.Y == 0xFFFFFFFFu))
 		{
-			Each->Map->Paint(MoveTemp(At), Free->ToSharedRef(), Channels);
+			continue;
+		}
+		UE::Tasks::TTask<TArray<FVector3f>> Places = CVarSomaFluidFilmBeside.GetValueOnGameThread() != 0 ? Each->VerticesBeside(*Pose) : UE::Tasks::TTask<TArray<FVector3f>>();
+		if (TArray<FVector3f> At; !Places.IsValid() && Each->Vertices(*Pose, At))
+		{
+			Places = UE::Tasks::MakeCompletedTask<TArray<FVector3f>>(MoveTemp(At));
+		}
+		if (Places.IsValid())
+		{
+			Each->Map->Paint(MoveTemp(Places), Free->ToSharedRef(), Channels);
 		}
 	}
 }
@@ -6978,6 +7100,7 @@ void USomaFluidComponent::TickComponent(float DeltaTime, ELevelTick TickType, FA
 	if (Now - Is.SaidAt >= 1.0 || Now < Is.SaidAt)
 	{
 		// (what is said is read from the liquid, and its counts are cleared: here, where no step is being worked out)
+		Is.SolidsReady();
 		if (CVarSomaFluidTrace.GetValueOnGameThread() > 0 && Is.Frames > 0)
 		{
 			const double Each = 1.0 / double(Is.Frames);
@@ -7246,6 +7369,7 @@ void USomaFluidComponent::TickComponent(float DeltaTime, ELevelTick TickType, FA
 		}
 		Is.Away.TookMs += 1000.0 * (FPlatformTime::Seconds() - From);
 	}
+	Is.SolidsReady();
 	if (Sim.Num() > 0)
 	{
 		if (!Is.bGatheredSince)

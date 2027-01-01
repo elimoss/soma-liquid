@@ -156,6 +156,8 @@ static constexpr uint32 SomaFluidLevel = 0, SomaFluidThings = 1000;
 
 /** The finest grain it takes, and the coarsest (cm; ParticleSize). */
 static constexpr float SomaFluidFinest = 0.05f, SomaFluidCoarsest = 6.f;
+/** So far from where the liquid began (cm) no drop is put, and none that is to go so far in a second: a hundred kilometres. The solver's single precision is a whole centimetre out there, and what goes faster than that has gone wrong where it comes from. */
+static constexpr double SomaFluidFarthest = 1.e7;
 
 /** Something solid that a look round has found: a component, and of a mesh of many instances which of them (each is a body of its own; INDEX_NONE: it is no such mesh). */
 struct FSomaFluidFound
@@ -400,6 +402,20 @@ struct FSomaFluidState
 	FSomaFluidSolids SolidsWere;
 	bool bGatheredSince = false;
 	const FSomaFluidSolids& SolidsOfStep() const { return bGatheredSince ? SolidsWere : Solids; }
+	/**
+	 * What is solid to the next steps is being sorted and packed for the chip on another thread (USomaFluidComponent::SortsBeside), and how long that took (s). SolidsReady has it done: to be
+	 * asked before Solids itself is read or changed. (SolidsOfStep is not Solids then.)
+	 */
+	UE::Tasks::TTask<double> Sorting;
+	void SolidsReady();
+	/**
+	 * Skins near the liquid that nobody waits for here: the liquid goes by the last frame's, and this frame's is for the picture. They are noted (USomaFluidComponent::NoteSkins) and begun when
+	 * every liquid has gathered what is solid to it (bBeginsLater): that wants all cores, and is what the game's thread waits for.
+	 */
+	bool bBeginsLater = false;
+	TArray<const FSomaFluidSkin*> SkinsToBegin;
+	void BeginsSkins();
+	~FSomaFluidState() { SolidsReady(); }
 	/** Whereabouts it is, as what is solid to it was last gathered; and the boxes that the level is asked about for that. */
 	FSomaFluidWhere Whereabouts;
 	TArray<FBox3f> Boxes;
@@ -612,6 +628,7 @@ struct FSomaFluidState
 	int32 FellOut = 0;
 	/** Whether it has been said that some has. */
 	bool bSaidFell = false;
+	bool bSaidWild = false;
 	/** Said once: that there is no room for another liquid. */
 	bool bSaidFull = false;
 	/** How many plunged in the last frame: fell as fast as liquid goes (DeepestFall). */

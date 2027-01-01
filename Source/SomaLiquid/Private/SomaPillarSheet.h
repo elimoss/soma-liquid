@@ -105,6 +105,31 @@ public:
 	}
 	double GetFilled() const { return Filled; }
 
+	/**
+	 * Nothing keeps the column up any more, and it runs out over the floor. All that stands falls as one piece and turns at the floor into a sheet that flows out from the axis, as a broad jet does that meets a plate from above: the sheet is half as deep as the column is wide at the
+	 * column's side, and by the distance from the axis less deep further out. That is the volume that has come down, as long as Out is Down.
+	 */
+	struct FSpill
+	{
+		/** How far what stands has come down (cm; it goes on once all of it is down, for the sheet flows on), and how far the sheet's edge is from the column's side by now, where nothing stops it (cm). */
+		double Down = 0.0;
+		double Out = 0.0;
+		/** The sheet's depth, as a share of the one that it would have by that, and how far it has sunk into the floor (cm). */
+		double Deep = 1.0;
+		double Sunk = 0.0;
+		/** For each of the grid's points about the axis: the way of the sheet's edge as a share of Out; the distance from the axis at which something stands in its way, or the floor ends (cm); and how far down it falls there (cm; 0: something stands there). */
+		TArray<float> Shares;
+		TArray<float> Ends;
+		TArray<float> Falls;
+	};
+	/** Shows is to draw it that way from now on. Null: as it stands. */
+	void Spills(const FSpill* Is);
+	bool IsSpilt() const { return Spill.IsSet(); }
+	/** Distance of the sheet's edge from the axis at a point about it (cm), and the depth of the liquid right behind that. */
+	double GetEdge(int32 Point, double& OutDeep) const;
+	/** Direction of a point of the grid about the axis (radians). */
+	double GetAngle(int32 Point) const { return double(Angles[Point % Round]); }
+
 	/** Distance of a place from the surface (cm; less than 0: inside), and the direction out of the column there. */
 	double OffFrom(const FVector& P, FVector* OutWay = nullptr) const;
 	/** Nothing but its own swell moves it. */
@@ -124,6 +149,8 @@ public:
 		/** How stirred it is there (0 to 1), and how far liquid that reaches out has displaced it (cm). */
 		TArray<float> Stirs;
 		TArray<float> Outs;
+		/** Only while it runs out over the floor (Spills): how much liquid lies behind each corner (cm). */
+		TArray<float> Deeps;
 		TArray<int32> Triangles;
 		int32 Across = 0;
 		int32 Down = 0;
@@ -178,6 +205,11 @@ private:
 	void Waves(int32 Every);
 	/** Displacement as it is shown at a point of the grid (cm). */
 	float Shown(int32 Row, int32 Point) const;
+	/** Where a point of the grid that is displaced by Off (cm) has got to with all that falls and runs out (FSpill), and how much liquid lies behind it there (cm). */
+	FVector Spilt(const FRow& Row, int32 Point, double Off, double& OutDeep) const;
+	/** Depth of the sheet so far from the axis (cm), and how far out (cm) what stood so high has flowed by now. */
+	double DeepAt(double Far) const;
+	double AwayOf(double High, double& OutOver, double& OutLies) const;
 	/** Distance of a place outside from what there is of the surface about it, or from further off than that is looked at: Else, if that is more (cm). */
 	double NearestOf(const FVector& P, double Else) const;
 	/** The highest mode both ways that is still seen at a wave length of so many cm. */
@@ -252,6 +284,7 @@ private:
 	TArray<FThrown> Thrown;
 	TArray<FTouch> Touches;
 	double Filled = 1.0;
+	TOptional<FSpill> Spill;
 	/** What bodies in it push its surface out by, everywhere alike (cm). */
 	double Fuller = 0.0;
 	double MostOut = 0.0;

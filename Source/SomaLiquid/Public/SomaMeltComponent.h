@@ -250,6 +250,18 @@ public:
 	 */
 	void LeaveLiquid(TFunction<bool(const FVector& At)> Which, float For);
 
+	/**
+	 * That of it which Which picks, by where it is (the world), doesn't set with the rest (Harden), and is liquid again if it has: a hole that stays open in it, for a body or a thing that is in there. Until it is told none (null: then that sets as it lies), melts all over again or is put back. For as long as
+	 * it flows there all of its liquid is worked out, what has set as well (LetLie). C++ only.
+	 */
+	void StayLiquid(TFunction<bool(const FVector& At)> Which);
+
+	/**
+	 * Once it has set: what stays liquid (StayLiquid) flows no further. It is drawn as it lies then and no longer worked out, so all of it costs what one that has set all over does: next to nothing. Nothing stirs it, whoever moves in there, and it bears nobody either
+	 * (USomaFluidFootingComponent). Until StayLiquid is told of a place again. What of it is in the air or on somebody just then would hang there: take that away first (ClearWhere). C++ only.
+	 */
+	void LetLie();
+
 	/** It is the thing again that it was, where that was, and its liquid is gone. */
 	UFUNCTION(BlueprintCallable, Category = "Soma")
 	void PutBack();
@@ -363,6 +375,10 @@ private:
 	void DropCamera();
 	/** What was liquid yet when the rest had set (LeaveLiquid) sets as well, or goes. */
 	void SetsLoose();
+	/** It has set, and what of it is liquid all the same is as thick as its liquid is, and no longer as what was about to set. */
+	void ThinsAgain();
+	/** All of it sets but for the hole in it (StayLiquid). */
+	void SetsButHole();
 
 	TSharedPtr<FSomaMeltShape, ESPMode::ThreadSafe> Made;
 	UPROPERTY(Transient)
@@ -428,6 +444,9 @@ private:
 	/** What of it is liquid yet though the rest has set, by where it is, and for how much longer (s). */
 	TFunction<bool(const FVector& At)> Stays;
 	float StaysFor = 0.f;
+	/** What of it doesn't set at all (StayLiquid), and whether that flows no further (LetLie). */
+	TFunction<bool(const FVector& At)> Hole;
+	bool bHoleLies = false;
 	/** One that melts on: from where, how far it has come and how far that has it for sure (cm); how many particles have not melted yet, of how many; and how far the farthest of them is (cm). */
 	FVector Begun = FVector::ZeroVector;
 	double Reached = 0.0;

@@ -108,8 +108,8 @@ All classes are available in C++ and Blueprint. [AGENTS.md](AGENTS.md) documents
 | `USomaLiquidComponent` | Pool with a wave simulation. |
 | `USomaSplashComponent` | Emits particles where a body enters or leaves a pool. |
 | `USomaUprightPoolComponent` | Vertical pool in a doorway or frame, without collision. Characters can pass through the surface. |
-| `USomaLiquidColumnComponent` | Narrow column of liquid along any path, with gravity toward the path (experimental). |
-| `USomaLiquidPillarComponent` | Wide upright column of liquid with gravity toward its axis, with bubbles and lamps, large enough for a body (experimental). |
+| `USomaLiquidColumnComponent` | Narrow column of liquid along any path, with gravity toward the path. `FallDown` ends that gravity: the column falls and breaks up into drops (experimental). |
+| `USomaLiquidPillarComponent` | Wide upright column of liquid with gravity toward its axis, with bubbles and lamps, large enough for a body. `Collapse` ends that gravity: the column falls and spreads over the floor (experimental). |
 | `USomaMeltComponent` | Replaces a mesh with particles of the same shape and colour. |
 | `USomaColds` | Freezes particles and pools within a cone or sphere for a specified time. |
 | `USomaPoolIceComponent` | Collision for the frozen part of a pool. |
@@ -235,8 +235,8 @@ The solver buffers occupied up to 44 MB of GPU memory with 15,000 particles. The
 
 | Unreal Engine | Platform | Passed checks |
 |---|---|---|
-| 5.8.4 | Linux | 326 of 326 |
-| 5.9.0 | Linux | 326 of 326 |
+| 5.8.4 | Linux | 332 of 332 |
+| 5.9.0 | Linux | 332 of 332 |
 
 The commandlet `SomaFluidTextbook` compares the solver with analytical solutions and published formulas. Results of 25 December 2026 with Unreal Engine 5.8.4:
 

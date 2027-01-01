@@ -38,6 +38,8 @@ struct SOMALIQUID_API FSomaFluidSkinRest
 	int32 NumInfluences = 0;
 	TConstArrayView<uint16> Movers;
 	TConstArrayView<float> Weights;
+	/** Holds on to all of this, so that it may be read while the game's thread goes on (soma.FluidFilmBeside). Empty: nobody says how long it is there. */
+	TSharedPtr<const void, ESPMode::ThreadSafe> Keeps;
 };
 
 /**

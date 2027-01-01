@@ -671,18 +671,19 @@ void FSomaWetMapGpu::MakesReady(TFunction<FRHITexture*()>&& Target)
 	});
 }
 
-void FSomaWetMapGpu::Paint(TFunction<FRHITexture*()>&& Target, TArray<FVector3f>&& Places, const TSharedRef<const FSomaWetFeet, ESPMode::ThreadSafe>& Feet, const FUintVector2& ChannelOf, bool bTurned,
+void FSomaWetMapGpu::Paint(TFunction<FRHITexture*()>&& Target, UE::Tasks::TTask<TArray<FVector3f>>&& Places, const TSharedRef<const FSomaWetFeet, ESPMode::ThreadSafe>& Feet, const FUintVector2& ChannelOf, bool bTurned,
 	const TSharedPtr<FSomaThickCoatGpu, ESPMode::ThreadSafe>& Coat, const FVector4f& Thick)
 {
 	check(IsInGameThread());
-	if (Texels.Num() == 0 || Places.Num() != Vertices || Feet->SortedAt.Num() == 0)
+	if (Texels.Num() == 0 || Feet->SortedAt.Num() == 0)
 	{
 		return;
 	}
-	ENQUEUE_RENDER_COMMAND(SomaWetMapPaint)([Mine = AsShared(), Target = MoveTemp(Target), Places = MoveTemp(Places), Feet, ChannelOf, bTurned, Coat, Thick](FRHICommandListImmediate& RHICmdList)
+	ENQUEUE_RENDER_COMMAND(SomaWetMapPaint)([Mine = AsShared(), Target = MoveTemp(Target), Coming = MoveTemp(Places), Feet, ChannelOf, bTurned, Coat, Thick](FRHICommandListImmediate& RHICmdList) mutable
 	{
 		FRHITexture* const Texture = Target();
-		if (!Texture)
+		const TArray<FVector3f>& Places = Coming.GetResult();
+		if (!Texture || Places.Num() != Mine->Vertices)
 		{
 			return;
 		}

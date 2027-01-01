@@ -1095,6 +1095,41 @@ bool FSomaFluidSkin::Vertices(const FSomaFluidPose& In, TArray<FVector3f>& Out, 
 	return true;
 }
 
+UE::Tasks::TTask<TArray<FVector3f>> FSomaFluidSkin::VerticesBeside(const FSomaFluidPose& In) const
+{
+	// (All that FSomaFluidPlaces::Vertex goes by: of the skin only how many it has, and of the pose where it stands, what its movers do and the frame that has worked it out.)
+	struct FOf
+	{
+		FSomaFluidSkin Skin;
+		FSomaFluidPose Pose;
+		FSomaFluidSkinRest Rest;
+	};
+	const TSharedRef<FOf, ESPMode::ThreadSafe> Of = MakeShared<FOf, ESPMode::ThreadSafe>();
+	const bool bTakes = In.Takes.Num() > 0;
+	if (bTakes)
+	{
+		Of->Rest = Made();
+	}
+	if (bOwn || NumVerts <= 0 || (bTakes && !Of->Rest.Keeps.IsValid()) || !FSomaFluidPlaces(*this, &In, Of->Rest).IsKnown())
+	{
+		return {};
+	}
+	Of->Skin.NumVerts = NumVerts;
+	Of->Pose.Space = In.Space;
+	Of->Pose.Moves = In.Moves;
+	Of->Pose.Takes = In.Takes;
+	Of->Pose.Skin = In.Skin;
+	return UE::Tasks::Launch(TEXT("SomaFluidVerticesBeside"), [Of]()
+	{
+		TRACE_CPUPROFILER_EVENT_SCOPE(SomaFluidVerticesBeside);
+		const FSomaFluidPlaces Its(Of->Skin, &Of->Pose, Of->Rest);
+		TArray<FVector3f> Out;
+		Out.SetNumUninitialized(Of->Skin.NumVerts);
+		ParallelFor(TEXT("SomaFluidVertices"), Out.Num(), 2048, [&Its, &Out](int32 v) { Out[v] = Its.Vertex(v); });
+		return Out;
+	}, UE::Tasks::ETaskPriority::BackgroundHigh);
+}
+
 bool FSomaFluidSkin::Wants(FSomaFluidPose& In) const
 {
 	if (!FSomaFluidPlaces(*this, &In, Made()).IsKnown() || CornersFrom.Num() != Runs.Num() + 1)

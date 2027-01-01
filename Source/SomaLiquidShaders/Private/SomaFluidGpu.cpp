@@ -1273,6 +1273,12 @@ public:
 	/** The drawing thread has set them out and sent them; asked for as soon as it has gone (FSomaFluidGpu::Goes). */
 	FRenderCommandFence Sent;
 	bool bGone = false;
+	/** As the game thread has seen it (FSomaFluidGpu::IsSent, Waits): they have been sent off; and they are done, so nobody needs to ask the chip any more. */
+	bool bSentOff = false;
+	bool bWaitedFor = false;
+	/** When the game thread first waited for them, and for how long (s). */
+	double WantedAt = 0.0;
+	double WaitedFor = 0.0;
 	double SentIn = 0.0;
 	/** With FSomaFluidGpuFrame::bTimes: told by the chip when it is done with what came before; and when all that was (FSomaFluidGpuLeft). */
 	FGPUFenceRHIRef Before;
@@ -2104,10 +2110,27 @@ void FSomaFluidGpu::Goes()
 	GSomaFluidWaiting.Reset();
 }
 
-bool FSomaFluidGpu::Take(FSomaFluidGpuRun& Run, FSomaFluidGpuLeft& Left)
+bool FSomaFluidGpu::IsSent(FSomaFluidGpuRun& Run)
 {
 	check(IsInGameThread());
+	Run.bSentOff = Run.bSentOff || (Run.bGone && Run.Sent.IsFenceComplete() && Run.Fence.IsValid() && Run.Back.Num() > 0);
+	return Run.bSentOff;
+}
+
+bool FSomaFluidGpu::IsDone(const FSomaFluidGpuRun& Run)
+{
+	return Run.bWaitedFor || (Run.bSentOff && Run.Fence->NumPendingWriteCommands.GetValue() == 0 && Run.Fence->Poll());
+}
+
+void FSomaFluidGpu::Waits(FSomaFluidGpuRun& Run)
+{
+	check(IsInGameThread());
+	if (Run.bWaitedFor)
+	{
+		return;
+	}
 	const double From = FPlatformTime::Seconds();
+	Run.WantedAt = From;
 	if (!Run.bGone)
 	{
 		Goes();
@@ -2115,15 +2138,16 @@ bool FSomaFluidGpu::Take(FSomaFluidGpuRun& Run, FSomaFluidGpuLeft& Left)
 	Run.Sent.Wait();
 	if (!Run.Fence.IsValid() || Run.Back.Num() == 0)
 	{
-		return false;
+		return;
 	}
+	Run.bSentOff = true;
 	// The chip says itself when they are there: asked from here, so that the drawing thread, which has gone on to draw
 	// the frame they belong to, is not held up. (Where the chip is only told to get on with it by that thread, this
 	// would never come: after a while it is asked for there. So it is with Vulkan on a processor of up to eight threads,
 	// a handheld's among them, where the engine has no thread of its own that listens to the chip. If they were there
 	// all along twice running, it is asked for there straight away from then on, or each frame would wait out the while.)
 	static int32 Unheard = 0;
-	const auto IsThere = [&Run]() { return Run.Fence->NumPendingWriteCommands.GetValue() == 0 && Run.Fence->Poll(); };
+	const auto IsThere = [&Run]() { return IsDone(Run); };
 	while (!IsThere() && Unheard < 2 && FPlatformTime::Seconds() - From < 2.0)
 	{
 		FPlatformProcess::SleepNoStats(0.0001f);
@@ -2148,6 +2172,21 @@ bool FSomaFluidGpu::Take(FSomaFluidGpuRun& Run, FSomaFluidGpuLeft& Left)
 	{
 		Unheard = 0;
 	}
+	Run.bWaitedFor = true;
+	Run.WaitedFor = FPlatformTime::Seconds() - From;
+}
+
+bool FSomaFluidGpu::Take(FSomaFluidGpuRun& Run, FSomaFluidGpuLeft& Left)
+{
+	const double From = FPlatformTime::Seconds();
+	if (IsInGameThread())
+	{
+		Waits(Run);
+	}
+	if (!IsDone(Run))
+	{
+		return false;
+	}
 	Left = FSomaFluidGpuLeft();
 	Left.SentIn = Run.SentIn;
 	Left.AskedAt = Run.AskedAt;
@@ -2155,8 +2194,8 @@ bool FSomaFluidGpu::Take(FSomaFluidGpuRun& Run, FSomaFluidGpuLeft& Left)
 	Left.SentAt = Run.SentAt;
 	Left.ThereAt = Run.ThereAt > 0.0 ? Run.ThereAt.load() : FPlatformTime::Seconds();
 	Left.ClearAt = Run.ClearAt > 0.0 ? Run.ClearAt.load() : Left.ThereAt;
-	Left.WantedAt = From;
-	Left.WaitedFor = FPlatformTime::Seconds() - From;
+	Left.WantedAt = Run.WantedAt > 0.0 ? Run.WantedAt : From;
+	Left.WaitedFor = Run.WaitedFor;
 	const int32 Count = Run.Liquid.At.Num(), Steps = Run.Frame.Steps;
 	const int32 InSlices = FMath::DivideAndRoundUp(Count, 32) * 32 * FSomaFluidGpuLiquid::MostNear;
 	int32 MostRounds = 0, MostPress = 0;

@@ -88,7 +88,14 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Soma")
 	bool bLies = false;
 
-	/** Experimental. So far its edge wanders in from HalfSize (cm), and thins out to nothing there: outside it is dry floor. 0: the straight edge of a pool with walls round it. */
+	/**
+	 * Experimental. A film (bLies) takes in the loose liquid that comes down on it, as a pool does: a drop is gone as it touches the film, which rings there. Off, as it comes: the drops stay and lie on it. That shows them as pale lumps on a film of a dark liquid, where
+	 * many come down in one place.
+	 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Soma", meta = (EditCondition = "bLies"))
+	bool bTakesIn = false;
+
+	/** Experimental. So far its edge wanders in from HalfSize (cm), or from the edge of its circle or shape (bRound, SetShape), and thins out to nothing there: outside it is dry floor. 0: the straight edge of a pool with walls round it. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Soma", meta = (ClampMin = "0", ClampMax = "200"))
 	float EdgeWanders = 0.f;
 
@@ -290,10 +297,23 @@ public:
 	void Disturb(FVector At, float Height, float Radius);
 
 	/**
+	 * Experimental. A place in the world draws the liquid to itself, as the moon draws a tide: the surface rises into a low dome on that side of the pool, by up to Height (cm, 30 at the most) at its top and Across (cm) wide, and sinks
+	 * everywhere else by what that takes. The dome lies within the edge, so nothing runs over. It follows the place as that moves. Waves run on it as before, so the liquid takes its own time for each change:
+	 * raise Height slowly for a creep. Said once it holds until it is said otherwise; Height 0 lets the surface go level again. Ice isn't drawn anywhere.
+	 */
+	UFUNCTION(BlueprintCallable, Category = "Soma")
+	void DrawTo(FVector Toward, float Height, float Across = 110.f);
+	/** How high that dome is asked to be (cm; 0: the liquid is drawn nowhere). */
+	UFUNCTION(BlueprintPure, Category = "Soma")
+	float GetDrawnTo() const { return DrawnHeight; }
+
+	/**
 	 * A drop of loose liquid falls into it there, so fast (cm/s): it pushes the surface down a little, the further the faster it comes. Where the liquid is too thick to flow back as fast as a stream of drops comes down
 	 * on it (glue, or water that is about to freeze), those lie down on what is there already: the thicker it is, the less deep they dig. In water the pit under a stream is 15 cm deep at the most.
 	 */
 	void FallsIn(FVector At, float Fast);
+	/** Whether loose liquid is in the pool: under its surface, or, with bTakesIn, a drop with a radius of Wide (cm) that touches the film. */
+	bool HasTaken(const FVector& At, double Wide) const;
 
 	/**
 	 * Something goes through its surface that it doesn't find by itself, such as a creature that is no pawn: a rod with round ends, from A to B, so wide from its middle, which goes up at so much (cm/s;
@@ -471,6 +491,14 @@ protected:
 	/** How far within the pool each of those points is, cm; below 0: beside it. None at all: every one of them is pool, which is as square as they are. */
 	TArray<float> Within;
 	float Swell = 0.f;
+	/** (DrawTo) What draws its liquid, how high and how wide; the place of its own where the top of that is by now; and how high each point would rest for it. */
+	FVector DrawnToward = FVector::ZeroVector;
+	float DrawnHeight = 0.f;
+	float DrawnAcross = 110.f;
+	TOptional<FVector2D> DrawnAt;
+	TArray<float> Leans;
+	/** Works that out for this frame. False: nothing draws it, and it rests level. */
+	bool LeansNow(double Dt);
 	double CostMs = 0.0;
 	/** For soma.LiquidTrace: what each part of the work took since it was last said, over how many frames. */
 	double PartMs[5] = { 0.0, 0.0, 0.0, 0.0, 0.0 };

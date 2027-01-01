@@ -326,7 +326,7 @@ bool USomaLiquidComponent::Prepare()
 	Swell = 0.f;
 	DrawEdge();
 	DropIce();
-	bStill = true;
+	bStill = DrawnHeight <= 0.f;
 	bDrawnStill = false;
 	bSettled = false;
 	if (Surface && bSurfaceMade)
@@ -352,9 +352,12 @@ void USomaLiquidComponent::DrawEdge()
 	{
 		return;
 	}
-	// A rectangle with round corners, its edge drawn in by more here and less there. Over the last bit of the way to its edge it thins out, and goes on down
+	// A rectangle with round corners, or the pool's own shape (bRound, SetShape), its edge drawn in by more here and less there. Over the last bit of the way to its edge it thins out, and goes on down
 	// into the floor: so what is seen of it ends where the two meet, with a rounded lip, and not in the steps of its points.
+	const bool bShaped = Within.Num() == NumX * NumY;
 	const double Round = FMath::Min3(0.5 * HalfX, 0.5 * HalfY, 45.0), Runs = FMath::Max(2.5 * FMath::Max(StepX, StepY), 8.0), Under = double(Depth) + 2.5;
+	// (so far from one bay to the next. A small round puddle has them closer together: its whole outline would lie within one of them, and be a plain circle.)
+	const double Bays = bShaped ? FMath::Clamp(1.6 * FMath::Min(HalfX, HalfY), 10.0, 85.0) : 85.0;
 	Edge.SetNumUninitialized(NumX * NumY);
 	for (int32 J = 0; J < NumY; ++J)
 	{
@@ -362,8 +365,8 @@ void USomaLiquidComponent::DrawEdge()
 		{
 			const double U = -HalfX + double(I) * StepX, V = -HalfY + double(J) * StepY;
 			const double Qx = FMath::Abs(U) - HalfX + Round, Qy = FMath::Abs(V) - HalfY + Round;
-			const double Inside = Round - FVector2D(FMath::Max(Qx, 0.0), FMath::Max(Qy, 0.0)).Size() - FMath::Min(FMath::Max(Qx, Qy), 0.0);
-			const FVector2D At(U / 85.0 + 19.7 * double(EdgeShape % 997), V / 85.0 - 7.3 * double(EdgeShape % 997));
+			const double Inside = bShaped ? double(Within[J * NumX + I]) : Round - FVector2D(FMath::Max(Qx, 0.0), FMath::Max(Qy, 0.0)).Size() - FMath::Min(FMath::Max(Qx, Qy), 0.0);
+			const FVector2D At(U / Bays + 19.7 * double(EdgeShape % 997), V / Bays - 7.3 * double(EdgeShape % 997));
 			const double Drawn = FMath::Clamp(0.5 + 0.55 * double(FMath::PerlinNoise2D(At)) + 0.2 * double(FMath::PerlinNoise2D(At * 2.7 + FVector2D(5.3, 8.9))), 0.0, 1.0);
 			Edge[J * NumX + I] = float(-Under * (1.0 - FMath::SmoothStep(0.0, Runs, Inside - double(EdgeWanders) * Drawn)));
 		}
@@ -540,6 +543,11 @@ bool USomaLiquidComponent::IsUnder(FVector At) const
 	return bReady && Locate(At, U, V) && At.Z < Middle.Z + HeightAt(U, V) && At.Z > LowestIn() && !IsOnIce(U, V, At.Z);
 }
 
+bool USomaLiquidComponent::HasTaken(const FVector& At, double Wide) const
+{
+	return IsUnder(At) || (bLies && bTakesIn && IsUnder(At - FVector(0.0, 0.0, Wide)));
+}
+
 bool USomaLiquidComponent::MayHold(const FBox& Box) const
 {
 	const FVector From = Box.GetCenter() - Middle, Half = Box.GetExtent();
@@ -605,7 +613,8 @@ void USomaLiquidComponent::FallsIn(FVector At, float Fast)
 			}
 		}
 	}
-	const float Deepest = 1.f + 14.f * (1.f - FMath::Clamp(ThickAt(U, V), 0.f, 1.f));
+	// (And a film gives way as deep as it lies: then the floor is bare there.)
+	const float Deepest = bLies ? FMath::Max(Depth, 0.5f) : 1.f + 14.f * (1.f - FMath::Clamp(ThickAt(U, V), 0.f, 1.f));
 	const float Digs = FMath::Clamp(0.04f + 0.0006f * FMath::Abs(Fast), 0.04f, 0.3f) * FMath::Clamp(1.f + Lowest / Deepest, 0.f, 1.f);
 	Disturb(At, -Digs, 3.f);
 }
@@ -744,6 +753,78 @@ void USomaLiquidComponent::Stir()
 	bStill = false;
 }
 
+void USomaLiquidComponent::DrawTo(FVector Toward, float Height, float Across)
+{
+	DrawnToward = Toward;
+	DrawnHeight = FMath::Clamp(Height, 0.f, 30.f);
+	DrawnAcross = FMath::Max(Across, 10.f);
+	bStill &= DrawnHeight <= 0.f && Leans.Num() == 0;
+}
+
+bool USomaLiquidComponent::LeansNow(double Dt)
+{
+	if (DrawnHeight <= 0.f || Ice)
+	{
+		Leans.Reset();
+		DrawnAt.Reset();
+		return false;
+	}
+	constexpr double RisesWithin = 26.0, ComesOver = 0.5;
+	const int32 Num = NumX * NumY;
+	const bool bShaped = Within.Num() == Num;
+	const auto Inside = [&](int32 I, int32 J)
+	{
+		return bShaped ? double(Within[J * NumX + I]) : FMath::Min(HalfX - FMath::Abs(double(I) * StepX - HalfX), HalfY - FMath::Abs(double(J) * StepY - HalfY));
+	};
+	// The top of the dome: the place nearest to what draws it that is far enough within the edge for the dome to end there, or, in a narrow pool, as far as it gets.
+	const FVector Off = DrawnToward - Middle;
+	const FVector2D To(FVector::DotProduct(Off, AxisX), FVector::DotProduct(Off, AxisY));
+	const double Inset = FMath::Min(0.5 * double(DrawnAcross), 0.45 * FMath::Min(HalfX, HalfY));
+	FVector2D Top = FVector2D::ZeroVector;
+	double Least = MAX_dbl;
+	for (int32 J = 0; J < NumY; ++J)
+	{
+		for (int32 I = 0; I < NumX; ++I)
+		{
+			const double Far = Inside(I, J);
+			if (Far <= 0.0)
+			{
+				continue;
+			}
+			const FVector2D At(double(I) * StepX - HalfX, double(J) * StepY - HalfY);
+			const double Is = FVector2D::Distance(At, To) + 4.0 * FMath::Max(Inset - Far, 0.0);
+			if (Is < Least)
+			{
+				Least = Is;
+				Top = At;
+			}
+		}
+	}
+	// (it goes there over a moment: from one point to the next, or from one arm of a bent pool to the other, it doesn't jump)
+	DrawnAt = DrawnAt.IsSet() ? *DrawnAt + (Top - *DrawnAt) * (1.0 - FMath::Exp(-Dt / ComesOver)) : Top;
+	Leans.SetNumUninitialized(Num);
+	const double Over = 1.0 / (2.0 * FMath::Square(0.4 * double(DrawnAcross)));
+	double Sum = 0.0;
+	int32 Pools = 0;
+	for (int32 J = 0; J < NumY; ++J)
+	{
+		for (int32 I = 0; I < NumX; ++I)
+		{
+			const double Far = Inside(I, J), Off2 = FVector2D::DistSquared(FVector2D(double(I) * StepX - HalfX, double(J) * StepY - HalfY), *DrawnAt);
+			const double Is = double(DrawnHeight) * FMath::Exp(-Off2 * Over) * FMath::SmoothStep(0.0, FMath::Min(RisesWithin, Inset), Far);
+			Leans[J * NumX + I] = float(Is);
+			Sum += Far > 0.0 || !bShaped ? Is : 0.0;
+			Pools += Far > 0.0 || !bShaped ? 1 : 0;
+		}
+	}
+	const float Mean = float(Sum / double(FMath::Max(Pools, 1)));
+	for (float& Each : Leans)
+	{
+		Each -= Mean;
+	}
+	return true;
+}
+
 float USomaLiquidComponent::GetWaveSpeed(float Deep, float Long)
 {
 	const double Is = UE_DOUBLE_TWO_PI / FMath::Max(double(Long), 1.0);
@@ -777,6 +858,12 @@ void USomaLiquidComponent::Wave(double Dt)
 		return;
 	}
 	const int32 Num = NumX * NumY;
+	// (Drawn somewhere, it rests higher there and lower elsewhere, and its waves are what it is off that: so all of what follows goes by High less Leans, and gets it back at the end.)
+	const bool bLeans = LeansNow(Dt);
+	for (int32 i = 0; bLeans && i < Num; ++i)
+	{
+		High[i] -= Leans[i];
+	}
 	const double Speed = double(GetWaveSpeedNow());
 	// (in steps short enough for waves of that speed on points this far apart)
 	const double Tight = Speed * FMath::Sqrt(1.0 / (StepX * StepX) + 1.0 / (StepY * StepY));
@@ -881,7 +968,7 @@ void USomaLiquidComponent::Wave(double Dt)
 		Fastest = FMath::Max(Fastest, FMath::Abs(Rising[i]));
 	}
 	Swell = Most;
-	if (Most < 0.004f && Fastest < 0.03f)
+	if (Most < 0.004f && Fastest < 0.03f && !bLeans)
 	{
 		FMemory::Memzero(High.GetData(), Num * sizeof(float));
 		FMemory::Memzero(Rising.GetData(), Num * sizeof(float));
@@ -916,6 +1003,11 @@ void USomaLiquidComponent::Wave(double Dt)
 				Here = Count > 0 ? Near / float(Count) : 0.f;
 			}
 		}
+	}
+	for (int32 i = 0; bLeans && i < Num; ++i)
+	{
+		High[i] += Leans[i];
+		Swell = FMath::Max(Swell, FMath::Abs(High[i]));
 	}
 }
 

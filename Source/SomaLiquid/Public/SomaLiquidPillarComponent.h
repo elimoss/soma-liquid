@@ -221,6 +221,17 @@ public:
 	UFUNCTION(BlueprintPure, Category = "Soma")
 	float GetFilled() const;
 
+	/**
+	 * (experimental) Nothing keeps the liquid together any more: the column falls straight down, turns at the floor into a sheet that runs out from it with a round edge and throws drops up, and is gone some three seconds after the last of it has come down. GetFilled is 0 then, and OnFilled is
+	 * called. Fill lets it stand again. For a column whose axis is about upright.
+	 *
+	 * Out: how far the sheet gets from the column's side at the most (cm). Less for thick liquids. It stops at walls and runs down over the edges of the floor (both looked for once, as it begins, among all that is static). MostDrops: so many drops of DropSize at the most, if bThrowsDrops.
+	 */
+	UFUNCTION(BlueprintCallable, Category = "Soma")
+	void Collapse(float Out = 300.f, int32 MostDrops = 1200);
+	UFUNCTION(BlueprintPure, Category = "Soma")
+	bool IsCollapsing() const;
+
 	/** An arm of the liquid stretches out from the axis to a place (the world), as thick as RootRadius at the axis and as TipRadius at its end (cm). Call it again as often as the place moves. The liquid goes there at up to 9 m/s. EndReach: it falls back.
 	 * Froth: so much of the foam that this makes on the way out and back (0: the side bulges and stays clear). */
 	UFUNCTION(BlueprintCallable, Category = "Soma")
@@ -317,7 +328,7 @@ public:
 	UPROPERTY(BlueprintAssignable, Category = "Soma")
 	FSomaPillarTouched OnTouched;
 
-	/** It is as full as Fill has said. */
+	/** It is as full as Fill has said, or has run out over the floor (Collapse). */
 	UPROPERTY(BlueprintAssignable, Category = "Soma")
 	FSomaPillarChanged OnFilled;
 
@@ -375,6 +386,12 @@ private:
 	void TellsParts(bool bPlace);
 	void Dresses(UMaterialInstanceDynamic& Part) const;
 	void SetsLights();
+	/** One frame of its fall (Collapse). True: that was the last of it. */
+	bool FallsOn(double Dt);
+	void ThrowsFalling(double Dt);
+	/** Looks for walls and edges round it on which its sheet will stop or run down. */
+	void FindsFloor();
+	void StopsFalling();
 	/** What a camera sees that is so far from the column (cm; 0: inside, less: nobody looks). */
 	void SeesWithin(double From);
 	void RemovesParts();

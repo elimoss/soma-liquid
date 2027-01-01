@@ -191,7 +191,7 @@ static void SomaFluidSolidsForChip(const FSomaFluidSolids& Solids, FSomaFluidGpu
 	}
 }
 
-void FSomaFluidSolver::PacksForChip(const FSomaFluidSolids& Solids)
+double FSomaFluidSolver::PacksForChip(const FSomaFluidSolids& Solids)
 {
 	const double Began = FPlatformTime::Seconds();
 	if (!ChipSolids.IsValid())
@@ -200,7 +200,7 @@ void FSomaFluidSolver::PacksForChip(const FSomaFluidSolids& Solids)
 	}
 	SomaFluidSolidsForChip(Solids, *ChipSolids);
 	ChipSolidsMade = Solids.Made;
-	ChipSpent[0] += FPlatformTime::Seconds() - Began;
+	return FPlatformTime::Seconds() - Began;
 }
 
 bool FSomaFluidSolver::ShapesOnChipAgain()
@@ -473,6 +473,24 @@ bool FSomaFluidSolver::SendsToChip(float Dt, int32 Steps, const FSomaFluidSolids
 		return false;
 	}
 	return true;
+}
+
+bool FSomaFluidSolver::IsSentToChip() const
+{
+	return ChipRun.IsValid() && FSomaFluidGpu::IsSent(*ChipRun);
+}
+
+bool FSomaFluidSolver::IsDoneOnChip() const
+{
+	return ChipRun.IsValid() && FSomaFluidGpu::IsDone(*ChipRun);
+}
+
+void FSomaFluidSolver::WaitsForChip() const
+{
+	if (ChipRun.IsValid())
+	{
+		FSomaFluidGpu::Waits(*ChipRun);
+	}
 }
 
 bool FSomaFluidSolver::TakesFromChip()

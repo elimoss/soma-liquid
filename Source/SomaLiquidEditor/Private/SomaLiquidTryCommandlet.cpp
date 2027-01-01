@@ -42,6 +42,8 @@
 #include "UObject/Package.h"
 #include "UObject/UObjectIterator.h"
 
+#include <limits>
+
 namespace SomaLiquidTry
 {
 	/** How far the particles of a liquid lie from a place on the whole, across the floor, and how many of them lie on it (less than so high). */
@@ -697,6 +699,45 @@ namespace SomaLiquidTry
 			Film->DestroyComponent();
 		}
 		Floor->Destroy();
+	}
+
+	/** Drops that no liquid can have, each put to a little water that lies on a floor: none of them is taken in, and the water goes on as before. */
+	void Wild(FSomaLiquidStage& On)
+	{
+		FSomaLiquidStage In(TEXT("SomaLiquidWild"));
+		In.Block(FVector(0.0, 0.0, -25.0), FVector(3000.0, 3000.0, 50.0));
+		USomaFluidComponent* Loose = USomaFluidComponent::Of(In.World);
+		const int32 Water = Loose ? Loose->AddLiquidOf(USomaLiquids::Preset(ESomaLiquidPreset::Water)) : INDEX_NONE;
+		if (Water == INDEX_NONE)
+		{
+			On.Finds(false, TEXT("there is no loose liquid to put wild drops to"));
+			return;
+		}
+		Loose->Pour(Water, FVector(0.0, 0.0, 30.0), FVector::ZeroVector, 100.f);
+		In.Go(0.5);
+		const int32 Had = Loose->GetNumParticles();
+		const double None = std::numeric_limits<double>::quiet_NaN(), Endless = std::numeric_limits<double>::infinity();
+		const struct
+		{
+			const TCHAR* What;
+			FVector At, Goes;
+		} Each[] =
+		{
+			{ TEXT("a place that is no number"), FVector(None, 0.0, 50.0), FVector::ZeroVector },
+			{ TEXT("a place without an end"), FVector(0.0, Endless, 50.0), FVector::ZeroVector },
+			{ TEXT("a place ten million kilometres off"), FVector(1.e12, 0.0, 50.0), FVector::ZeroVector },
+			{ TEXT("a speed that is no number"), FVector(0.0, 0.0, 50.0), FVector(0.0, None, 0.0) },
+			{ TEXT("a speed without an end"), FVector(0.0, 0.0, 50.0), FVector(0.0, 0.0, Endless) },
+			{ TEXT("a speed of ten million kilometres a second"), FVector(0.0, 0.0, 50.0), FVector(1.e12, 1.e12, 1.e12) },
+		};
+		for (const auto& One : Each)
+		{
+			const double Began = FPlatformTime::Seconds();
+			const bool bTaken = Loose->AddParticle(Water, One.At, One.Goes);
+			In.Go(0.5);
+			const double Took = FPlatformTime::Seconds() - Began;
+			On.Finds(!bTaken && Loose->GetNumParticles() == Had && Took < 5.0, FString::Printf(TEXT("a drop with %s is %s: %d particles before it, and %d half a second after (which took %.2f s)"), One.What, bTaken ? TEXT("taken in") : TEXT("not taken in"), Had, Loose->GetNumParticles(), Took));
+		}
 	}
 
 	/** How fast waves go over pools whose speed nobody has set: as real ones do in water so deep. And a thick liquid, in which none run, closes a dent slowly, but closes it. */
@@ -1362,15 +1403,16 @@ int32 USomaLiquidTryCommandlet::Main(const FString& Params)
 	FSomaLiquidStage::Sets(Params);
 	// (If another plugin of the project puts a class of its own in the place of this one's, that is tried: all of this is to be true of it too.)
 	FSomaLiquidStage On(TEXT("SomaLiquidTryWorld"));
-	if (FString Only; FParse::Value(*Params, TEXT("Only="), Only) && (Only == TEXT("Cold") || Only == TEXT("Splashes") || Only == TEXT("Pulls") || Only == TEXT("Materials") || Only == TEXT("Creases") || Only == TEXT("Films") || Only == TEXT("Waves")))
+	if (FString Only; FParse::Value(*Params, TEXT("Only="), Only) && (Only == TEXT("Cold") || Only == TEXT("Splashes") || Only == TEXT("Pulls") || Only == TEXT("Materials") || Only == TEXT("Creases") || Only == TEXT("Films") || Only == TEXT("Waves") || Only == TEXT("Wild")))
 	{
-		Only == TEXT("Cold") ? Freezes(On) : Only == TEXT("Pulls") ? Pulls(On) : Only == TEXT("Materials") ? Materials(On) : Only == TEXT("Creases") ? Creases(On) : Only == TEXT("Films") ? Films(On) : Only == TEXT("Waves") ? Waves(On) : Splashes(On);
+		Only == TEXT("Cold") ? Freezes(On) : Only == TEXT("Pulls") ? Pulls(On) : Only == TEXT("Materials") ? Materials(On) : Only == TEXT("Creases") ? Creases(On) : Only == TEXT("Films") ? Films(On) : Only == TEXT("Waves") ? Waves(On) : Only == TEXT("Wild") ? Wild(On) : Splashes(On);
 		return On.Ends(TEXT("LiquidTry"));
 	}
 
 	Materials(On);
 	Films(On);
 	Waves(On);
+	Wild(On);
 
 	// A litre of water and one of honey, poured on a floor.
 	On.Block(FVector(0.0, 0.0, -25.0), FVector(3000.0, 3000.0, 50.0));

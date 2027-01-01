@@ -14,11 +14,13 @@
 #include "SomaFluidPull.h"
 #include "SomaLiquidAsset.h"
 #include "SomaLiquidColumnDrops.h"
+#include "SomaLiquidComponent.h"
 #include "SomaLiquidLog.h"
 #include "SomaLiquidMaterials.h"
 #include "SomaLiquidOutlineComponent.h"
 #include "SomaLiquidPipelines.h"
 #include "SomaPlainMeshComponent.h"
+#include "UObject/UObjectIterator.h"
 
 static TAutoConsoleVariable<int32> CVarSomaColumnTrace(TEXT("soma.ColumnTrace"), 0,
 	TEXT("1: every liquid column writes to the log once a second how long it is, how many places along it are simulated, how many corners its mesh has, and what it takes of the game thread's time in a frame (ms, a mean over some 20 frames in which it ticked)."));
@@ -38,6 +40,8 @@ namespace
 	constexpr double SomaColumnRunsOnOver = 5.0, SomaColumnRunsOnAllAt = 10.0;
 	/** Fourier modes of the cross-section, from the ellipse up. */
 	constexpr int32 SomaColumnCorners = 4;
+	/** A column that falls finds the ground no further down than this; and what is under one place of it is under all others that lie so near beside that (cm). */
+	constexpr double SomaColumnFallsAtMost = 5000.0, SomaColumnSameGround = 5.0;
 
 	/** Leaves out the points of a line that lie within Off of the line through the others (Douglas and Peucker). */
 	void SomaColumnThins(TConstArrayView<FVector> Line, int32 From, int32 To, double Off, TArray<int32>& Out)
@@ -148,6 +152,8 @@ struct FSomaColumnState
 	double DrawsAgain = 0.0;
 	bool bWasWhole = false;
 	bool bStarted = false;
+	/** What leaves it leaves it as it falls (FallDown), until it is filled again. */
+	bool bFell = false;
 };
 
 USomaLiquidColumnComponent::USomaLiquidColumnComponent()
@@ -367,6 +373,17 @@ void USomaLiquidColumnComponent::LaysOut()
 		}
 	}
 	const bool bMoved = bLaid && !Stands.Equals(Its.Stood, 1.e-5);
+	if (Its.Sheet.IsFalling())
+	{
+		// (it is on no path any more. Another one counts once this has come down)
+		if (bMoved)
+		{
+			Its.Sheet.Follows(FSomaColumnPath(Its.Sheet.GetPath()), Its.Stood.GetRelativeTransform(Stands));
+			Its.Stood = Stands;
+		}
+		Its.bRelay = true;
+		return;
+	}
 	if (bSame && !bMoved)
 	{
 		return;
@@ -565,10 +582,146 @@ void USomaLiquidColumnComponent::LetGo(FVector From, float Pace)
 	OnLetsGo.Broadcast(this);
 }
 
+void USomaLiquidColumnComponent::FindsEnds(const AActor* Past, TArray<float>& Out) const
+{
+	const FSomaColumnSheet& Sheet = State->Sheet;
+	const UWorld* const World = GetWorld();
+	const FTransform In = Own();
+	const int32 N = Sheet.Num();
+	Out.Init(float(SomaColumnFallsAtMost), N);
+	if (!World)
+	{
+		return;
+	}
+	TArray<FVector> At;
+	TArray<int32> FromTop;
+	FBox Round(ForceInit);
+	for (int32 n = 0; n < N; ++n)
+	{
+		At.Add(In.TransformPosition(Sheet.MiddleAt(n)));
+		FromTop.Add(n);
+		Round += At[n];
+	}
+	FromTop.Sort([&At](int32 A, int32 B) { return At[A].Z > At[B].Z; });
+	TArray<const USomaLiquidComponent*> Pools;
+	for (TObjectIterator<USomaLiquidComponent> It; It; ++It)
+	{
+		if (It->GetWorld() == World && It->IsRegistered() && It->Bounds.GetBox().ExpandBy(10.0).IntersectXY(Round))
+		{
+			Pools.Add(*It);
+		}
+	}
+	FCollisionObjectQueryParams Solid(ECC_WorldStatic);
+	Solid.AddObjectTypesToQuery(ECC_WorldDynamic);
+	FCollisionQueryParams How(SCENE_QUERY_STAT(SomaColumnFalls), false);
+	How.AddIgnoredActor(Past);
+	// (from the highest place down: what is under one is under all that lie under it as well, up to there)
+	struct FUnder
+	{
+		FVector At;
+		double Ground;
+	};
+	TArray<FUnder> Known;
+	for (const int32 n : FromTop)
+	{
+		const FUnder* const Has = Known.FindByPredicate([&](const FUnder& Each) { return FVector::DistSquaredXY(Each.At, At[n]) < FMath::Square(SomaColumnSameGround) && At[n].Z > Each.Ground; });
+		double Ground = Has ? Has->Ground : At[n].Z - SomaColumnFallsAtMost;
+		if (!Has)
+		{
+			// (what counts is what the loose drops of it would lie on: no trigger)
+			TArray<FHitResult> Hits;
+			World->LineTraceMultiByObjectType(Hits, At[n], FVector(At[n].X, At[n].Y, Ground), Solid, How);
+			const FHitResult* const Hit = Hits.FindByPredicate([](const FHitResult& Each)
+			{
+				const UPrimitiveComponent* const Is = Each.GetComponent();
+				return Is && Is->GetCollisionResponseToChannel(ECC_PhysicsBody) == ECR_Block && !Is->ComponentHasTag(USomaFluidComponent::PoursThroughTag);
+			});
+			if (Hit && Hit->bStartPenetrating)
+			{
+				Out[n] = -1.f;
+				continue;
+			}
+			Ground = Hit ? Hit->ImpactPoint.Z : Ground;
+			for (const USomaLiquidComponent* const Pool : Pools)
+			{
+				if (const double Level = Pool->IsOver(At[n]) ? double(Pool->GetSurfaceHeight(At[n])) : Ground; Level > Ground && Level < At[n].Z)
+				{
+					Ground = Level;
+				}
+			}
+			Known.Add({ At[n], Ground });
+		}
+		Out[n] = float(At[n].Z - Ground);
+	}
+}
+
+void USomaLiquidColumnComponent::FallDown(const AActor* Past)
+{
+	LetsFall(FVector::ZeroVector, 0.0, Past);
+}
+
+void USomaLiquidColumnComponent::FallDownFrom(FVector From, float Pace, const AActor* Past)
+{
+	LetsFall(From, FMath::Max(double(Pace > 0.f ? Pace : LetsGoAt), 50.0), Past);
+}
+
+void USomaLiquidColumnComponent::LetsFall(const FVector& From, double Pace, const AActor* Past)
+{
+	FSomaColumnState& Its = *State;
+	const FVector Weight(0.0, 0.0, GetWorld() ? double(GetWorld()->GetGravityZ()) : 0.0);
+	if (Weight.Z > -10.0)
+	{
+		// (nothing takes it down there)
+		LetGo(Pace > 0.0 ? From : GetComponentLocation(), float(Pace));
+		return;
+	}
+	LaysOut();
+	if (!Its.Sheet.IsLaid() || !Its.Sheet.IsKept())
+	{
+		return;
+	}
+	Resolves();
+	TArray<float> Ends;
+	FindsEnds(Past, Ends);
+	float Furthest = 0.f;
+	for (const float Each : Ends)
+	{
+		Furthest = FMath::Max(Furthest, Each);
+	}
+	const FTransform In = Own();
+	// (a thick liquid is drawn into threads, and hardly tears)
+	double Along = 0.0;
+	Pace > 0.0 ? void(Its.Sheet.GetPath().Nearest(In.InverseTransformPosition(From), Along)) : void();
+	Its.Sheet.FallsDown(In.InverseTransformVectorNoScale(Weight), MoveTemp(Ends), 0.35 + 0.65 * double(SomaColumnLively(Told.Behaviour)), Its.How, Along, Pace);
+	// Somebody may stand anywhere under it
+	const FVector Down = In.InverseTransformVectorNoScale(FVector(0.0, 0.0, -double(Furthest)));
+	Its.Round += Its.Round.ShiftBy(Down);
+	for (FSomaColumnBodies::FBoxed& Each : Its.Boxes)
+	{
+		FBox All = FBox(-Each.Half, Each.Half).TransformBy(Each.In);
+		All += All.ShiftBy(Down);
+		Each.In = FTransform(All.GetCenter());
+		Each.Half = All.GetExtent();
+	}
+	Its.LooksAgain = 0.0;
+	Its.bRelay = Its.bFell = true;
+	SetsPull();
+	Wakes();
+	OnLetsGo.Broadcast(this);
+}
+
+bool USomaLiquidColumnComponent::IsFalling() const
+{
+	return State->Sheet.IsFalling();
+}
+
 void USomaLiquidColumnComponent::Fill(bool bAtOnce)
 {
 	LaysOut();
 	State->Sheet.Comes(double(FillsAt), bAtOnce, bFillsFromBoth);
+	// (what was falling goes by the path again, wherever that is now)
+	State->bFell = false;
+	LaysOut();
 	// (Filled at once, the sheet is at rest, and TickComponent draws nothing that rests. But the mesh may still show the column half gone.)
 	State->bTurned |= bAtOnce;
 	SetsPull();
@@ -582,6 +735,10 @@ void USomaLiquidColumnComponent::Empty()
 	if (!Its.Sheet.IsLaid())
 	{
 		return;
+	}
+	if (Its.Sheet.IsFalling())
+	{
+		Its.Sheet.Vanishes();
 	}
 	Its.Sheet.LetsGo(0.0, 0.0);
 	Its.Sheet.Steps(0.001, {}, Its.How, [&Its] { return double(Its.Chance.FRand()); });
@@ -855,6 +1012,9 @@ void USomaLiquidColumnComponent::Throws(double From, double Dt)
 	// (all of a column that lets go is there once: only what is struck out of it is to look like more than it is)
 	const double Times = Its.Sheet.IsKept() ? double(Splashes) : FMath::Clamp(double(Falls), 0.0, 1.0);
 	const int32 Before = Its.Threw;
+	// (where a column strikes something as it falls there are many at once: they hold together in strands, or they would be a cloud of dust)
+	Its.Maker.Falls = Its.bFell ? 980.0 : 0.0;
+	Its.Maker.Seconds = Dt;
 	Its.Maker.Makes(Leaves, double(DropSize), Times, Its.Clock, [&Its] { return double(Its.Chance.FRand()); }, [&](const FVector& At, const FVector& Goes, double When)
 	{
 		// (it leaves so long after the frame's beginning, and the drops' own steps let it go then)
@@ -1043,7 +1203,7 @@ void USomaLiquidColumnComponent::TickComponent(float DeltaTime, ELevelTick TickT
 	Its.Clock += double(DeltaTime);
 	Its.Sheet.Begins(double(DeltaTime));
 	bool bNear = false;
-	const bool bTouches = bParts && Its.Sheet.IsKept();
+	const bool bTouches = bParts && (Its.Sheet.IsKept() || Its.Sheet.IsFalling());
 	if (bParts && Its.Clock >= Its.LooksAgain)
 	{
 		Its.LooksAgain = Its.Clock + SomaColumnLooksIn;

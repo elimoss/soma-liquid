@@ -297,6 +297,11 @@ struct FSomaFluidSkin : FSomaOwnMesh
 	/** Where all of its vertices were in a pose, in the solver's space. False (and none) if they were not asked for then. */
 	SOMALIQUID_API bool Vertices(const FSomaFluidPose& In, TArray<FVector3f>& Out, const TArray<int32>* Which = nullptr) const;
 	/**
+	 * The same of all of them, worked out by a task while the game's thread goes on: it takes along what they are worked out from. Not valid: that can't be told, or nobody says how
+	 * long what they are worked out from is there (FSomaFluidSkinRest::Keeps), or this skin is posed here.
+	 */
+	UE::Tasks::TTask<TArray<FVector3f>> VerticesBeside(const FSomaFluidPose& In) const;
+	/**
 	 * Marks in one of its poses which of its vertices are wanted there and are not there yet, by the runs that it has picked. False: there are none, or there
 	 * is no telling where they were. And works out those of them that are among the vertices from First up to End. On any thread.
 	 */

@@ -309,6 +309,59 @@ void ASomaLiquidLab::Column()
 	Lasts = 8.0;
 }
 
+void ASomaLiquidLab::Falls()
+{
+	// Columns whose gravity ends. Three thin ones, wound round each other in an arch from one foot to the other over a ball, fall from their first foot on (FallDownFrom), and a thick one between floor and beam falls all at once (FallDown). They break up
+	// on the way, and splash where they come down.
+	Dims(0.25f, 0.3f);
+	const FVector Foot(0.0, -80.0, 0.0), Other(0.0, 82.0, 0.0);
+	Put(SomaLiquidLab::Pipe, Foot + FVector(0.0, 0.0, 30.0), FVector(26.0, 26.0, 60.0), SomaLiquidLab::Clay);
+	Put(SomaLiquidLab::Ball, FVector(0.0, 40.0, 26.0), FVector(52.0), SomaLiquidLab::Sand);
+	Put(SomaLiquidLab::Block, FVector(40.0, 135.0, 222.0), FVector(30.0, 60.0, 14.0), SomaLiquidLab::Clay);
+	const auto Lays = [this](const TArray<FVector>& Through, float Thick, float ThinAtEnd)
+	{
+		USomaLiquidColumnComponent* const Is = NewObject<USomaLiquidColumnComponent>(Holds);
+		Is->Preset = ESomaLiquidPreset::Custom;
+		Is->Liquid = Of(ESomaLiquidPreset::Oil);
+		Is->Glow = FLinearColor(0.05f, 0.01f, 0.11f);
+		Is->GlowDeep = 8.f;
+		Is->Points = Through;
+		Is->Radius = Thick;
+		for (int32 k = 0; k < Through.Num(); ++k)
+		{
+			Is->Radii.Add(FMath::Lerp(Thick, ThinAtEnd, float(k) / float(Through.Num() - 1)));
+		}
+		Is->Runs = 60.f;
+		Is->DropSize = 2.f;
+		Is->Falls = 0.7f;
+		Is->RegisterComponent();
+		ToFall.Add(Is);
+	};
+	ToFall.Reset();
+	for (int32 Strand = 0; Strand < 3; ++Strand)
+	{
+		TArray<FVector> Through;
+		constexpr int32 Bits = 44;
+		for (int32 k = 0; k <= Bits; ++k)
+		{
+			const double Part = double(k) / double(Bits), Turn = UE_DOUBLE_TWO_PI * (double(Strand) / 3.0 + 3.0 * Part);
+			const FVector Middle(0.0, FMath::Lerp(Foot.Y, Other.Y, Part), 58.0 * (1.0 - Part) + 4.0 * 150.0 * Part * (1.0 - Part) - 3.0 * Part);
+			Through.Add(Middle + FVector(FMath::Cos(Turn), 0.7 * FMath::Sin(Turn), 0.7 * FMath::Sin(Turn)) * 3.6);
+		}
+		Lays(Through, 2.4f, 1.3f);
+	}
+	Lays({ FVector(40.0, 135.0, -3.0), FVector(44.0, 131.0, 70.0), FVector(37.0, 138.0, 145.0), FVector(40.0, 135.0, 219.0) }, 3.4f, 3.4f);
+	At(0.5, [this, Foot]
+	{
+		for (int32 n = 0; n < ToFall.Num(); ++n)
+		{
+			n < 3 ? ToFall[n]->FallDownFrom(Foot + FVector(0.0, 0.0, 58.0), 900.f) : ToFall[n]->FallDown();
+		}
+	});
+	Seen(FVector(-470.0, -60.0, 120.0), FVector(0.0, 20.0, 104.0), 370.0);
+	Lasts = 2.5;
+}
+
 void ASomaLiquidLab::Tube()
 {
 	// Columns whose paths move. A thick tube of water hangs from a beam with its lower end in the open and swings through three skittles: its axis is a pendulum of six masses that is worked out here, and the water is pulled after it.
@@ -997,7 +1050,7 @@ void ASomaLiquidLab::StartPlay()
 	const TPair<const TCHAR*, void (ASomaLiquidLab::*)()> Scenes[] = {
 		{ TEXT("honey"), &ASomaLiquidLab::Honey }, { TEXT("kinds"), &ASomaLiquidLab::Kinds }, { TEXT("splash"), &ASomaLiquidLab::Splash },
 		{ TEXT("ice"), &ASomaLiquidLab::Ice }, { TEXT("melt"), &ASomaLiquidLab::Melt }, { TEXT("upright"), &ASomaLiquidLab::Upright }, { TEXT("title"), &ASomaLiquidLab::Title },
-		{ TEXT("column"), &ASomaLiquidLab::Column }, { TEXT("tube"), &ASomaLiquidLab::Tube }, { TEXT("pillar"), &ASomaLiquidLab::Pillar }, { TEXT("streams"), &ASomaLiquidLab::Streams },
+		{ TEXT("column"), &ASomaLiquidLab::Column }, { TEXT("falls"), &ASomaLiquidLab::Falls }, { TEXT("tube"), &ASomaLiquidLab::Tube }, { TEXT("pillar"), &ASomaLiquidLab::Pillar }, { TEXT("streams"), &ASomaLiquidLab::Streams },
 		{ TEXT("coat"), &ASomaLiquidLab::Coat } };
 	for (const auto& Is : Scenes)
 	{

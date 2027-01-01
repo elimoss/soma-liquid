@@ -67,6 +67,13 @@ namespace
 	 * their rims. As bright all over as the column is deep they were flakes of paper.
 	 */
 	constexpr float SomaPillarDropsGlow = 0.45f, SomaPillarDropsWhite = 0.25f, SomaPillarDropsDeep = 6.f;
+	/** Its fall (Collapse): once all of it is down the sheet flows on more slowly by a factor of e in the first of these times, gets shallower by one in the second, and sinks into the floor from the third to the fourth, by so much (s, and cm). */
+	constexpr double SomaPillarFallStops = 0.3, SomaPillarFallThins = 0.42, SomaPillarFallSinks = 0.9, SomaPillarFallGone = 3.2, SomaPillarFallSunk = 1.6;
+	/** As it begins its side gets so many dents and lumps, at up to so many cm/s, and what draws it to its axis is only this much any more (cm/s2): they grow for as long as it falls. */
+	constexpr int32 SomaPillarFallLumps = 46;
+	constexpr double SomaPillarFallLumpsAt = 75.0, SomaPillarFallPulls = 20.0;
+	/** Walls and edges are looked for in every second direction of its grid, so high over the floor and in such steps outward (cm). A floor that lies lower by more than the last one ends there. */
+	constexpr double SomaPillarFallOver = 14.0, SomaPillarFallStep = 35.0, SomaPillarFallEdge = 11.0;
 
 	double SomaPillarEases(double X)
 	{
@@ -138,6 +145,16 @@ struct FSomaPillarState
 	double Filled = 1.0;
 	double FillsTo = 1.0;
 	double FillsBy = 0.0;
+
+	/** It falls (Collapse): how fast it comes down (cm/s), how long all of it has been down (s; less than 0: not yet), how far its sheet gets at the most (cm), and how many drops it throws for each cm that it comes down, and in all. */
+	bool bFalls = false;
+	double FallsAt = 0.0;
+	double FallsLies = -1.0;
+	double FallsOut = 300.0;
+	double FallsDrops = 0.0;
+	double FallsOwes = 0.0;
+	int32 FallsLeft = 0;
+	FSomaPillarSheet::FSpill Spill;
 
 	/** Its drops: their liquid's number and its pull in the shared component, and until when it stays awake for them. */
 	int32 Kind = INDEX_NONE;
@@ -244,6 +261,7 @@ void USomaLiquidPillarComponent::BeginPlay()
 {
 	Super::BeginPlay();
 	FSomaPillarState& Its = *State;
+	StopsFalling();
 	Its.Filled = Its.FillsTo = bFull ? 1.0 : 0.0;
 	Its.FillsBy = 0.0;
 	Its.Grips.Reset();
@@ -423,7 +441,7 @@ void USomaLiquidPillarComponent::Resolves()
 		Mine->SetScalarParameterValue(TEXT("ColumnRuns"), Bubbles > 0 ? SomaPillarRuns : 0.f);
 		Mine->SetScalarParameterValue(TEXT("ColumnWide"), Radius);
 	}
-	Its.How = FSomaPillarSheet::FHow::Of(Told.Behaviour, double(Pulls), double(Swells));
+	Its.How = FSomaPillarSheet::FHow::Of(Told.Behaviour, Its.bFalls ? SomaPillarFallPulls : double(Pulls), double(Swells));
 	Its.AirHow.Many = Bubbles;
 	Its.AirHow.Size = double(BubbleSize);
 	Its.AirHow.Thick = FMath::Max(double(Told.Behaviour.Viscosity), 0.01);
@@ -470,6 +488,16 @@ void USomaLiquidPillarComponent::Wakes()
 void USomaLiquidPillarComponent::Fill(float Share, float Over)
 {
 	FSomaPillarState& Its = *State;
+	if (Its.bFalls)
+	{
+		if (Share <= 0.f)
+		{
+			// (it is about to be)
+			return;
+		}
+		StopsFalling();
+		Its.Filled = 0.0;
+	}
 	Its.FillsTo = FMath::Clamp(double(Share), 0.0, 1.0);
 	Its.FillsBy = Over > 0.001f ? FMath::Abs(Its.FillsTo - Its.Filled) / double(Over) : 0.0;
 	if (Its.FillsBy <= 0.0)
@@ -483,12 +511,232 @@ void USomaLiquidPillarComponent::Fill(float Share, float Over)
 
 float USomaLiquidPillarComponent::GetFilled() const
 {
-	return float(State->Filled);
+	return float(State->Filled * (State->bFalls ? FMath::Max(1.0 - State->Spill.Down / FMath::Max(double(Height), 1.0), 0.0) : 1.0));
+}
+
+// ---- its fall
+
+void USomaLiquidPillarComponent::Collapse(float Out, int32 MostDrops)
+{
+	FSomaPillarState& Its = *State;
+	LaysOut();
+	if (!Its.Sheet.IsLaid() || Its.Filled <= 0.0 || Its.bFalls)
+	{
+		return;
+	}
+	Its.bFalls = true;
+	Its.FallsAt = Its.FallsOwes = 0.0;
+	Its.FallsLies = -1.0;
+	Its.FillsTo = Its.Filled;
+	Its.FillsBy = 0.0;
+	Its.bArm = false;
+	Its.Grips.Reset();
+	Its.Crowns.Reset();
+	Resolves();
+	const double Lively = double(SomaColumnLively(Told.Behaviour));
+	Its.FallsOut = FMath::Max(double(Out), 1.0) * (0.3 + 0.7 * Lively);
+	Its.FallsLeft = bThrowsDrops ? FMath::RoundToInt32(double(FMath::Max(MostDrops, 0)) * double(FMath::Min(Splashes, 1.f)) * Lively) : 0;
+	Its.FallsDrops = double(Its.FallsLeft) / FMath::Max(double(Height), 1.0);
+	Its.Toward = 0.0;
+	Its.Closer = 1.0;
+	Its.Sheet.Faces(Its.Toward, Its.Closer);
+	// (what held it did so evenly: as it lets go no part of the side goes on as the next does)
+	for (int32 n = 0; n < SomaPillarFallLumps; ++n)
+	{
+		const double Turn = UE_DOUBLE_TWO_PI * double(Its.Chance.FRand()), Up = double(Height) * (0.05 + 0.95 * double(Its.Chance.FRand()));
+		Its.Sheet.Strikes(FVector(double(Radius) * FMath::Cos(Turn), double(Radius) * FMath::Sin(Turn), Up), SomaPillarFallLumpsAt * (double(Its.Chance.FRand()) - 0.4) * (0.35 + 0.65 * Lively), 0.0, 7.0 + 15.0 * double(Its.Chance.FRand()));
+	}
+	Its.Spill = FSomaPillarSheet::FSpill();
+	FindsFloor();
+	Its.Sheet.Spills(&Its.Spill);
+	SetsPull();
+	Wakes();
+}
+
+bool USomaLiquidPillarComponent::IsCollapsing() const
+{
+	return State->bFalls;
+}
+
+void USomaLiquidPillarComponent::StopsFalling()
+{
+	FSomaPillarState& Its = *State;
+	Its.bFalls = false;
+	Its.Sheet.Spills(nullptr);
+	if (Airs)
+	{
+		Airs->SetRelativeLocation(FVector::ZeroVector);
+	}
+}
+
+void USomaLiquidPillarComponent::FindsFloor()
+{
+	FSomaPillarState& Its = *State;
+	const int32 Round = Its.Sheet.GetRound();
+	Its.Spill.Shares.Init(1.f, Round);
+	Its.Spill.Ends.Init(1.e6f, Round);
+	Its.Spill.Falls.Init(0.f, Round);
+	// (no liquid that is poured out gets as far in one direction as in the next)
+	const double A = UE_DOUBLE_TWO_PI * double(Its.Chance.FRand()), B = UE_DOUBLE_TWO_PI * double(Its.Chance.FRand()), C = UE_DOUBLE_TWO_PI * double(Its.Chance.FRand());
+	for (int32 i = 0; i < Round; ++i)
+	{
+		const double Turn = Its.Sheet.GetAngle(i);
+		Its.Spill.Shares[i] = float(1.0 + 0.10 * FMath::Sin(2.0 * Turn + A) + 0.09 * FMath::Sin(5.0 * Turn + B) + 0.06 * FMath::Sin(11.0 * Turn + C) + 0.05 * (double(Its.Chance.FRand()) - 0.5));
+	}
+	const UWorld* const World = GetWorld();
+	if (!World)
+	{
+		return;
+	}
+	const FTransform In = Own();
+	const FCollisionObjectQueryParams Static(ECC_WorldStatic);
+	const FCollisionQueryParams Params(SCENE_QUERY_STAT(SomaPillarFalls), false);
+	const double From = double(Radius + Flares), Most = From * (1.0 + 1.35 * Its.FallsOut / FMath::Max(double(Radius), 1.0));
+	const auto Meets = [&](const FVector& One, const FVector& Two, FHitResult& Hit)
+	{
+		return World->LineTraceSingleByObjectType(Hit, In.TransformPosition(One), In.TransformPosition(Two), Static, Params) && !Hit.bStartPenetrating;
+	};
+	for (int32 i = 0; i < Round; i += 2)
+	{
+		const double Turn = Its.Sheet.GetAngle(i);
+		const FVector Way(FMath::Cos(Turn), FMath::Sin(Turn), 0.0), Over(0.0, 0.0, SomaPillarFallOver);
+		double End = Most, Falls = 0.0;
+		FHitResult Hit;
+		if (Meets(Over, Way * Most + Over, Hit))
+		{
+			End = FMath::Max(double(Hit.Distance) - 1.0, 1.0);
+		}
+		for (double Far = From; Far < End; Far += SomaPillarFallStep)
+		{
+			const FVector At = Way * Far;
+			if (Meets(At + Over, At - FVector(0.0, 0.0, SomaPillarFallEdge), Hit))
+			{
+				continue;
+			}
+			// (three times halfway between the last place with a floor and the first without)
+			double Has = FMath::Max(Far - SomaPillarFallStep, 0.0), Not = Far;
+			for (int32 n = 0; n < 3; ++n)
+			{
+				const double Half = 0.5 * (Has + Not);
+				(Meets(Way * Half + Over, Way * Half - FVector(0.0, 0.0, SomaPillarFallEdge), Hit) ? Has : Not) = Half;
+			}
+			End = Not;
+			Falls = Meets(Way * (End + 6.0) + Over, Way * (End + 6.0) - FVector(0.0, 0.0, 300.0), Hit) ? FMath::Max(double(Hit.Distance) - SomaPillarFallOver, SomaPillarFallEdge) : 300.0;
+			break;
+		}
+		if (End < Most)
+		{
+			Its.Spill.Ends[i] = float(End);
+			Its.Spill.Falls[i] = float(Falls);
+		}
+	}
+	for (int32 i = 1; i < Round; i += 2)
+	{
+		// (between a direction in which it ends and one in which it doesn't it ends where the nearer one does)
+		const int32 One = i - 1, Two = (i + 1) % Round, Near = Its.Spill.Ends[One] < Its.Spill.Ends[Two] ? One : Two;
+		const bool bBoth = FMath::Max(Its.Spill.Ends[One], Its.Spill.Ends[Two]) < 1.e5f;
+		Its.Spill.Ends[i] = bBoth ? 0.5f * (Its.Spill.Ends[One] + Its.Spill.Ends[Two]) : Its.Spill.Ends[Near];
+		Its.Spill.Falls[i] = Its.Spill.Falls[Near];
+	}
+}
+
+bool USomaLiquidPillarComponent::FallsOn(double Dt)
+{
+	FSomaPillarState& Its = *State;
+	FSomaPillarSheet::FSpill& Is = Its.Spill;
+	const double High = double(Height);
+	if (Its.FallsLies < 0.0)
+	{
+		const UWorld* const World = GetWorld();
+		Its.FallsAt += FMath::Max(World ? -double(World->GetGravityZ()) : 980.0, 50.0) * Dt;
+		Is.Down += Its.FallsAt * Dt;
+		Its.FallsLies = Is.Down >= High ? 0.0 : -1.0;
+	}
+	else
+	{
+		Its.FallsLies += Dt;
+		Its.FallsAt *= FMath::Exp(-Dt / SomaPillarFallStops);
+		Is.Down += Its.FallsAt * Dt;
+	}
+	const double Lies = FMath::Max(Its.FallsLies, 0.0);
+	Is.Out = Its.FallsOut * (1.0 - FMath::Exp(-Is.Down / Its.FallsOut));
+	Is.Deep = FMath::Exp(-Lies / SomaPillarFallThins);
+	Is.Sunk = SomaPillarFallSunk * SomaPillarEases((Lies - SomaPillarFallSinks) / (SomaPillarFallGone - SomaPillarFallSinks));
+	Its.Sheet.Spills(&Is);
+	if (Airs)
+	{
+		// (its bubbles go down with it, and through the floor)
+		Airs->SetRelativeLocation(FVector(0.0, 0.0, -FMath::Min(Is.Down, High)));
+	}
+	if (Lies >= SomaPillarFallGone)
+	{
+		StopsFalling();
+		Its.Filled = Its.FillsTo = 0.0;
+		Its.Sheet.Fills(0.0);
+		SetsPull();
+		return true;
+	}
+	ThrowsFalling(Dt);
+	return false;
+}
+
+void USomaLiquidPillarComponent::ThrowsFalling(double Dt)
+{
+	FSomaPillarState& Its = *State;
+	if (Its.FallsLeft <= 0)
+	{
+		return;
+	}
+	Its.FallsOwes += Its.FallsAt * Dt * Its.FallsDrops;
+	const int32 Many = FMath::Min(FMath::FloorToInt32(Its.FallsOwes), Its.FallsLeft);
+	Its.FallsOwes -= double(FMath::Max(Many, 0));
+	if (Many <= 0)
+	{
+		return;
+	}
+	Its.FallsLeft -= Many;
+	if (!IsSeen() || !MakesLoose())
+	{
+		return;
+	}
+	const FTransform In = Own();
+	const auto Any = [&Its](double From, double To) { return FMath::Lerp(From, To, double(Its.Chance.FRand())); };
+	const double Standing = double(Height) - Its.Spill.Down, Goes = Its.FallsAt * FMath::Exp(-Its.Spill.Down / Its.FallsOut), Size = double(DropSize);
+	for (int32 n = 0; n < Many; ++n)
+	{
+		const int32 Point = FMath::Min(int32(Any(0.0, double(Its.Sheet.GetRound()))), Its.Sheet.GetRound() - 1);
+		const double Turn = Its.Sheet.GetAngle(Point);
+		const FVector Way(FMath::Cos(Turn), FMath::Sin(Turn), 0.0), Beside(-Way.Y, Way.X, 0.0);
+		FVector At, Going;
+		if (Standing > 20.0 && Any(0.0, 1.0) < 0.35)
+		{
+			// Torn off the side of what falls: it lags behind that.
+			At = Way * (double(Radius) + Size) + FVector(0.0, 0.0, Any(0.25, 1.05) * Standing + 0.4 * double(Radius));
+			Going = Way * Any(15.0, 95.0) + Beside * Any(-30.0, 30.0) - FVector(0.0, 0.0, Its.FallsAt * Any(0.45, 0.95));
+		}
+		else
+		{
+			// Thrown up by the sheet's edge, in the direction in which that runs; against a wall straight up, and a little back.
+			double Deep = 0.0;
+			const double Edge = Its.Sheet.GetEdge(Point, Deep), End = double(Its.Spill.Ends[Point]);
+			const bool bWall = Its.Spill.Falls[Point] <= 0.f && Edge >= End - 1.0;
+			At = Way * FMath::Max(Edge - Any(0.0, 8.0) - (bWall ? 3.0 : 0.0), 1.0) + FVector(0.0, 0.0, Size + Any(0.2, 1.0) * Deep);
+			const double Up = FMath::Pow(Any(0.0, 1.0), 1.7) * (90.0 + 0.55 * Its.FallsAt);
+			Going = bWall ? Way * Any(-70.0, 0.0) + Beside * Any(-60.0, 60.0) + FVector(0.0, 0.0, 40.0 + 1.3 * Up) : Way * (Goes * Any(0.35, 1.1)) + Beside * Any(-45.0, 45.0) + FVector(0.0, 0.0, 30.0 + Up);
+		}
+		Its.Threw += Loose->AddParticle(Its.Kind, In.TransformPosition(At), In.TransformVectorNoScale(Going), float(Any(0.0, Dt))) ? 1 : 0;
+	}
+	Loose->SetComponentTickEnabled(true);
+	Its.DropsUntil = Its.Clock + 4.0;
 }
 
 void USomaLiquidPillarComponent::ReachFor(FVector To, float RootRadius, float TipRadius, float Froth)
 {
 	FSomaPillarState& Its = *State;
+	if (Its.bFalls)
+	{
+		return;
+	}
 	Its.bArm = true;
 	Its.ArmTo = Own().InverseTransformPosition(To);
 	Its.ArmRoot = FMath::Max(double(RootRadius), 2.0);
@@ -547,7 +795,7 @@ float USomaLiquidPillarComponent::GetSecondLook() const
 
 void USomaLiquidPillarComponent::Engulf(AActor* Who, FVector From, float Pace, float OutTo)
 {
-	if (!Who)
+	if (!Who || State->bFalls)
 	{
 		return;
 	}
@@ -599,7 +847,7 @@ void USomaLiquidPillarComponent::Splash(const FVector& At, const FVector& Way, c
 {
 	FSomaPillarState& Its = *State;
 	LaysOut();
-	if (!Its.Sheet.IsLaid() || Its.Filled <= 0.0)
+	if (!Its.Sheet.IsLaid() || Its.Filled <= 0.0 || Its.bFalls)
 	{
 		return;
 	}
@@ -697,7 +945,7 @@ float USomaLiquidPillarComponent::GetDistance(FVector At, FVector& OutOutward) c
 {
 	const FTransform In = Own();
 	FVector Way = FVector::UpVector;
-	const double Is = State->Sheet.IsLaid() ? State->Sheet.OffFrom(In.InverseTransformPosition(At), &Way) : UE_BIG_NUMBER;
+	const double Is = State->Sheet.IsLaid() && !State->bFalls ? State->Sheet.OffFrom(In.InverseTransformPosition(At), &Way) : UE_BIG_NUMBER;
 	OutOutward = In.TransformVectorNoScale(Way);
 	return float(Is);
 }
@@ -897,7 +1145,7 @@ void USomaLiquidPillarComponent::SetsPull()
 	}
 	FSomaFluidPull Pull;
 	Pull.SetOnNone();
-	if (Its.Filled > 0.0)
+	if (Its.Filled > 0.0 && !Its.bFalls)
 	{
 		Pull.SetOn(Its.Kind);
 	}
@@ -1027,7 +1275,7 @@ void USomaLiquidPillarComponent::Boils()
 bool USomaLiquidPillarComponent::Catches(const FVector& At, const FVector& Going)
 {
 	FSomaPillarState& Its = *State;
-	if (!Its.Sheet.IsLaid() || Its.Filled <= 0.0)
+	if (!Its.Sheet.IsLaid() || Its.Filled <= 0.0 || Its.bFalls)
 	{
 		return false;
 	}
@@ -1123,7 +1371,8 @@ void USomaLiquidPillarComponent::Draws(int32 Which)
 		const double Thick = 2.0 * double(Radius) * FMath::Sqrt(Its.Filled), Thin = FMath::Min(34.0, Thick);
 		for (int32 k = 0; k < Num; ++k)
 		{
-			Is.Pictures[k] = FVector2D(FMath::Lerp(Thick, Thin, SomaPillarEases((double(Is.Mesh.Outs[k]) - 6.0) / 34.0)), FMath::Clamp(double(Is.Mesh.Stirs[k]), 0.0, 1.0));
+			const double Behind = Is.Mesh.Deeps.Num() == Num ? double(Is.Mesh.Deeps[k]) : FMath::Lerp(Thick, Thin, SomaPillarEases((double(Is.Mesh.Outs[k]) - 6.0) / 34.0));
+			Is.Pictures[k] = FVector2D(Behind, FMath::Clamp(double(Is.Mesh.Stirs[k]), 0.0, 1.0));
 			Is.Along[k] = FProcMeshTangent(Is.Mesh.Along[k], false);
 		}
 		if (!Its.bDrawn)
@@ -1166,7 +1415,7 @@ void USomaLiquidPillarComponent::DrawsBubbles(double From, const FVector& Eye)
 	{
 		return;
 	}
-	const bool bThere = Bubbles > 0 && Its.Filled > 0.0 && IsVisible();
+	const bool bThere = Bubbles > 0 && Its.Filled > 0.0 && IsVisible() && !(Its.bFalls && Its.FallsLies >= 0.0);
 	if (!Airs)
 	{
 		if (!bThere)
@@ -1244,9 +1493,10 @@ void USomaLiquidPillarComponent::Shapes(UMaterialInstanceDynamic* In, FName At, 
 	}
 	// (each is set only if it is another than before)
 	const FTransform Stands = Own();
+	const float High = State->bFalls ? FMath::Max(Height - float(State->Spill.Down), 1.f) : Height;
 	In->SetVectorParameterValue(At, FLinearColor(FVector(Stands.GetLocation())));
 	In->SetVectorParameterValue(Up, FLinearColor(Stands.GetUnitAxis(EAxis::Z)));
-	In->SetVectorParameterValue(Size, FLinearColor(Radius * FMath::Sqrt(float(State->Filled)), Height, FMath::Min(RoundedTop, Height)));
+	In->SetVectorParameterValue(Size, FLinearColor(Radius * FMath::Sqrt(float(State->Filled)), High, FMath::Min(RoundedTop, High)));
 	In->SetVectorParameterValue(Ends, FLinearColor(GlowAtFoot, GlowAtTop, GlowEndsOver));
 }
 
@@ -1458,8 +1708,10 @@ void USomaLiquidPillarComponent::SetsLights()
 			Lamp->SetVisibility(bLit);
 			if (bLit)
 			{
-				Lamp->SetRelativeLocation(FVector(0.0, 0.0, double(Height) * (n == 0 ? 0.1 : 0.9)));
-				Lamp->SetIntensity(Shines * float(State->Filled));
+				// (as it falls the lamps come down with it, and go out)
+				const double Stands = State->bFalls ? FMath::Max(1.0 - State->Spill.Down / FMath::Max(double(Height), 1.0), 0.0) : 1.0;
+				Lamp->SetRelativeLocation(FVector(0.0, 0.0, double(Height) * Stands * (n == 0 ? 0.1 : 0.9)));
+				Lamp->SetIntensity(Shines * float(State->Filled * Stands));
 				Lamp->SetLightColor(FMath::Lerp(ShinesIn, SecondShinesIn, GetSecondLook()));
 				Lamp->SetAttenuationRadius(ShinesFar);
 				Lamp->SetSoftSourceRadius(SomaPillarLampWide * Radius);
@@ -1526,7 +1778,11 @@ void USomaLiquidPillarComponent::TickComponent(float DeltaTime, ELevelTick TickT
 	SetsLights();
 	bool bNowFilled = false;
 	const bool bFills = Its.Filled != Its.FillsTo;
-	if (bFills)
+	if (Its.bFalls)
+	{
+		bNowFilled = FallsOn(Dt);
+	}
+	else if (bFills)
 	{
 		Its.Filled = FMath::FInterpConstantTo(Its.Filled, Its.FillsTo, Dt, Its.FillsBy);
 		Its.Sheet.Fills(Its.Filled);
@@ -1537,7 +1793,7 @@ void USomaLiquidPillarComponent::TickComponent(float DeltaTime, ELevelTick TickT
 		}
 	}
 	const bool bThere = Its.Filled > 0.0;
-	if (bParts && bThere && Its.Clock >= Its.LooksAgain)
+	if (bParts && bThere && !Its.bFalls && Its.Clock >= Its.LooksAgain)
 	{
 		Its.LooksAgain = Its.Clock + SomaPillarLooksIn;
 		FSomaColumnBodies::FBoxed Box;
@@ -1548,7 +1804,7 @@ void USomaLiquidPillarComponent::TickComponent(float DeltaTime, ELevelTick TickT
 	bool bNear = false;
 	Its.Bodies.Reset();
 	Its.Rods.Reset();
-	if (Its.Near.Who.Num() > 0 || Its.bArm || Its.Grips.Num() > 0)
+	if (!Its.bFalls && (Its.Near.Who.Num() > 0 || Its.bArm || Its.Grips.Num() > 0))
 	{
 		bNear = Gathers(Dt);
 	}
@@ -1556,11 +1812,14 @@ void USomaLiquidPillarComponent::TickComponent(float DeltaTime, ELevelTick TickT
 	FVector Eye = FVector::ZeroVector;
 	const double From = SeenFrom(&Eye);
 	const bool bSeen = bThere && From >= 0.0 && From < double(SwellsFor);
-	const bool bActs = bThere && (Its.Rods.Num() > 0 || Its.bArm || Its.Grips.Num() > 0 || Its.Crowns.Num() > 0 || !Its.Sheet.IsCalm() || bFills);
+	const bool bActs = bThere && (Its.bFalls || Its.Rods.Num() > 0 || Its.bArm || Its.Grips.Num() > 0 || Its.Crowns.Num() > 0 || !Its.Sheet.IsCalm() || bFills);
 	TArray<FSomaColumnTouch, TInlineAllocator<4>> Told2;
 	if (bActs || bSeen)
 	{
-		Faces(Dt);
+		if (!Its.bFalls)
+		{
+			Faces(Dt);
+		}
 		const FTransform In = Own();
 		const int32 Steps = FMath::Clamp(FMath::CeilToInt32(Dt / SomaPillarStep - 0.05), 1, Its.Rods.Num() > 0 ? SomaPillarMostSteps : 1);
 		const double Each = Dt / double(Steps);
@@ -1576,7 +1835,10 @@ void USomaLiquidPillarComponent::TickComponent(float DeltaTime, ELevelTick TickT
 			// (what lies over a body foams as it does: only an arm by itself has a say in that, until it has fallen back)
 			Its.Sheet.Froths(Its.Grips.Num() > 0 ? double(FoamsAtBodies) : Its.ArmFoams, double(FoamsAtBodies));
 			Its.Sheet.Steps(Each, Its.Shifted, Its.How, [&Its] { return double(Its.Chance.FRand()); });
-			Throws(Each * double(n), Each);
+			if (!Its.bFalls)
+			{
+				Throws(Each * double(n), Each);
+			}
 			for (const FSomaPillarSheet::FTouch& Touch : Its.Sheet.GetTouches())
 			{
 				if (!Its.Bodies.IsValidIndex(Touch.Rod))
@@ -1622,7 +1884,7 @@ void USomaLiquidPillarComponent::TickComponent(float DeltaTime, ELevelTick TickT
 	{
 		Washes();
 	}
-	const bool bAir = Bubbles > 0 && bSeen && From < double(BubbleSize) * SomaPillarBubblesFor;
+	const bool bAir = Bubbles > 0 && bSeen && !Its.bFalls && From < double(BubbleSize) * SomaPillarBubblesFor;
 	if (bAir)
 	{
 		Its.Air.Steps(Dt, MakeArrayView(Its.Rods).Left(Its.Bodies.Num()), Its.AirHow, bBubblesDrive, [&Its](const FVector& P) { return Its.Sheet.OffFrom(P); }, [&Its] { return double(Its.Chance.FRand()); });
@@ -1642,11 +1904,11 @@ void USomaLiquidPillarComponent::TickComponent(float DeltaTime, ELevelTick TickT
 		Its.bStale = false;
 		Its.DrawsAgain = Its.Clock + SomaPillarLooksIn;
 	}
-	if (bAir || !Its.bAirDrawn)
+	if (bAir || !Its.bAirDrawn || (Its.bFalls && Airs && Airs->GetVisibleFlag() && Its.FallsLies >= 0.0))
 	{
 		DrawsBubbles(From, Eye);
 	}
-	SeesWithin(bThere ? From : -1.0);
+	SeesWithin(bThere && !Its.bFalls ? From : -1.0);
 	CostMs = FMath::Lerp(CostMs, float((FPlatformTime::Seconds() - Began) * 1000.0), CostMs > 0.f ? 0.05f : 1.f);
 	if (CVarSomaPillarTrace.GetValueOnGameThread() > 0 && FMath::FloorToInt64(Its.Clock) != FMath::FloorToInt64(Its.Clock - double(DeltaTime)))
 	{
